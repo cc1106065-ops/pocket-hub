@@ -1293,6 +1293,113 @@ private fun ChannelEditDialog(
     )
 }
 
+@Composable
+private fun LanClipboardScreen(
+    cfg: HubConfig,
+    p: HubPalette,
+    lanIp: String,
+    clips: List<ClipItem>,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var draft by remember { mutableStateOf("") }
+    val clipUrl = "http://$lanIp:${cfg.apiPort}/clip"
+
+    Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(onClick = onBack) { Text("← 返回大厅", color = p.purple) }
+            Text("跨设备 1 秒剪贴板", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+            TextButton(onClick = {
+                clipboard.setText(AnnotatedString(clipUrl))
+                Toast.makeText(context, "已复制剪贴板网址", Toast.LENGTH_SHORT).show()
+            }) { Text("复制网址", color = p.cyan, fontSize = 12.sp) }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(p.card)
+                .border(1.dp, p.purple.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("另一台手机扫码直连剪贴板：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.purple)
+                    Text(clipUrl, fontSize = 12.sp, color = p.textSub)
+                }
+                QrCodeCard(url = clipUrl, size = 92.dp, borderColor = p.purple.copy(alpha = 0.45f))
+            }
+            Button(
+                onClick = {
+                    val txt = clipboard.getText()?.text?.trim() ?: ""
+                    if (txt.isNotEmpty()) {
+                        HubStore.addClip(context, txt, "华为手机剪贴板")
+                        Toast.makeText(context, "已 1 秒同步到所有设备！", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(context, "本机剪贴板为空", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = p.purple)
+            ) {
+                Text("一键把本机剪贴板传给电脑", color = p.onAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    placeholder = { Text("或直接输入文字/链接发送...", fontSize = 12.sp) },
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2
+                )
+                Button(
+                    enabled = draft.isNotBlank(),
+                    onClick = {
+                        HubStore.addClip(context, draft.trim(), "华为手机")
+                        draft = ""
+                    }
+                ) { Text("发送", fontSize = 12.sp) }
+            }
+        }
+
+        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(clips, key = { it.id }) { item ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(p.card)
+                        .border(1.dp, p.border, RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(item.text, fontSize = 14.sp, color = p.textMain)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("${item.source} · ${HubStore.formatTime(item.timestamp)}", fontSize = 11.sp, color = p.textSub)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = {
+                                clipboard.setText(AnnotatedString(item.text))
+                                Toast.makeText(context, "已复制到本机剪贴板", Toast.LENGTH_SHORT).show()
+                            }) { Text("复制", color = p.green, fontSize = 12.sp) }
+                            TextButton(onClick = { HubStore.deleteClip(context, item.id) }) {
+                                Text("删除", color = p.red, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
 // ============================================================================
 // Mode 2: Glue Automation Server Screen
 // ============================================================================
