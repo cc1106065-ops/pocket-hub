@@ -394,6 +394,7 @@ dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('ove
 dz.addEventListener('dragleave', () => dz.classList.remove('over'));
 dz.addEventListener('drop', e => { e.preventDefault(); dz.classList.remove('over'); uploadFiles(e.dataTransfer.files); });
 loadList();
+setInterval(() => { if (!document.hidden) loadList(); }, 3000);
 </script>
 </body>
 </html>

@@ -9,6 +9,7 @@ import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -173,6 +174,11 @@ private fun PocketHubRoot(cfg: HubConfig, tick: Int, p: HubPalette) {
     val scope = rememberCoroutineScope()
 
     var currentScreen by remember { mutableIntStateOf(0) }
+
+    // 拦截系统返回键/返回手势：在任何子模式里按返回都退回首页大厅，不会直接退回手机桌面
+    BackHandler(enabled = currentScreen != 0) {
+        currentScreen = 0
+    }
     var showSettingsDialog by remember { mutableStateOf(false) }
 
     var updateStatus by remember { mutableStateOf("实时监测中（每 ${cfg.updateCheckSeconds} 秒检测）") }
@@ -449,36 +455,6 @@ private fun HomeSelectorScreen(
                 fontWeight = FontWeight.Bold,
                 color = p.cyan
             )
-        }
-
-        // 路线 A：官方 Gemini 全屏精简入口（免谷歌三件套，支持登录谷歌账号、原版加粗公式与模型切换）
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(p.purple.copy(alpha = 0.12f))
-                .border(1.5.dp, p.purple.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
-                .clickable { GeminiLauncher.openInAppBrowser(context, "https://gemini.google.com/app", p.bg) }
-                .padding(14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("✨ 官方 Gemini 精简入口（免三件套）", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.purple)
-                Text(
-                    text = "登录一次谷歌账号即直达聊天 · 支持官方加粗/公式/自由切模型",
-                    fontSize = 12.sp,
-                    color = p.textSub
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(p.purple)
-                    .padding(horizontal = 12.dp, vertical = 7.dp)
-            ) {
-                Text("打开 →", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.onAccent)
-            }
         }
 
         ModeCard(
@@ -1111,7 +1087,13 @@ private fun LanClipboardScreen(
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("电脑/主力机/平板浏览器打开：$clipUrl", fontSize = 12.sp, color = p.purple)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("另一台手机扫码直连剪贴板：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.purple)
+                    Text(clipUrl, fontSize = 12.sp, color = p.textSub)
+                }
+                QrCodeCard(url = clipUrl, size = 92.dp, borderColor = p.purple.copy(alpha = 0.45f))
+            }
             Button(
                 onClick = {
                     val txt = clipboard.getText()?.text?.trim() ?: ""
@@ -1330,24 +1312,32 @@ private fun LanFileVaultScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(16.dp))
                 .background(p.card)
-                .border(1.dp, p.green.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                .border(1.dp, p.green.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
                 .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("同一 Wi-Fi 下浏览器打开即可不限速秒传（传 APK 可直接点安装）：", fontSize = 12.sp, color = p.textSub)
+            Text(
+                text = "手机 1 扫码上传任意文件/APK · 手机 2 扫同一二维码直接下载",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = p.green
+            )
+            QrCodeCard(url = vaultUrl, size = 186.dp, borderColor = p.green.copy(alpha = 0.5f))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text(vaultUrl, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.green)
-                Button(
+                Column(Modifier.weight(1f)) {
+                    Text(vaultUrl, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                    Text("机身剩余 ${NetworkUtils.formatBytes(avail)} / 共 ${NetworkUtils.formatBytes(total)}", fontSize = 11.sp, color = p.textSub)
+                }
+                OutlinedButton(
                     onClick = {
                         clipboard.setText(AnnotatedString(vaultUrl))
                         Toast.makeText(context, "已复制网址", Toast.LENGTH_SHORT).show()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = p.green)
-                ) { Text("复制", color = p.onAccent, fontWeight = FontWeight.Bold) }
+                    }
+                ) { Text("复制", color = p.green, fontSize = 12.sp) }
             }
-            Text("机身内置存储 · 剩余 ${NetworkUtils.formatBytes(avail)} / 共 ${NetworkUtils.formatBytes(total)}", fontSize = 12.sp, color = p.textSub)
         }
 
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
