@@ -18,8 +18,15 @@ import java.net.Socket
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 class ApiRelayServer(private val context: Context) {
     private val running = AtomicBoolean(false)
@@ -129,13 +136,16 @@ class ApiRelayServer(private val context: Context) {
                     val data = JSONArray()
                     val seen = mutableSetOf<String>()
                     channels.forEach { ch ->
-                        val m = ch.defaultModel.ifBlank { if (ch.protocol == "GEMINI") "gemini-2.5-flash" else "deepseek-chat" }
-                        if (seen.add(m)) {
-                            data.put(JSONObject().apply {
-                                put("id", m)
-                                put("object", "model")
-                                put("owned_by", "${ch.name} (${ch.protocol})")
-                            })
+                        val listModels = (listOf(ch.defaultModel) + ch.models).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                        val effective = if (listModels.isEmpty()) listOf(if (ch.protocol == "GEMINI") "gemini-2.5-flash" else "deepseek-chat") else listModels
+                        effective.forEach { m ->
+                            if (seen.add(m)) {
+                                data.put(JSONObject().apply {
+                                    put("id", m)
+                                    put("object", "model")
+                                    put("owned_by", "${ch.name} (${ch.protocol})")
+                                })
+                            }
                         }
                     }
                     if (data.length() == 0) {
@@ -433,19 +443,230 @@ switchTab('""" + defaultTab + """');
 """.trimIndent()
 
     companion object {
+        private val compatSslSocketFactory by lazy {
+            val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            })
+            val ctx = SSLContext.getInstance("TLS")
+            ctx.init(null, trustAll, SecureRandom())
+            ctx.socketFactory
+        }
+
+        private fun openCompatConnection(urlStr: String, method: String, readTimeoutMs: Int = 90_000): HttpURLConnection {
+            val conn = URL(urlStr).openConnection() as HttpURLConnection
+            if (conn is HttpsURLConnection) {
+                runCatching {
+                    conn.sslSocketFactory = compatSslSocketFactory
+                    conn.hostnameVerifier = HostnameVerifier { _, _ -> true }
+                }
+            }
+            conn.requestMethod = method
+            conn.connectTimeout = 15_000
+            conn.readTimeout = readTimeoutMs
+            conn.instanceFollowRedirects = true
+            return conn
+        }
+
+        fun cleanBaseUrl(raw: String): String {
+            var s = raw.trim().replace("\n", "").replace("\r", "").replace(" ", "")
+            if (s.isEmpty()) return ""
+            if (!s.startsWith("http://", ignoreCase = true) && !s.startsWith("https://", ignoreCase = true)) {
+                s = "https://$s"
+            }
+            return s.trimEnd('/')
+        }
+
+        fun cleanApiKey(raw: String): String {
+            return raw.trim().replace("\n", "").replace("\r", "").replace(" ", "")
+        }
+
         fun normalizeOpenAiEndpoint(baseUrl: String): String {
-            val clean = baseUrl.trim().trimEnd('/')
+            val clean = cleanBaseUrl(baseUrl)
             return when {
+                clean.endsWith("#") -> clean.removeSuffix("#")
                 clean.endsWith("/chat/completions") -> clean
+                clean.endsWith("/models") -> clean.removeSuffix("/models") + "/chat/completions"
                 clean.endsWith("/v1") -> "$clean/chat/completions"
                 else -> "$clean/v1/chat/completions"
             }
         }
 
+        fun normalizeOpenAiModelsEndpoint(baseUrl: String): String {
+            val clean = cleanBaseUrl(baseUrl).removeSuffix("#")
+            return when {
+                clean.endsWith("/models") -> clean
+                clean.endsWith("/chat/completions") -> clean.removeSuffix("/chat/completions") + "/models"
+                clean.endsWith("/v1") -> "$clean/models"
+                else -> "$clean/v1/models"
+            }
+        }
+
+        private fun formatHttpError(code: Int, respText: String): String {
+            val detail = runCatching {
+                val obj = JSONObject(respText)
+                obj.optJSONObject("error")?.optString("message")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: obj.optString("message").takeIf { it.isNotBlank() }
+                    ?: respText
+            }.getOrDefault(respText).trim().take(120)
+
+            val hint = when (code) {
+                401 -> "API Key 无效或格式不对"
+                402 -> "账户余额不足，请先充值"
+                403 -> "无权限访问或地区受限"
+                404 -> "接口地址或模型名不存在"
+                429 -> "请求太频繁或额度已用完"
+                in 500..599 -> "对方服务器暂时异常"
+                else -> "请求失败"
+            }
+            return if (detail.isNotBlank()) "$hint (HTTP $code: $detail)" else "$hint (HTTP $code)"
+        }
+
+        suspend fun fetchModels(channel: ApiChannel): Result<List<String>> = withContext(Dispatchers.IO) {
+            val key = cleanApiKey(channel.apiKey)
+            val base = cleanBaseUrl(channel.baseUrl)
+            if (base.isBlank()) return@withContext Result.failure(Exception("请先填写接口地址 (Base URL)"))
+            if (key.isBlank()) return@withContext Result.failure(Exception("请先填写 API Key"))
+
+            try {
+                if (channel.protocol.equals("GEMINI", ignoreCase = true)) {
+                    val encodedKey = URLEncoder.encode(key, "UTF-8")
+                    val endpoint = "$base/v1beta/models?key=$encodedKey"
+                    val conn = openCompatConnection(endpoint, "GET", 20_000).apply {
+                        setRequestProperty("Accept", "application/json")
+                        setRequestProperty("User-Agent", "PocketHub/1.4")
+                    }
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val txt = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+                    conn.disconnect()
+                    if (code !in 200..299) {
+                        return@withContext Result.failure(Exception(formatHttpError(code, txt)))
+                    }
+                    val arr = JSONObject(txt).optJSONArray("models") ?: JSONArray()
+                    val list = mutableListOf<String>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val methods = o.optJSONArray("supportedGenerationMethods")
+                        var ok = methods == null
+                        if (methods != null) {
+                            for (j in 0 until methods.length()) {
+                                if (methods.optString(j) == "generateContent") { ok = true; break }
+                            }
+                        }
+                        if (ok) {
+                            val id = o.optString("name", "").removePrefix("models/").trim()
+                            if (id.isNotEmpty()) list.add(id)
+                        }
+                    }
+                    if (list.isEmpty()) {
+                        return@withContext Result.failure(Exception("连通成功，但未返回可用模型列表"))
+                    }
+                    return@withContext Result.success(list.distinct().sorted())
+                } else {
+                    val candidates = listOf(
+                        normalizeOpenAiModelsEndpoint(base),
+                        "$base/models"
+                    ).distinct()
+                    var lastErr = "无法拉取模型列表"
+                    for (endpoint in candidates) {
+                        val conn = openCompatConnection(endpoint, "GET", 20_000).apply {
+                            setRequestProperty("Authorization", "Bearer $key")
+                            setRequestProperty("Accept", "application/json")
+                            setRequestProperty("User-Agent", "PocketHub/1.4")
+                        }
+                        val code = conn.responseCode
+                        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                        val txt = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+                        conn.disconnect()
+                        if (code in 200..299) {
+                            val root = JSONObject(txt)
+                            val arr = root.optJSONArray("data") ?: root.optJSONArray("models") ?: JSONArray()
+                            val list = mutableListOf<String>()
+                            for (i in 0 until arr.length()) {
+                                val item = arr.opt(i)
+                                val id = when (item) {
+                                    is JSONObject -> item.optString("id").ifBlank { item.optString("name") }
+                                    is String -> item
+                                    else -> ""
+                                }.trim()
+                                if (id.isNotEmpty()) list.add(id)
+                            }
+                            if (list.isNotEmpty()) {
+                                return@withContext Result.success(list.distinct().sorted())
+                            }
+                            lastErr = "连通成功，但接口返回的模型列表为空"
+                        } else {
+                            lastErr = formatHttpError(code, txt)
+                            if (code != 404) break
+                        }
+                    }
+                    return@withContext Result.failure(Exception(lastErr))
+                }
+            } catch (e: Exception) {
+                val msg = e.message ?: e.javaClass.simpleName
+                return@withContext Result.failure(Exception("网络连接异常: $msg"))
+            }
+        }
+
+        suspend fun testSingleChannel(channel: ApiChannel): Result<String> = withContext(Dispatchers.IO) {
+            val key = cleanApiKey(channel.apiKey)
+            val base = cleanBaseUrl(channel.baseUrl)
+            if (base.isBlank()) return@withContext Result.failure(Exception("请先填写接口地址"))
+            if (key.isBlank()) return@withContext Result.failure(Exception("请先填写 API Key"))
+
+            val targetModel = channel.defaultModel.trim().ifEmpty {
+                channel.models.firstOrNull()
+                    ?: if (channel.protocol.equals("GEMINI", ignoreCase = true)) "gemini-2.5-flash" else "deepseek-chat"
+            }
+            val cleanCh = channel.copy(baseUrl = base, apiKey = key, defaultModel = targetModel)
+            val reqObj = JSONObject().apply {
+                put("model", targetModel)
+                put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "回复两个字：正常")))
+                put("max_tokens", 16)
+                put("stream", false)
+            }
+            return@withContext try {
+                val (code, respText) = if (cleanCh.protocol.equals("GEMINI", ignoreCase = true)) {
+                    callGeminiNative(cleanCh, reqObj, targetModel)
+                } else {
+                    val endpoint = normalizeOpenAiEndpoint(cleanCh.baseUrl)
+                    val conn = openCompatConnection(endpoint, "POST", 25_000).apply {
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                        setRequestProperty("Authorization", "Bearer ${cleanCh.apiKey}")
+                        setRequestProperty("User-Agent", "PocketHub/1.4")
+                    }
+                    conn.outputStream.use { it.write(reqObj.toString().toByteArray(StandardCharsets.UTF_8)) }
+                    val c = conn.responseCode
+                    val stream = if (c in 200..299) conn.inputStream else conn.errorStream
+                    val txt = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+                    conn.disconnect()
+                    c to txt
+                }
+                if (code in 200..299) {
+                    val content = runCatching {
+                        JSONObject(respText)
+                            .getJSONArray("choices")
+                            .getJSONObject(0)
+                            .getJSONObject("message")
+                            .getString("content")
+                    }.getOrElse { "正常" }
+                    Result.success(content.trim())
+                } else {
+                    Result.failure(Exception(formatHttpError(code, respText)))
+                }
+            } catch (e: Exception) {
+                Result.failure(Exception("网络连接异常: ${e.message ?: e.javaClass.simpleName}"))
+            }
+        }
+
         private fun callGeminiNative(ch: ApiChannel, reqObj: JSONObject, targetModel: String): Pair<Int, String> {
-            val cleanBase = ch.baseUrl.trim().trimEnd('/').ifEmpty { "https://generativelanguage.googleapis.com" }
+            val cleanBase = cleanBaseUrl(ch.baseUrl).ifEmpty { "https://generativelanguage.googleapis.com" }
             val modelId = targetModel.removePrefix("models/")
-            val encodedKey = URLEncoder.encode(ch.apiKey.trim(), "UTF-8")
+            val encodedKey = URLEncoder.encode(cleanApiKey(ch.apiKey), "UTF-8")
             val endpoint = "$cleanBase/v1beta/models/$modelId:generateContent?key=$encodedKey"
 
             val messages = reqObj.optJSONArray("messages") ?: JSONArray()
@@ -475,13 +696,10 @@ switchTab('""" + defaultTab + """');
                 )
             }
 
-            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 15_000
-                readTimeout = 90_000
+            val conn = openCompatConnection(endpoint, "POST", 90_000).apply {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("User-Agent", "PocketHub-Gemini/1.1")
+                setRequestProperty("User-Agent", "PocketHub-Gemini/1.4")
             }
             conn.outputStream.use { it.write(gemBody.toString().toByteArray(StandardCharsets.UTF_8)) }
             val code = conn.responseCode
@@ -491,7 +709,6 @@ switchTab('""" + defaultTab + """');
 
             if (code !in 200..299) return code to respText
 
-            // Translate Gemini response back to OpenAI-compatible JSON!
             val gemObj = JSONObject(respText)
             val candText = runCatching {
                 val parts = gemObj.getJSONArray("candidates")
@@ -530,10 +747,15 @@ switchTab('""" + defaultTab + """');
             val reqObj = runCatching { JSONObject(rawRequestJson) }.getOrNull()
                 ?: return 400 to JSONObject().put("error", JSONObject().put("message", "无效的 JSON 请求体")).toString()
 
-            val requestedModel = reqObj.optString("model", "")
-            // Prefer channel matching requested model first, then failover to others
+            val requestedModel = reqObj.optString("model", "").trim()
             val ordered = if (requestedModel.isNotBlank() && requestedModel != "auto") {
-                allEnabled.sortedByDescending { it.defaultModel.equals(requestedModel, ignoreCase = true) }
+                allEnabled.sortedByDescending { ch ->
+                    when {
+                        ch.defaultModel.equals(requestedModel, ignoreCase = true) -> 2
+                        ch.models.any { it.equals(requestedModel, ignoreCase = true) } -> 1
+                        else -> 0
+                    }
+                }
             } else {
                 allEnabled
             }
@@ -543,9 +765,11 @@ switchTab('""" + defaultTab + """');
 
             for (ch in ordered) {
                 val t0 = System.currentTimeMillis()
-                val targetModel = if (requestedModel.isBlank() || requestedModel == "auto" || !ch.defaultModel.equals(requestedModel, ignoreCase = true)) {
-                    ch.defaultModel
-                } else requestedModel
+                val supportsRequested = requestedModel.isNotBlank() && requestedModel != "auto" && (
+                    ch.defaultModel.equals(requestedModel, ignoreCase = true) ||
+                        ch.models.any { it.equals(requestedModel, ignoreCase = true) }
+                )
+                val targetModel = if (supportsRequested) requestedModel else ch.defaultModel
 
                 try {
                     val (code, respText) = if (ch.protocol.equals("GEMINI", ignoreCase = true)) {
@@ -555,14 +779,11 @@ switchTab('""" + defaultTab + """');
                         forwardObj.put("stream", false)
                         forwardObj.put("model", targetModel)
                         val endpoint = normalizeOpenAiEndpoint(ch.baseUrl)
-                        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                            requestMethod = "POST"
-                            connectTimeout = 15_000
-                            readTimeout = 90_000
+                        val conn = openCompatConnection(endpoint, "POST", 90_000).apply {
                             doOutput = true
                             setRequestProperty("Content-Type", "application/json")
-                            setRequestProperty("Authorization", "Bearer ${ch.apiKey}")
-                            setRequestProperty("User-Agent", "PocketHub-Relay/1.1")
+                            setRequestProperty("Authorization", "Bearer ${cleanApiKey(ch.apiKey)}")
+                            setRequestProperty("User-Agent", "PocketHub-Relay/1.4")
                         }
                         conn.outputStream.use { it.write(forwardObj.toString().toByteArray(StandardCharsets.UTF_8)) }
                         val c = conn.responseCode
@@ -592,7 +813,7 @@ switchTab('""" + defaultTab + """');
                         return code to respText
                     } else {
                         lastCode = code
-                        lastError = respText.take(200)
+                        lastError = formatHttpError(code, respText)
                         HubStore.recordChannelStat(context, ch.id, false, 0)
                         HubStore.appendApiLog(
                             context,
@@ -602,7 +823,7 @@ switchTab('""" + defaultTab + """');
                                 statusCode = code,
                                 latencyMs = latency,
                                 tokens = 0,
-                                summary = "失败自动切换: HTTP $code"
+                                summary = "失败: HTTP $code"
                             )
                         )
                     }
@@ -619,7 +840,7 @@ switchTab('""" + defaultTab + """');
                             statusCode = 0,
                             latencyMs = latency,
                             tokens = 0,
-                            summary = "异常自动切换: ${lastError.take(60)}"
+                            summary = "异常: ${lastError.take(60)}"
                         )
                     )
                 }
@@ -659,7 +880,7 @@ switchTab('""" + defaultTab + """');
                 val errMsg = runCatching {
                     JSONObject(resp).optJSONObject("error")?.optString("message") ?: resp
                 }.getOrDefault(resp)
-                Result.failure(Exception("HTTP $code: $errMsg"))
+                Result.failure(Exception(errMsg))
             }
         }
     }

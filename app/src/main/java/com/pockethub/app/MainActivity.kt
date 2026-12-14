@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -619,7 +620,7 @@ private fun ApiRelayModeScreen(
     var chatMessages by remember {
         mutableStateOf(
             listOf(
-                ChatMessage("assistant", "已就绪！点上方「通道」添加 Google Gemini 或 DeepSeek API Key 后，就能直接提问。点顶部「网页Gemini」也可直达官方网页版。")
+                ChatMessage("assistant", "已就绪！点上方「通道」填好 DeepSeek / Gemini 接口地址和 API Key，点「检测模型」选好模型就能直接对话。")
             )
         )
     }
@@ -628,6 +629,7 @@ private fun ApiRelayModeScreen(
     var editingChannel by remember { mutableStateOf<ApiChannel?>(null) }
     var showAddChannel by remember { mutableStateOf(false) }
     var testingId by remember { mutableStateOf<String?>(null) }
+    var channelStatusMap by remember { mutableStateOf<Map<String, Pair<Boolean, String>>>(emptyMap()) }
 
     Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
         Row(
@@ -638,20 +640,6 @@ private fun ApiRelayModeScreen(
             TextButton(onClick = onBack) { Text("← 大厅", color = p.cyan) }
             Text("AI 科研 & 中转", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.textMain)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "网页Gemini",
-                    fontSize = 11.sp,
-                    color = p.purple,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(p.card)
-                        .border(1.dp, p.purple.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
-                        .clickable {
-                            GeminiLauncher.openInAppBrowser(context, "https://gemini.google.com/app", p.bg)
-                        }
-                        .padding(horizontal = 7.dp, vertical = 5.dp)
-                )
                 Text(
                     text = if (cfg.keepScreenOnAi) "常亮开" else "常亮关",
                     fontSize = 11.sp,
@@ -709,7 +697,7 @@ private fun ApiRelayModeScreen(
                             Text(roleName, fontSize = 11.sp, color = if (sel) p.onAccent else p.textMain, fontWeight = FontWeight.Medium)
                         }
                     }
-                    val modelChoices = (listOf("auto") + channels.filter { it.enabled }.map { it.defaultModel } + listOf("gemini-2.5-flash", "gemini-2.5-pro", "deepseek-chat", "deepseek-reasoner")).distinct()
+                    val modelChoices = (listOf("auto") + channels.filter { it.enabled }.flatMap { listOf(it.defaultModel) + it.models }.filter { it.isNotBlank() } + listOf("deepseek-chat", "deepseek-reasoner", "gemini-2.5-flash", "gemini-2.5-pro")).distinct()
                     modelChoices.forEach { m ->
                         val sel = selectedModel == m
                         Box(
@@ -869,37 +857,50 @@ private fun ApiRelayModeScreen(
                                         }
                                     )
                                 }
-                                Text("模型: ${ch.defaultModel} · 请求 ${ch.totalRequests} 次", fontSize = 12.sp, color = p.cyan)
+                                val modelCountLabel = if (ch.models.size > 1) " (共${ch.models.size}个可选)" else ""
+                                Text("当前模型: ${ch.defaultModel}$modelCountLabel · 请求 ${ch.totalRequests} 次", fontSize = 12.sp, color = p.cyan)
                                 Text("地址: ${ch.baseUrl}", fontSize = 11.sp, color = p.textSub, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                val st = channelStatusMap[ch.id]
+                                if (st != null) {
+                                    Text(
+                                        text = st.second,
+                                        fontSize = 11.sp,
+                                        color = if (st.first) p.green else p.red,
+                                        lineHeight = 16.sp
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     OutlinedButton(
                                         enabled = testingId == null,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                         onClick = {
                                             testingId = ch.id
                                             scope.launch {
                                                 val t0 = System.currentTimeMillis()
-                                                val res = ApiRelayServer.directChat(
-                                                    context = context,
-                                                    messages = listOf(ChatMessage("user", "请只回复两个字：正常")),
-                                                    model = ch.defaultModel
-                                                )
+                                                val res = ApiRelayServer.testSingleChannel(ch)
                                                 val ms = System.currentTimeMillis() - t0
-                                                val toastMsg = res.fold(
-                                                    onSuccess = { "✅ 连通成功 (${ms}ms): ${it.take(20)}" },
-                                                    onFailure = { "❌ 测试失败: ${it.message?.take(45)}" }
+                                                val pair = res.fold(
+                                                    onSuccess = { true to "✅ 连通成功 (${ms}ms): ${it.take(24)}" },
+                                                    onFailure = { false to "❌ ${it.message ?: "连接失败"}" }
                                                 )
-                                                Toast.makeText(context, toastMsg, Toast.LENGTH_LONG).show()
+                                                channelStatusMap = channelStatusMap + (ch.id to pair)
                                                 testingId = null
                                             }
                                         }
-                                    ) { Text(if (testingId == ch.id) "测试中..." else "测通不通", fontSize = 12.sp, color = p.green) }
-                                    OutlinedButton(onClick = {
-                                        editingChannel = ch
-                                        showAddChannel = true
-                                    }) { Text("编辑", fontSize = 12.sp) }
-                                    OutlinedButton(onClick = {
-                                        HubStore.saveChannels(context, channels.filterNot { it.id == ch.id })
-                                    }) { Text("删除", fontSize = 12.sp, color = p.red) }
+                                    ) { Text(if (testingId == ch.id) "测试中..." else "测通不通", fontSize = 11.sp, color = p.green) }
+                                    OutlinedButton(
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        onClick = {
+                                            editingChannel = ch
+                                            showAddChannel = true
+                                        }
+                                    ) { Text("编辑/选模型", fontSize = 11.sp) }
+                                    OutlinedButton(
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        onClick = {
+                                            HubStore.saveChannels(context, channels.filterNot { it.id == ch.id })
+                                        }
+                                    ) { Text("删除", fontSize = 11.sp, color = p.red) }
                                 }
                             }
                         }
@@ -989,19 +990,41 @@ private fun ChannelEditDialog(
     onDismiss: () -> Unit,
     onSave: (ApiChannel) -> Unit
 ) {
+    val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf(initial.name) }
     var protocol by remember { mutableStateOf(initial.protocol) }
     var baseUrl by remember { mutableStateOf(initial.baseUrl) }
     var apiKey by remember { mutableStateOf(initial.apiKey) }
     var model by remember { mutableStateOf(initial.defaultModel) }
+    var fetchedModels by remember {
+        mutableStateOf(
+            (listOf(initial.defaultModel) + initial.models).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        )
+    }
+    var selectedModels by remember {
+        mutableStateOf(
+            (if (initial.models.isNotEmpty()) initial.models else listOf(initial.defaultModel))
+                .map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        )
+    }
+    var modelFilter by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var statusOk by remember { mutableStateOf<Boolean?>(null) }
+    var statusMsg by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("配置 AI 通道") },
+        title = { Text("配置 AI 通道 & 检测模型", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("GEMINI" to "Google Gemini", "OPENAI" to "DeepSeek / 一折站").forEach { (proto, label) ->
+                    listOf("OPENAI" to "DeepSeek / 中转站", "GEMINI" to "Google Gemini").forEach { (proto, label) ->
                         val sel = protocol == proto
                         Box(
                             modifier = Modifier
@@ -1011,11 +1034,11 @@ private fun ChannelEditDialog(
                                 .clickable {
                                     protocol = proto
                                     if (proto == "GEMINI") {
-                                        if (baseUrl.contains("deepseek")) baseUrl = "https://generativelanguage.googleapis.com"
-                                        if (model.contains("deepseek")) model = "gemini-2.5-flash"
+                                        if (baseUrl.contains("deepseek") || baseUrl.isBlank()) baseUrl = "https://generativelanguage.googleapis.com"
+                                        if (model.contains("deepseek") || model.isBlank()) model = "gemini-2.5-flash"
                                     } else {
-                                        if (baseUrl.contains("googleapis")) baseUrl = "https://api.deepseek.com"
-                                        if (model.contains("gemini")) model = "deepseek-chat"
+                                        if (baseUrl.contains("googleapis") || baseUrl.isBlank()) baseUrl = "https://api.deepseek.com"
+                                        if (model.contains("gemini") || model.isBlank()) model = "deepseek-chat"
                                     }
                                 }
                                 .padding(vertical = 8.dp),
@@ -1025,136 +1048,249 @@ private fun ChannelEditDialog(
                         }
                     }
                 }
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("名称") })
-                OutlinedTextField(value = baseUrl, onValueChange = { baseUrl = it }, label = { Text("接口地址 (Base URL)") })
-                OutlinedTextField(value = apiKey, onValueChange = { apiKey = it }, label = { Text("API Key (sk- 或 AIza 开头)") })
-                OutlinedTextField(value = model, onValueChange = { model = it }, label = { Text("模型名 (如 gemini-2.5-flash / deepseek-chat)") })
+
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("通道名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = baseUrl,
+                    onValueChange = { baseUrl = it },
+                    label = { Text("接口地址 (如 https://api.deepseek.com)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    label = { Text("API Key (sk- 或 AIza 开头)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                // 小万风格：直接检测并拉取模型列表 + 一键测通不通
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        enabled = !busy,
+                        modifier = Modifier.weight(1.2f),
+                        colors = ButtonDefaults.buttonColors(containerColor = p.cyan),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        onClick = {
+                            busy = true
+                            statusOk = null
+                            statusMsg = "正在连接接口并拉取可用模型..."
+                            val draft = initial.copy(
+                                name = name.ifBlank { "AI通道" },
+                                protocol = protocol,
+                                baseUrl = baseUrl,
+                                apiKey = apiKey,
+                                defaultModel = model
+                            )
+                            scope.launch {
+                                val t0 = System.currentTimeMillis()
+                                val res = ApiRelayServer.fetchModels(draft)
+                                val ms = System.currentTimeMillis() - t0
+                                res.fold(
+                                    onSuccess = { list ->
+                                        fetchedModels = list
+                                        if (model.isBlank() || !list.contains(model)) {
+                                            model = list.first()
+                                        }
+                                        selectedModels = (selectedModels.intersect(list.toSet()) + model).toSet()
+                                        statusOk = true
+                                        statusMsg = "✅ 连通成功 (${ms}ms)，检测到 ${list.size} 个模型，点下方可直接勾选"
+                                    },
+                                    onFailure = { err ->
+                                        statusOk = false
+                                        statusMsg = "❌ ${err.message ?: "检测失败"}"
+                                    }
+                                )
+                                busy = false
+                            }
+                        }
+                    ) {
+                        Text(if (busy) "检测中..." else "🔍 检测模型", fontSize = 12.sp, color = p.onAccent, fontWeight = FontWeight.Bold)
+                    }
+
+                    OutlinedButton(
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        onClick = {
+                            busy = true
+                            statusOk = null
+                            statusMsg = "正在发送测试对话..."
+                            val draft = initial.copy(
+                                name = name.ifBlank { "AI通道" },
+                                protocol = protocol,
+                                baseUrl = baseUrl,
+                                apiKey = apiKey,
+                                defaultModel = model
+                            )
+                            scope.launch {
+                                val t0 = System.currentTimeMillis()
+                                val res = ApiRelayServer.testSingleChannel(draft)
+                                val ms = System.currentTimeMillis() - t0
+                                res.fold(
+                                    onSuccess = { reply ->
+                                        statusOk = true
+                                        statusMsg = "✅ 对话测通 (${ms}ms)：${reply.take(24)}"
+                                    },
+                                    onFailure = { err ->
+                                        statusOk = false
+                                        statusMsg = "❌ ${err.message ?: "测试失败"}"
+                                    }
+                                )
+                                busy = false
+                            }
+                        }
+                    ) {
+                        Text("⚡ 测通不通", fontSize = 12.sp, color = p.green, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                if (statusMsg.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                when (statusOk) {
+                                    true -> p.green.copy(alpha = 0.12f)
+                                    false -> p.red.copy(alpha = 0.12f)
+                                    null -> p.cardInner
+                                }
+                            )
+                            .border(
+                                1.dp,
+                                when (statusOk) {
+                                    true -> p.green.copy(alpha = 0.5f)
+                                    false -> p.red.copy(alpha = 0.5f)
+                                    null -> p.border
+                                },
+                                RoundedCornerShape(8.dp)
+                            )
+                            .padding(8.dp)
+                    ) {
+                        Text(
+                            text = statusMsg,
+                            fontSize = 11.sp,
+                            color = when (statusOk) {
+                                true -> p.green
+                                false -> p.red
+                                null -> p.textSub
+                            },
+                            lineHeight = 16.sp
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = model,
+                    onValueChange = { model = it },
+                    label = { Text("当前默认模型 (可手动填或点下方选)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (fetchedModels.isNotEmpty()) {
+                    if (fetchedModels.size > 6) {
+                        OutlinedTextField(
+                            value = modelFilter,
+                            onValueChange = { modelFilter = it },
+                            label = { Text("筛选模型关键词 (如 deepseek / flash / pro)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    val visibleModels = remember(fetchedModels, modelFilter) {
+                        if (modelFilter.isBlank()) fetchedModels
+                        else fetchedModels.filter { it.contains(modelFilter.trim(), ignoreCase = true) }
+                    }
+                    Text(
+                        text = "可用模型 (${visibleModels.size})：点选设为默认，勾选加入聊天快捷栏",
+                        fontSize = 11.sp,
+                        color = p.textSub
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 160.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(p.cardInner)
+                            .border(1.dp, p.border, RoundedCornerShape(8.dp))
+                            .verticalScroll(rememberScrollState())
+                            .padding(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        visibleModels.take(60).forEach { mName ->
+                            val isDefault = model.equals(mName, ignoreCase = true)
+                            val isChecked = selectedModels.contains(mName) || isDefault
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (isDefault) p.cyan.copy(alpha = 0.16f) else Color.Transparent)
+                                    .clickable {
+                                        model = mName
+                                        selectedModels = selectedModels + mName
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = mName,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isDefault) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (isDefault) p.cyan else p.textMain,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (isDefault) "★ 默认" else if (isChecked) "✓ 已选" else "+ 选入",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isDefault) p.cyan else if (isChecked) p.green else p.textSub,
+                                    modifier = Modifier.clickable {
+                                        selectedModels = if (isChecked && !isDefault) {
+                                            selectedModels - mName
+                                        } else {
+                                            selectedModels + mName
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
             Button(onClick = {
+                val finalDefault = model.trim().ifBlank { if (protocol == "GEMINI") "gemini-2.5-flash" else "deepseek-chat" }
+                val finalModels = (listOf(finalDefault) + selectedModels).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
                 onSave(
                     initial.copy(
                         name = name.ifBlank { "AI通道" },
                         protocol = protocol,
-                        baseUrl = baseUrl.trim(),
-                        apiKey = apiKey.trim(),
-                        defaultModel = model.trim().ifBlank { if (protocol == "GEMINI") "gemini-2.5-flash" else "deepseek-chat" }
+                        baseUrl = ApiRelayServer.cleanBaseUrl(baseUrl),
+                        apiKey = ApiRelayServer.cleanApiKey(apiKey),
+                        defaultModel = finalDefault,
+                        models = finalModels
                     )
                 )
             }) { Text("保存") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
-}
-
-// ============================================================================
-// Cross-Device 1-Second LAN Clipboard Screen
-// ============================================================================
-@Composable
-private fun LanClipboardScreen(
-    cfg: HubConfig,
-    p: HubPalette,
-    lanIp: String,
-    clips: List<ClipItem>,
-    onBack: () -> Unit
-) {
-    val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
-    var draft by remember { mutableStateOf("") }
-    val clipUrl = "http://$lanIp:${cfg.apiPort}/clip"
-
-    Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            TextButton(onClick = onBack) { Text("← 返回大厅", color = p.purple) }
-            Text("跨设备 1 秒剪贴板", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = p.textMain)
-            TextButton(onClick = {
-                clipboard.setText(AnnotatedString(clipUrl))
-                Toast.makeText(context, "已复制剪贴板网址", Toast.LENGTH_SHORT).show()
-            }) { Text("复制网址", color = p.cyan, fontSize = 12.sp) }
-        }
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(p.card)
-                .border(1.dp, p.purple.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("另一台手机扫码直连剪贴板：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.purple)
-                    Text(clipUrl, fontSize = 12.sp, color = p.textSub)
-                }
-                QrCodeCard(url = clipUrl, size = 92.dp, borderColor = p.purple.copy(alpha = 0.45f))
-            }
-            Button(
-                onClick = {
-                    val txt = clipboard.getText()?.text?.trim() ?: ""
-                    if (txt.isNotEmpty()) {
-                        HubStore.addClip(context, txt, "华为手机剪贴板")
-                        Toast.makeText(context, "已 1 秒同步到所有设备！", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(context, "本机剪贴板为空", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(containerColor = p.purple)
-            ) {
-                Text("一键把本机剪贴板传给电脑", color = p.onAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    placeholder = { Text("或直接输入文字/链接发送...", fontSize = 12.sp) },
-                    modifier = Modifier.weight(1f),
-                    maxLines = 2
-                )
-                Button(
-                    enabled = draft.isNotBlank(),
-                    onClick = {
-                        HubStore.addClip(context, draft.trim(), "华为手机")
-                        draft = ""
-                    }
-                ) { Text("发送", fontSize = 12.sp) }
-            }
-        }
-
-        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(clips, key = { it.id }) { item ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(p.card)
-                        .border(1.dp, p.border, RoundedCornerShape(12.dp))
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(item.text, fontSize = 14.sp, color = p.textMain)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("${item.source} · ${HubStore.formatTime(item.timestamp)}", fontSize = 11.sp, color = p.textSub)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(onClick = {
-                                clipboard.setText(AnnotatedString(item.text))
-                                Toast.makeText(context, "已复制到本机剪贴板", Toast.LENGTH_SHORT).show()
-                            }) { Text("复制", color = p.green, fontSize = 12.sp) }
-                            TextButton(onClick = { HubStore.deleteClip(context, item.id) }) {
-                                Text("删除", color = p.red, fontSize = 12.sp)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 // ============================================================================

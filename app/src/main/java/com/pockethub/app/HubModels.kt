@@ -15,6 +15,7 @@ data class ApiChannel(
     val baseUrl: String,
     val apiKey: String,
     val defaultModel: String = "deepseek-chat",
+    val models: List<String> = emptyList(),
     val enabled: Boolean = true,
     val priority: Int = 1,
     val totalRequests: Int = 0,
@@ -171,6 +172,14 @@ object HubStore {
                         baseUrl = o.optString("baseUrl", ""),
                         apiKey = o.optString("apiKey", ""),
                         defaultModel = o.optString("defaultModel", "deepseek-chat"),
+                        models = run {
+                            val mArr = o.optJSONArray("models")
+                            if (mArr != null) {
+                                (0 until mArr.length()).mapNotNull { idx ->
+                                    mArr.optString(idx, "").trim().takeIf { it.isNotEmpty() }
+                                }
+                            } else emptyList()
+                        },
                         enabled = o.optBoolean("enabled", true),
                         priority = o.optInt("priority", i + 1),
                         totalRequests = o.optInt("totalRequests", 0),
@@ -193,6 +202,7 @@ object HubStore {
                 put("baseUrl", ch.baseUrl.trim())
                 put("apiKey", ch.apiKey.trim())
                 put("defaultModel", ch.defaultModel.trim().ifEmpty { "deepseek-chat" })
+                put("models", JSONArray().apply { ch.models.distinct().forEach { put(it) } })
                 put("enabled", ch.enabled)
                 put("priority", idx + 1)
                 put("totalRequests", ch.totalRequests)
