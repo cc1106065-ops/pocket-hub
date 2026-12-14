@@ -117,7 +117,7 @@ private fun PocketHubRoot() {
     var battery by remember { mutableStateOf(NetworkUtils.getBatteryStatus(context)) }
 
     DisposableEffect(Unit) {
-        val listener = { tick++ }
+        val listener: () -> Unit = { tick += 1 }
         HubStore.addListener(listener)
         onDispose { HubStore.removeListener(listener) }
     }
