@@ -78,7 +78,8 @@ data class HubConfig(
     val autoDownloadPromptInstall: Boolean = true,
     val updateCheckSeconds: Int = 15,
     val batteryAlertTempC: Float = 42.0f,
-    val keepScreenOnAi: Boolean = true
+    val keepScreenOnAi: Boolean = true,
+    val darkMode: Boolean = false
 )
 
 object PromptPresets {
@@ -130,7 +131,8 @@ object HubStore {
             autoDownloadPromptInstall = sp.getBoolean("auto_download_install", true),
             updateCheckSeconds = sp.getInt("update_check_sec", 15).coerceIn(5, 600),
             batteryAlertTempC = sp.getFloat("battery_alert_temp", 42.0f),
-            keepScreenOnAi = sp.getBoolean("keep_screen_on_ai", true)
+            keepScreenOnAi = sp.getBoolean("keep_screen_on_ai", true),
+            darkMode = sp.getBoolean("dark_mode", false)
         )
     }
 
@@ -148,6 +150,7 @@ object HubStore {
             .putInt("update_check_sec", cfg.updateCheckSeconds.coerceIn(5, 600))
             .putFloat("battery_alert_temp", cfg.batteryAlertTempC)
             .putBoolean("keep_screen_on_ai", cfg.keepScreenOnAi)
+            .putBoolean("dark_mode", cfg.darkMode)
             .apply()
         notifyChanged()
     }

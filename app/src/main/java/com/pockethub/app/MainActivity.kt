@@ -43,6 +43,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -67,54 +68,68 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 
-private val BgDark = Color(0xFF0B1220)
-private val CardDark = Color(0xFF151F32)
-private val CardBorder = Color(0xFF26354F)
-private val AccentCyan = Color(0xFF38BDF8)
-private val AccentGreen = Color(0xFF34D399)
-private val AccentAmber = Color(0xFFFBBF24)
-private val AccentPurple = Color(0xFFA78BFA)
-private val AccentRed = Color(0xFFF87171)
-private val TextMain = Color(0xFFF1F5F9)
-private val TextSub = Color(0xFF94A3B8)
+private data class HubPalette(
+    val bg: Color,
+    val card: Color,
+    val cardInner: Color,
+    val border: Color,
+    val cyan: Color,
+    val green: Color,
+    val amber: Color,
+    val purple: Color,
+    val red: Color,
+    val textMain: Color,
+    val textSub: Color,
+    val onAccent: Color,
+    val updateReadyBg: Color
+)
+
+private val LightPalette = HubPalette(
+    bg = Color(0xFFF3F6FB),
+    card = Color(0xFFFFFFFF),
+    cardInner = Color(0xFFF1F5F9),
+    border = Color(0xFFDCE3EE),
+    cyan = Color(0xFF0284C7),
+    green = Color(0xFF059669),
+    amber = Color(0xFFD97706),
+    purple = Color(0xFF7C3AED),
+    red = Color(0xFFDC2626),
+    textMain = Color(0xFF0F172A),
+    textSub = Color(0xFF475569),
+    onAccent = Color(0xFFFFFFFF),
+    updateReadyBg = Color(0xFFDCFCE7)
+)
+
+private val DarkPalette = HubPalette(
+    bg = Color(0xFF0B1220),
+    card = Color(0xFF151F32),
+    cardInner = Color(0xFF0B1220),
+    border = Color(0xFF26354F),
+    cyan = Color(0xFF38BDF8),
+    green = Color(0xFF34D399),
+    amber = Color(0xFFFBBF24),
+    purple = Color(0xFFA78BFA),
+    red = Color(0xFFF87171),
+    textMain = Color(0xFFF1F5F9),
+    textSub = Color(0xFF94A3B8),
+    onAccent = Color(0xFF0B1220),
+    updateReadyBg = Color(0xFF064E3B)
+)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         HubForegroundService.sync(this)
         setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = AccentCyan,
-                    secondary = AccentGreen,
-                    background = BgDark,
-                    surface = CardDark,
-                    onBackground = TextMain,
-                    onSurface = TextMain
-                )
-            ) {
-                Surface(modifier = Modifier.fillMaxSize(), color = BgDark) {
-                    PocketHubRoot()
-                }
-            }
+            PocketHubAppShell()
         }
     }
 }
 
 @Composable
-private fun PocketHubRoot() {
+private fun PocketHubAppShell() {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-
-    // 0 = Home, 1 = AI Chat & Relay, 2 = Glue Server, 3 = LAN File Vault, 4 = 1-Sec LAN Clipboard
-    var currentScreen by remember { mutableIntStateOf(0) }
     var tick by remember { mutableIntStateOf(0) }
-    var showSettingsDialog by remember { mutableStateOf(false) }
-
-    var updateStatus by remember { mutableStateOf("实时监测中（每 15 秒检测新版本）") }
-    var downloadedApk by remember { mutableStateOf<File?>(null) }
-    var isUpdating by remember { mutableStateOf(false) }
-    var battery by remember { mutableStateOf(NetworkUtils.getBatteryStatus(context)) }
 
     DisposableEffect(Unit) {
         val listener: () -> Unit = { tick += 1 }
@@ -123,6 +138,47 @@ private fun PocketHubRoot() {
     }
 
     val cfg = remember(tick) { HubStore.loadConfig(context) }
+    val p = if (cfg.darkMode) DarkPalette else LightPalette
+    val scheme = if (cfg.darkMode) {
+        darkColorScheme(
+            primary = p.cyan,
+            secondary = p.green,
+            background = p.bg,
+            surface = p.card,
+            onBackground = p.textMain,
+            onSurface = p.textMain
+        )
+    } else {
+        lightColorScheme(
+            primary = p.cyan,
+            secondary = p.green,
+            background = p.bg,
+            surface = p.card,
+            onBackground = p.textMain,
+            onSurface = p.textMain
+        )
+    }
+
+    MaterialTheme(colorScheme = scheme) {
+        Surface(modifier = Modifier.fillMaxSize(), color = p.bg) {
+            PocketHubRoot(cfg = cfg, tick = tick, p = p)
+        }
+    }
+}
+
+@Composable
+private fun PocketHubRoot(cfg: HubConfig, tick: Int, p: HubPalette) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var currentScreen by remember { mutableIntStateOf(0) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
+
+    var updateStatus by remember { mutableStateOf("实时监测中（每 ${cfg.updateCheckSeconds} 秒检测）") }
+    var downloadedApk by remember { mutableStateOf<File?>(null) }
+    var isUpdating by remember { mutableStateOf(false) }
+    var battery by remember { mutableStateOf(NetworkUtils.getBatteryStatus(context)) }
+
     val channels = remember(tick) { HubStore.loadChannels(context) }
     val apiLogs = remember(tick) { HubStore.loadApiLogs(context) }
     val glueTasks = remember(tick) { HubStore.loadGlueTasks(context) }
@@ -130,7 +186,6 @@ private fun PocketHubRoot() {
     val clips = remember(tick) { HubStore.loadClips(context) }
     val lanIp = remember(tick) { NetworkUtils.getLocalIpAddress() }
 
-    // Keep screen on when in AI Chat mode if enabled
     DisposableEffect(currentScreen, cfg.keepScreenOnAi) {
         val act = context as? Activity
         if (currentScreen == 1 && cfg.keepScreenOnAi) {
@@ -143,7 +198,6 @@ private fun PocketHubRoot() {
         }
     }
 
-    // Refresh battery status every 15s
     LaunchedEffect(Unit) {
         while (true) {
             battery = NetworkUtils.getBatteryStatus(context)
@@ -189,7 +243,6 @@ private fun PocketHubRoot() {
         }
     }
 
-    // Ultra-fast continuous polling (default every 15 seconds)
     LaunchedEffect(cfg.autoCheckUpdate, cfg.githubRepo, cfg.updateCheckSeconds) {
         if (!cfg.autoCheckUpdate) return@LaunchedEffect
         delay(1500L)
@@ -204,6 +257,7 @@ private fun PocketHubRoot() {
     when (currentScreen) {
         0 -> HomeSelectorScreen(
             cfg = cfg,
+            p = p,
             lanIp = lanIp,
             battery = battery,
             channelsCount = channels.count { it.enabled },
@@ -211,6 +265,9 @@ private fun PocketHubRoot() {
             clipsCount = clips.size,
             updateStatus = updateStatus,
             hasDownloadedApk = downloadedApk != null,
+            onToggleTheme = {
+                HubStore.saveConfig(context, cfg.copy(darkMode = !cfg.darkMode))
+            },
             onCheckOrInstallUpdate = {
                 val apk = downloadedApk
                 if (apk != null && apk.exists()) {
@@ -236,6 +293,7 @@ private fun PocketHubRoot() {
         )
         1 -> ApiRelayModeScreen(
             cfg = cfg,
+            p = p,
             lanIp = lanIp,
             channels = channels,
             logs = apiLogs,
@@ -250,6 +308,7 @@ private fun PocketHubRoot() {
         )
         2 -> GlueServerModeScreen(
             cfg = cfg,
+            p = p,
             tasks = glueTasks,
             logs = glueLogs,
             onBack = { currentScreen = 0 },
@@ -260,6 +319,7 @@ private fun PocketHubRoot() {
         )
         3 -> LanFileVaultScreen(
             cfg = cfg,
+            p = p,
             lanIp = lanIp,
             onBack = { currentScreen = 0 },
             onToggleRunning = { on ->
@@ -269,6 +329,7 @@ private fun PocketHubRoot() {
         )
         4 -> LanClipboardScreen(
             cfg = cfg,
+            p = p,
             lanIp = lanIp,
             clips = clips,
             onBack = { currentScreen = 0 }
@@ -278,6 +339,7 @@ private fun PocketHubRoot() {
     if (showSettingsDialog) {
         HubSettingsDialog(
             cfg = cfg,
+            p = p,
             onDismiss = { showSettingsDialog = false },
             onSave = { newCfg ->
                 HubStore.saveConfig(context, newCfg)
@@ -296,6 +358,7 @@ private fun PocketHubRoot() {
 @Composable
 private fun HomeSelectorScreen(
     cfg: HubConfig,
+    p: HubPalette,
     lanIp: String,
     battery: BatteryStatus,
     channelsCount: Int,
@@ -303,6 +366,7 @@ private fun HomeSelectorScreen(
     clipsCount: Int,
     updateStatus: String,
     hasDownloadedApk: Boolean,
+    onToggleTheme: () -> Unit,
     onCheckOrInstallUpdate: () -> Unit,
     onOpenSettings: () -> Unit,
     onToggleApi: (Boolean) -> Unit,
@@ -328,30 +392,44 @@ private fun HomeSelectorScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
-                Text("极客中枢 PocketHub", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = TextMain)
+            Column(modifier = Modifier.weight(1f)) {
+                Text("极客中枢 PocketHub", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = p.textMain)
                 Text(
-                    text = "v${BuildConfig.VERSION_NAME} · $lanIp · 电量 ${battery.levelPct}% · ${battery.tempC}°C${if (battery.isCharging) " 充电" else ""}",
+                    text = "v${BuildConfig.VERSION_NAME} · $lanIp · ${battery.levelPct}% · ${battery.tempC}°C${if (battery.isCharging) " 充电" else ""}",
                     fontSize = 12.sp,
-                    color = if (isHot) AccentRed else AccentCyan
+                    color = if (isHot) p.red else p.cyan
                 )
             }
-            OutlinedButton(
-                onClick = onOpenSettings,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                shape = RoundedCornerShape(10.dp)
-            ) {
-                Text("设置/保活", fontSize = 12.sp, color = TextMain)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(p.card)
+                        .border(1.dp, p.border, RoundedCornerShape(10.dp))
+                        .clickable { onToggleTheme() }
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                ) {
+                    Text(if (cfg.darkMode) "☀️ 白天" else "🌙 深色", fontSize = 12.sp, color = p.textMain, fontWeight = FontWeight.Medium)
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(p.card)
+                        .border(1.dp, p.border, RoundedCornerShape(10.dp))
+                        .clickable { onOpenSettings() }
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                ) {
+                    Text("设置", fontSize = 12.sp, color = p.textMain, fontWeight = FontWeight.Medium)
+                }
             }
         }
 
-        // Fast Real-time OTA Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
-                .background(if (hasDownloadedApk) Color(0xFF064E3B) else CardDark)
-                .border(1.dp, if (hasDownloadedApk) AccentGreen else CardBorder, RoundedCornerShape(12.dp))
+                .background(if (hasDownloadedApk) p.updateReadyBg else p.card)
+                .border(1.dp, if (hasDownloadedApk) p.green else p.border, RoundedCornerShape(12.dp))
                 .clickable { onCheckOrInstallUpdate() }
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -362,77 +440,76 @@ private fun HomeSelectorScreen(
                     text = if (hasDownloadedApk) "新版本已下好，点此继续安装" else "多线路高速实时自动更新",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (hasDownloadedApk) AccentGreen else TextMain
+                    color = if (hasDownloadedApk) p.green else p.textMain
                 )
-                Text(text = updateStatus, fontSize = 12.sp, color = TextSub)
+                Text(text = updateStatus, fontSize = 12.sp, color = p.textSub)
             }
             Text(
                 text = if (hasDownloadedApk) "安装 →" else "立刻查",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
-                color = AccentCyan
+                color = p.cyan
             )
         }
 
-        // Mode 1: AI Relay & Always-On Gemini/DeepSeek Chat
         ModeCard(
+            p = p,
             badge = "模式一 · AI 科研挂机",
             title = "Gemini + DeepSeek 聚合中转 & 聊天",
-            subtitle = "支持 Google Gemini 原生 + DeepSeek / 一折站，内置科研/润色/代码角色，支持屏幕常亮随时提问",
+            subtitle = "支持 Google Gemini 原生 + DeepSeek / 一折站，内置科研/润色/代码角色，支持屏幕常亮",
             statusLine = if (cfg.apiEnabled) "运行中 · http://$lanIp:${cfg.apiPort} · $channelsCount 条通道"
             else "未启动 · $channelsCount 条通道 · 点击直接聊天/配置",
-            accent = AccentCyan,
+            accent = p.cyan,
             enabled = cfg.apiEnabled,
             onToggle = onToggleApi,
             onClick = { onEnterMode(1) }
         )
 
-        // Bonus Quick Card: 1-Sec Cross-Device LAN Clipboard
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(14.dp))
-                .background(CardDark)
-                .border(1.dp, AccentPurple.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
+                .background(p.card)
+                .border(1.dp, p.purple.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
                 .clickable { onEnterMode(4) }
                 .padding(14.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("跨设备 1 秒剪贴板同步", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = AccentPurple)
+                Text("跨设备 1 秒剪贴板同步", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.purple)
                 Text(
-                    text = "手机/电脑/平板秒传文字和链接 · 网页 http://$lanIp:${cfg.apiPort}/clip · $clipsCount 条",
+                    text = "电脑/平板浏览器打开 http://$lanIp:${cfg.apiPort}/clip · 已存 $clipsCount 条",
                     fontSize = 12.sp,
-                    color = TextSub,
+                    color = p.textSub,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Text("打开 →", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = AccentPurple)
+            Text("打开 →", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.purple)
         }
 
-        // Mode 2: Glue Automation Server
         ModeCard(
+            p = p,
             badge = "模式二 · 自动化胶水",
             title = "24 小时监控与定时任务引擎",
             subtitle = "自动盯 GitHub 编译绿勾、监控网站接口、定时发 Webhook 通知",
             statusLine = if (cfg.glueEnabled) "运行中 · $glueTasksCount 个任务巡检中"
             else "未启动 · $glueTasksCount 个任务就绪",
-            accent = AccentAmber,
+            accent = p.amber,
             enabled = cfg.glueEnabled,
             onToggle = onToggleGlue,
             onClick = { onEnterMode(2) }
         )
 
-        // Mode 3: LAN File Vault
         ModeCard(
+            p = p,
             badge = "模式三 · 局域网秒传",
             title = "机身 32GB 零限速文件库",
             subtitle = "免内存卡，电脑/主力机浏览器打开拖拽秒传，传 APK 还能本机一键安装",
             statusLine = if (cfg.fileEnabled) "运行中 · http://$lanIp:${cfg.filePort} · 剩 ${NetworkUtils.formatBytes(availBytes)}"
             else "未启动 · $fileCount 个文件 · 剩 ${NetworkUtils.formatBytes(availBytes)}",
-            accent = AccentGreen,
+            accent = p.green,
             enabled = cfg.fileEnabled,
             onToggle = onToggleFile,
             onClick = { onEnterMode(3) }
@@ -442,6 +519,7 @@ private fun HomeSelectorScreen(
 
 @Composable
 private fun ModeCard(
+    p: HubPalette,
     badge: String,
     title: String,
     subtitle: String,
@@ -455,8 +533,8 @@ private fun ModeCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .background(CardDark)
-            .border(1.dp, if (enabled) accent.copy(alpha = 0.7f) else CardBorder, RoundedCornerShape(16.dp))
+            .background(p.card)
+            .border(1.dp, if (enabled) accent.copy(alpha = 0.6f) else p.border, RoundedCornerShape(16.dp))
             .clickable { onClick() }
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp)
@@ -470,7 +548,7 @@ private fun ModeCard(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .background(accent.copy(alpha = 0.18f))
+                        .background(accent.copy(alpha = 0.14f))
                         .padding(horizontal = 8.dp, vertical = 3.dp)
                 ) {
                     Text(badge, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = accent)
@@ -479,22 +557,22 @@ private fun ModeCard(
                     modifier = Modifier
                         .size(8.dp)
                         .clip(CircleShape)
-                        .background(if (enabled) AccentGreen else TextSub.copy(alpha = 0.4f))
+                        .background(if (enabled) p.green else p.textSub.copy(alpha = 0.35f))
                 )
             }
             Switch(
                 checked = enabled,
                 onCheckedChange = onToggle,
-                colors = SwitchDefaults.colors(checkedThumbColor = BgDark, checkedTrackColor = accent)
+                colors = SwitchDefaults.colors(checkedThumbColor = p.onAccent, checkedTrackColor = accent)
             )
         }
-        Text(title, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextMain)
-        Text(subtitle, fontSize = 12.sp, color = TextSub, lineHeight = 17.sp)
+        Text(title, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+        Text(subtitle, fontSize = 12.sp, color = p.textSub, lineHeight = 17.sp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .background(BgDark)
+                .background(p.cardInner)
                 .padding(horizontal = 10.dp, vertical = 7.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
@@ -502,7 +580,7 @@ private fun ModeCard(
             Text(
                 text = statusLine,
                 fontSize = 12.sp,
-                color = if (enabled) accent else TextSub,
+                color = if (enabled) accent else p.textSub,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
@@ -518,6 +596,7 @@ private fun ModeCard(
 @Composable
 private fun ApiRelayModeScreen(
     cfg: HubConfig,
+    p: HubPalette,
     lanIp: String,
     channels: List<ApiChannel>,
     logs: List<ApiLogEntry>,
@@ -535,7 +614,7 @@ private fun ApiRelayModeScreen(
     var chatMessages by remember {
         mutableStateOf(
             listOf(
-                ChatMessage("assistant", "已就绪！点上方「通道」可一键添加 Google Gemini 或 DeepSeek 一折站。本页面支持屏幕常亮挂机，随时随手提问。")
+                ChatMessage("assistant", "已就绪！点上方「通道」添加 Google Gemini 或 DeepSeek API Key 后，就能直接提问。点顶部「网页Gemini」也可直达官方网页版。")
             )
         )
     }
@@ -543,6 +622,7 @@ private fun ApiRelayModeScreen(
     var sending by remember { mutableStateOf(false) }
     var editingChannel by remember { mutableStateOf<ApiChannel?>(null) }
     var showAddChannel by remember { mutableStateOf(false) }
+    var testingId by remember { mutableStateOf<String?>(null) }
 
     Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
         Row(
@@ -550,20 +630,36 @@ private fun ApiRelayModeScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            TextButton(onClick = onBack) { Text("← 大厅", color = AccentCyan) }
-            Text("AI 科研 & 中转站", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextMain)
+            TextButton(onClick = onBack) { Text("← 大厅", color = p.cyan) }
+            Text("AI 科研 & 中转", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.textMain)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "网页Gemini",
+                    fontSize = 11.sp,
+                    color = p.purple,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(p.card)
+                        .border(1.dp, p.purple.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
+                        .clickable {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://gemini.google.com")))
+                            }
+                        }
+                        .padding(horizontal = 7.dp, vertical = 5.dp)
+                )
                 Text(
                     text = if (cfg.keepScreenOnAi) "常亮开" else "常亮关",
                     fontSize = 11.sp,
-                    color = if (cfg.keepScreenOnAi) AccentAmber else TextSub,
+                    color = if (cfg.keepScreenOnAi) p.amber else p.textSub,
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .background(CardDark)
+                        .background(p.card)
+                        .border(1.dp, p.border, RoundedCornerShape(6.dp))
                         .clickable { onToggleKeepScreen(!cfg.keepScreenOnAi) }
-                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                        .padding(horizontal = 7.dp, vertical = 5.dp)
                 )
-                Switch(checked = cfg.apiEnabled, onCheckedChange = onToggleRunning)
             }
         }
 
@@ -577,19 +673,19 @@ private fun ApiRelayModeScreen(
                     modifier = Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (selected) AccentCyan else CardDark)
+                        .background(if (selected) p.cyan else p.card)
+                        .border(1.dp, if (selected) p.cyan else p.border, RoundedCornerShape(10.dp))
                         .clickable { subTab = idx }
                         .padding(vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (selected) BgDark else TextMain)
+                    Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (selected) p.onAccent else p.textMain)
                 }
             }
         }
 
         when (subTab) {
             0 -> {
-                // Role & Model selector bar
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -602,11 +698,12 @@ private fun ApiRelayModeScreen(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(if (sel) AccentPurple else CardDark)
+                                .background(if (sel) p.purple else p.card)
+                                .border(1.dp, if (sel) p.purple else p.border, RoundedCornerShape(8.dp))
                                 .clickable { selectedRole = roleName }
                                 .padding(horizontal = 10.dp, vertical = 5.dp)
                         ) {
-                            Text(roleName, fontSize = 11.sp, color = if (sel) BgDark else TextMain, fontWeight = FontWeight.Medium)
+                            Text(roleName, fontSize = 11.sp, color = if (sel) p.onAccent else p.textMain, fontWeight = FontWeight.Medium)
                         }
                     }
                     val modelChoices = listOf("auto") + channels.filter { it.enabled }.map { it.defaultModel }.distinct()
@@ -615,11 +712,12 @@ private fun ApiRelayModeScreen(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(if (sel) AccentGreen else CardDark)
+                                .background(if (sel) p.green else p.card)
+                                .border(1.dp, if (sel) p.green else p.border, RoundedCornerShape(8.dp))
                                 .clickable { selectedModel = m }
                                 .padding(horizontal = 10.dp, vertical = 5.dp)
                         ) {
-                            Text(if (m == "auto") "自动模型" else m, fontSize = 11.sp, color = if (sel) BgDark else TextSub)
+                            Text(if (m == "auto") "自动模型" else m, fontSize = 11.sp, color = if (sel) p.onAccent else p.textSub)
                         }
                     }
                 }
@@ -638,15 +736,15 @@ private fun ApiRelayModeScreen(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(14.dp))
-                                    .background(if (isUser) Color(0xFF0284C7) else CardDark)
-                                    .border(1.dp, if (isUser) Color.Transparent else CardBorder, RoundedCornerShape(14.dp))
+                                    .background(if (isUser) p.cyan else p.card)
+                                    .border(1.dp, if (isUser) Color.Transparent else p.border, RoundedCornerShape(14.dp))
                                     .clickable {
                                         clipboard.setText(AnnotatedString(msg.content))
-                                        Toast.makeText(context, "已复制该条回复", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, "已复制该条内容", Toast.LENGTH_SHORT).show()
                                     }
                                     .padding(12.dp)
                             ) {
-                                Text(msg.content, color = TextMain, fontSize = 14.sp, lineHeight = 20.sp)
+                                Text(msg.content, color = if (isUser) p.onAccent else p.textMain, fontSize = 14.sp, lineHeight = 20.sp)
                             }
                         }
                     }
@@ -684,14 +782,13 @@ private fun ApiRelayModeScreen(
                                 sending = false
                             }
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan)
+                        colors = ButtonDefaults.buttonColors(containerColor = p.cyan)
                     ) {
-                        Text(if (sending) "..." else "发送", color = BgDark, fontWeight = FontWeight.Bold)
+                        Text(if (sending) "..." else "发送", color = p.onAccent, fontWeight = FontWeight.Bold)
                     }
                 }
             }
             1 -> {
-                // Quick 1-tap Presets for Google Gemini & DeepSeek!
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -699,7 +796,7 @@ private fun ApiRelayModeScreen(
                     Button(
                         onClick = {
                             editingChannel = ApiChannel(
-                                name = "Google Gemini 科研",
+                                name = "Google Gemini",
                                 protocol = "GEMINI",
                                 baseUrl = "https://generativelanguage.googleapis.com",
                                 apiKey = "",
@@ -708,9 +805,9 @@ private fun ApiRelayModeScreen(
                             showAddChannel = true
                         },
                         modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentPurple)
+                        colors = ButtonDefaults.buttonColors(containerColor = p.purple)
                     ) {
-                        Text("+ 加 Gemini", color = BgDark, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text("+ 加 Gemini", color = p.onAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     }
                     Button(
                         onClick = {
@@ -724,15 +821,15 @@ private fun ApiRelayModeScreen(
                             showAddChannel = true
                         },
                         modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentCyan)
+                        colors = ButtonDefaults.buttonColors(containerColor = p.cyan)
                     ) {
-                        Text("+ 加 DeepSeek/中转", color = BgDark, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text("+ 加 DeepSeek/中转", color = p.onAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     }
                 }
 
                 if (channels.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("点上方按钮一键添加 Google Gemini 或 DeepSeek API Key", color = TextSub, fontSize = 13.sp)
+                        Text("点上方按钮一键添加 Google Gemini 或 DeepSeek API Key", color = p.textSub, fontSize = 13.sp)
                     }
                 } else {
                     LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -741,8 +838,8 @@ private fun ApiRelayModeScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
-                                    .background(CardDark)
-                                    .border(1.dp, CardBorder, RoundedCornerShape(14.dp))
+                                    .background(p.card)
+                                    .border(1.dp, p.border, RoundedCornerShape(14.dp))
                                     .padding(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
@@ -751,7 +848,7 @@ private fun ApiRelayModeScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text("${ch.name} [${ch.protocol}]", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextMain)
+                                    Text("${ch.name} [${ch.protocol}]", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = p.textMain)
                                     Switch(
                                         checked = ch.enabled,
                                         onCheckedChange = { on ->
@@ -759,16 +856,37 @@ private fun ApiRelayModeScreen(
                                         }
                                     )
                                 }
-                                Text("模型: ${ch.defaultModel} · 请求 ${ch.totalRequests} 次", fontSize = 12.sp, color = AccentCyan)
-                                Text("地址: ${ch.baseUrl}", fontSize = 11.sp, color = TextSub, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("模型: ${ch.defaultModel} · 请求 ${ch.totalRequests} 次", fontSize = 12.sp, color = p.cyan)
+                                Text("地址: ${ch.baseUrl}", fontSize = 11.sp, color = p.textSub, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        enabled = testingId == null,
+                                        onClick = {
+                                            testingId = ch.id
+                                            scope.launch {
+                                                val t0 = System.currentTimeMillis()
+                                                val res = ApiRelayServer.directChat(
+                                                    context = context,
+                                                    messages = listOf(ChatMessage("user", "请只回复两个字：正常")),
+                                                    model = ch.defaultModel
+                                                )
+                                                val ms = System.currentTimeMillis() - t0
+                                                val toastMsg = res.fold(
+                                                    onSuccess = { "✅ 连通成功 (${ms}ms): ${it.take(20)}" },
+                                                    onFailure = { "❌ 测试失败: ${it.message?.take(45)}" }
+                                                )
+                                                Toast.makeText(context, toastMsg, Toast.LENGTH_LONG).show()
+                                                testingId = null
+                                            }
+                                        }
+                                    ) { Text(if (testingId == ch.id) "测试中..." else "测通不通", fontSize = 12.sp, color = p.green) }
                                     OutlinedButton(onClick = {
                                         editingChannel = ch
                                         showAddChannel = true
                                     }) { Text("编辑", fontSize = 12.sp) }
                                     OutlinedButton(onClick = {
                                         HubStore.saveChannels(context, channels.filterNot { it.id == ch.id })
-                                    }) { Text("删除", fontSize = 12.sp, color = AccentRed) }
+                                    }) { Text("删除", fontSize = 12.sp, color = p.red) }
                                 }
                             }
                         }
@@ -782,44 +900,53 @@ private fun ApiRelayModeScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
-                        .background(CardDark)
-                        .border(1.dp, AccentCyan.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                        .background(p.card)
+                        .border(1.dp, p.cyan.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("局域网中转服务开关", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                        Switch(checked = cfg.apiEnabled, onCheckedChange = onToggleRunning)
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("网页聊天 + 剪贴板地址", fontSize = 11.sp, color = TextSub)
-                            Text(webUrl, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = AccentCyan)
+                            Text("网页聊天 + 剪贴板地址", fontSize = 11.sp, color = p.textSub)
+                            Text(webUrl, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = p.cyan)
                         }
                         TextButton(onClick = {
                             clipboard.setText(AnnotatedString(webUrl))
                             Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
-                        }) { Text("复制", color = AccentGreen) }
+                        }) { Text("复制", color = p.green) }
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("OpenAI 兼容聚合网关 (Gemini/DeepSeek 通用)", fontSize = 11.sp, color = TextSub)
-                            Text(apiBase, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = AccentGreen)
+                            Text("OpenAI 兼容聚合网关 (Gemini/DeepSeek 通用)", fontSize = 11.sp, color = p.textSub)
+                            Text(apiBase, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = p.green)
                         }
                         TextButton(onClick = {
                             clipboard.setText(AnnotatedString(apiBase))
                             Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
-                        }) { Text("复制", color = AccentGreen) }
+                        }) { Text("复制", color = p.green) }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
                 LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(logs) { log ->
                         Row(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(CardDark).padding(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(p.card)
+                                .border(1.dp, p.border, RoundedCornerShape(10.dp))
+                                .padding(10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text("${log.channelName} · ${log.model}", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextMain)
-                                Text("${HubStore.formatTime(log.timestamp)} · ${log.summary}", fontSize = 11.sp, color = if (log.statusCode in 200..299) AccentGreen else AccentRed)
+                                Text("${log.channelName} · ${log.model}", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                                Text("${HubStore.formatTime(log.timestamp)} · ${log.summary}", fontSize = 11.sp, color = if (log.statusCode in 200..299) p.green else p.red)
                             }
-                            Text("${log.latencyMs}ms", fontSize = 11.sp, color = TextSub)
+                            Text("${log.latencyMs}ms", fontSize = 11.sp, color = p.textSub)
                         }
                     }
                 }
@@ -829,6 +956,7 @@ private fun ApiRelayModeScreen(
 
     if (showAddChannel && editingChannel != null) {
         ChannelEditDialog(
+            p = p,
             initial = editingChannel!!,
             onDismiss = { showAddChannel = false },
             onSave = { saved ->
@@ -843,6 +971,7 @@ private fun ApiRelayModeScreen(
 
 @Composable
 private fun ChannelEditDialog(
+    p: HubPalette,
     initial: ApiChannel,
     onDismiss: () -> Unit,
     onSave: (ApiChannel) -> Unit
@@ -859,16 +988,16 @@ private fun ChannelEditDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("GEMINI" to "Google Gemini", "OPENAI" to "DeepSeek / OpenAI").forEach { (p, label) ->
-                        val sel = protocol == p
+                    listOf("GEMINI" to "Google Gemini", "OPENAI" to "DeepSeek / 一折站").forEach { (proto, label) ->
+                        val sel = protocol == proto
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(if (sel) AccentCyan else BgDark)
+                                .background(if (sel) p.cyan else p.cardInner)
                                 .clickable {
-                                    protocol = p
-                                    if (p == "GEMINI") {
+                                    protocol = proto
+                                    if (proto == "GEMINI") {
                                         if (baseUrl.contains("deepseek")) baseUrl = "https://generativelanguage.googleapis.com"
                                         if (model.contains("deepseek")) model = "gemini-2.5-flash"
                                     } else {
@@ -879,13 +1008,13 @@ private fun ChannelEditDialog(
                                 .padding(vertical = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) BgDark else TextMain)
+                            Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.onAccent else p.textMain)
                         }
                     }
                 }
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("名称") })
                 OutlinedTextField(value = baseUrl, onValueChange = { baseUrl = it }, label = { Text("接口地址 (Base URL)") })
-                OutlinedTextField(value = apiKey, onValueChange = { apiKey = it }, label = { Text("API Key") })
+                OutlinedTextField(value = apiKey, onValueChange = { apiKey = it }, label = { Text("API Key (sk- 或 AIza 开头)") })
                 OutlinedTextField(value = model, onValueChange = { model = it }, label = { Text("模型名 (如 gemini-2.5-flash / deepseek-chat)") })
             }
         },
@@ -907,11 +1036,12 @@ private fun ChannelEditDialog(
 }
 
 // ============================================================================
-// Mode 4: Cross-Device 1-Second LAN Clipboard Screen
+// Cross-Device 1-Second LAN Clipboard Screen
 // ============================================================================
 @Composable
 private fun LanClipboardScreen(
     cfg: HubConfig,
+    p: HubPalette,
     lanIp: String,
     clips: List<ClipItem>,
     onBack: () -> Unit
@@ -927,40 +1057,38 @@ private fun LanClipboardScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            TextButton(onClick = onBack) { Text("← 返回大厅", color = AccentPurple) }
-            Text("跨设备 1 秒剪贴板", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextMain)
+            TextButton(onClick = onBack) { Text("← 返回大厅", color = p.purple) }
+            Text("跨设备 1 秒剪贴板", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = p.textMain)
             TextButton(onClick = {
                 clipboard.setText(AnnotatedString(clipUrl))
                 Toast.makeText(context, "已复制剪贴板网址", Toast.LENGTH_SHORT).show()
-            }) { Text("复制网址", color = AccentCyan, fontSize = 12.sp) }
+            }) { Text("复制网址", color = p.cyan, fontSize = 12.sp) }
         }
 
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(14.dp))
-                .background(CardDark)
-                .border(1.dp, AccentPurple.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                .background(p.card)
+                .border(1.dp, p.purple.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("电脑/主力机/平板浏览器打开：$clipUrl", fontSize = 12.sp, color = AccentPurple)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        val txt = clipboard.getText()?.text?.trim() ?: ""
-                        if (txt.isNotEmpty()) {
-                            HubStore.addClip(context, txt, "华为手机剪贴板")
-                            Toast.makeText(context, "已 1 秒同步到所有设备！", Toast.LENGTH_SHORT).show()
-                        } else {
-                            Toast.makeText(context, "本机剪贴板为空", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentPurple)
-                ) {
-                    Text("一键把本机剪贴板传给电脑", color = BgDark, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                }
+            Text("电脑/主力机/平板浏览器打开：$clipUrl", fontSize = 12.sp, color = p.purple)
+            Button(
+                onClick = {
+                    val txt = clipboard.getText()?.text?.trim() ?: ""
+                    if (txt.isNotEmpty()) {
+                        HubStore.addClip(context, txt, "华为手机剪贴板")
+                        Toast.makeText(context, "已 1 秒同步到所有设备！", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(context, "本机剪贴板为空", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = p.purple)
+            ) {
+                Text("一键把本机剪贴板传给电脑", color = p.onAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
@@ -986,24 +1114,21 @@ private fun LanClipboardScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
-                        .background(CardDark)
+                        .background(p.card)
+                        .border(1.dp, p.border, RoundedCornerShape(12.dp))
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(item.text, fontSize = 14.sp, color = TextMain)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("${item.source} · ${HubStore.formatTime(item.timestamp)}", fontSize = 11.sp, color = TextSub)
+                    Text(item.text, fontSize = 14.sp, color = p.textMain)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("${item.source} · ${HubStore.formatTime(item.timestamp)}", fontSize = 11.sp, color = p.textSub)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextButton(onClick = {
                                 clipboard.setText(AnnotatedString(item.text))
                                 Toast.makeText(context, "已复制到本机剪贴板", Toast.LENGTH_SHORT).show()
-                            }) { Text("复制", color = AccentGreen, fontSize = 12.sp) }
+                            }) { Text("复制", color = p.green, fontSize = 12.sp) }
                             TextButton(onClick = { HubStore.deleteClip(context, item.id) }) {
-                                Text("删除", color = AccentRed, fontSize = 12.sp)
+                                Text("删除", color = p.red, fontSize = 12.sp)
                             }
                         }
                     }
@@ -1019,6 +1144,7 @@ private fun LanClipboardScreen(
 @Composable
 private fun GlueServerModeScreen(
     cfg: HubConfig,
+    p: HubPalette,
     tasks: List<GlueTask>,
     logs: List<GlueLogEntry>,
     onBack: () -> Unit,
@@ -1028,22 +1154,18 @@ private fun GlueServerModeScreen(
     var showAddTask by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            TextButton(onClick = onBack) { Text("← 返回大厅", color = AccentAmber) }
-            Text("自动化胶水服务器", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextMain)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← 返回大厅", color = p.amber) }
+            Text("自动化胶水服务器", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = p.textMain)
             Switch(checked = cfg.glueEnabled, onCheckedChange = onToggleRunning)
         }
 
         Button(
             onClick = { showAddTask = true },
             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = AccentAmber)
+            colors = ButtonDefaults.buttonColors(containerColor = p.amber)
         ) {
-            Text("+ 新增定时监控 / Webhook 任务", color = BgDark, fontWeight = FontWeight.Bold)
+            Text("+ 新增定时监控 / Webhook 任务", color = p.onAccent, fontWeight = FontWeight.Bold)
         }
 
         LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1052,15 +1174,15 @@ private fun GlueServerModeScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
-                        .background(CardDark)
-                        .border(1.dp, CardBorder, RoundedCornerShape(14.dp))
+                        .background(p.card)
+                        .border(1.dp, p.border, RoundedCornerShape(14.dp))
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text(task.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextMain)
-                            Text("${task.type} · 每 ${task.intervalMinutes} 分钟", fontSize = 11.sp, color = AccentAmber)
+                            Text(task.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                            Text("${task.type} · 每 ${task.intervalMinutes} 分钟", fontSize = 11.sp, color = p.amber)
                         }
                         Switch(
                             checked = task.enabled,
@@ -1069,7 +1191,7 @@ private fun GlueServerModeScreen(
                             }
                         )
                     }
-                    Text("状态: ${task.lastStatus}", fontSize = 12.sp, color = TextSub)
+                    Text("状态: ${task.lastStatus}", fontSize = 12.sp, color = p.textSub)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = {
                             if (!cfg.glueEnabled) {
@@ -1081,7 +1203,7 @@ private fun GlueServerModeScreen(
                         }) { Text("立即跑一次", fontSize = 12.sp) }
                         OutlinedButton(onClick = {
                             HubStore.saveGlueTasks(context, tasks.filterNot { it.id == task.id })
-                        }) { Text("删除", fontSize = 12.sp, color = AccentRed) }
+                        }) { Text("删除", fontSize = 12.sp, color = p.red) }
                     }
                 }
             }
@@ -1106,11 +1228,11 @@ private fun GlueServerModeScreen(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(if (sel) AccentAmber else BgDark)
+                                    .background(if (sel) p.amber else p.cardInner)
                                     .clickable { type = k }
                                     .padding(horizontal = 8.dp, vertical = 6.dp)
                             ) {
-                                Text(label, fontSize = 11.sp, color = if (sel) BgDark else TextMain)
+                                Text(label, fontSize = 11.sp, color = if (sel) p.onAccent else p.textMain)
                             }
                         }
                     }
@@ -1141,11 +1263,12 @@ private fun GlueServerModeScreen(
 }
 
 // ============================================================================
-// Mode 3: LAN File Vault Screen (with 1-tap APK install!)
+// Mode 3: LAN File Vault Screen
 // ============================================================================
 @Composable
 private fun LanFileVaultScreen(
     cfg: HubConfig,
+    p: HubPalette,
     lanIp: String,
     onBack: () -> Unit,
     onToggleRunning: (Boolean) -> Unit
@@ -1161,13 +1284,9 @@ private fun LanFileVaultScreen(
     val vaultUrl = "http://$lanIp:${cfg.filePort}"
 
     Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            TextButton(onClick = onBack) { Text("← 返回大厅", color = AccentGreen) }
-            Text("局域网秒传文件库", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextMain)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← 返回大厅", color = p.green) }
+            Text("局域网秒传文件库", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = p.textMain)
             Switch(checked = cfg.fileEnabled, onCheckedChange = onToggleRunning)
         }
 
@@ -1175,51 +1294,56 @@ private fun LanFileVaultScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(14.dp))
-                .background(CardDark)
-                .border(1.dp, AccentGreen.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
+                .background(p.card)
+                .border(1.dp, p.green.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text("同一 Wi-Fi 下浏览器打开即可不限速秒传（传 APK 可在下方点安装）：", fontSize = 12.sp, color = TextSub)
+            Text("同一 Wi-Fi 下浏览器打开即可不限速秒传（传 APK 可直接点安装）：", fontSize = 12.sp, color = p.textSub)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text(vaultUrl, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = AccentGreen)
+                Text(vaultUrl, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.green)
                 Button(
                     onClick = {
                         clipboard.setText(AnnotatedString(vaultUrl))
                         Toast.makeText(context, "已复制网址", Toast.LENGTH_SHORT).show()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentGreen)
-                ) { Text("复制", color = BgDark, fontWeight = FontWeight.Bold) }
+                    colors = ButtonDefaults.buttonColors(containerColor = p.green)
+                ) { Text("复制", color = p.onAccent, fontWeight = FontWeight.Bold) }
             }
-            Text("机身内置存储 · 剩余 ${NetworkUtils.formatBytes(avail)} / 共 ${NetworkUtils.formatBytes(total)}", fontSize = 12.sp, color = TextSub)
+            Text("机身内置存储 · 剩余 ${NetworkUtils.formatBytes(avail)} / 共 ${NetworkUtils.formatBytes(total)}", fontSize = 12.sp, color = p.textSub)
         }
 
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("已存文件 (${files.size})", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextMain)
-            TextButton(onClick = { refreshTick++ }) { Text("刷新", color = AccentCyan) }
+            Text("已存文件 (${files.size})", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+            TextButton(onClick = { refreshTick++ }) { Text("刷新", color = p.cyan) }
         }
 
         LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(files, key = { it.absolutePath }) { f ->
                 Row(
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(CardDark).padding(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(p.card)
+                        .border(1.dp, p.border, RoundedCornerShape(12.dp))
+                        .padding(12.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text((if (f.isDirectory) "📁 " else "📄 ") + f.name, fontSize = 14.sp, color = TextMain, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(if (f.isDirectory) "文件夹" else NetworkUtils.formatBytes(f.length()), fontSize = 11.sp, color = TextSub)
+                        Text((if (f.isDirectory) "📁 " else "📄 ") + f.name, fontSize = 14.sp, color = p.textMain, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(if (f.isDirectory) "文件夹" else NetworkUtils.formatBytes(f.length()), fontSize = 11.sp, color = p.textSub)
                     }
                     Row {
                         if (!f.isDirectory && f.name.endsWith(".apk", ignoreCase = true)) {
                             TextButton(onClick = { AppUpdater.installApk(context, f) }) {
-                                Text("安装", color = AccentGreen, fontSize = 12.sp)
+                                Text("安装", color = p.green, fontSize = 12.sp)
                             }
                         }
                         TextButton(onClick = {
                             f.deleteRecursively()
                             refreshTick++
-                        }) { Text("删除", color = AccentRed, fontSize = 12.sp) }
+                        }) { Text("删除", color = p.red, fontSize = 12.sp) }
                     }
                 }
             }
@@ -1228,11 +1352,12 @@ private fun LanFileVaultScreen(
 }
 
 // ============================================================================
-// Settings & 24h Battery Guard / Real-time Update Dialog
+// Settings Dialog (includes Daytime / Dark Mode switch!)
 // ============================================================================
 @Composable
 private fun HubSettingsDialog(
     cfg: HubConfig,
+    p: HubPalette,
     onDismiss: () -> Unit,
     onSave: (HubConfig) -> Unit,
     onCheckUpdateNow: () -> Unit
@@ -1244,15 +1369,20 @@ private fun HubSettingsDialog(
     var mirror by remember { mutableStateOf(cfg.useChinaMirror) }
     var autoCheck by remember { mutableStateOf(cfg.autoCheckUpdate) }
     var autoInstall by remember { mutableStateOf(cfg.autoDownloadPromptInstall) }
+    var darkMode by remember { mutableStateOf(cfg.darkMode) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("设置 · 实时更新与电池保护") },
+        title = { Text("设置 · 外观与实时更新") },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("深色模式（关闭为清新白天模式）", fontSize = 13.sp)
+                    Switch(checked = darkMode, onCheckedChange = { darkMode = it })
+                }
                 OutlinedTextField(value = repo, onValueChange = { repo = it }, label = { Text("GitHub 更新仓库") })
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = checkSec, onValueChange = { checkSec = it }, label = { Text("检测间隔(秒)") }, modifier = Modifier.weight(1f))
@@ -1288,7 +1418,7 @@ private fun HubSettingsDialog(
                     }
                 ) { Text("华为 EMUI 忽略电池优化（24h 保活）", fontSize = 12.sp) }
                 OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = onCheckUpdateNow) {
-                    Text("立即检查更新", fontSize = 12.sp, color = AccentCyan)
+                    Text("立即检查更新", fontSize = 12.sp, color = p.cyan)
                 }
             }
         },
@@ -1301,7 +1431,8 @@ private fun HubSettingsDialog(
                         batteryAlertTempC = tempLimit.toFloatOrNull()?.coerceIn(35f, 55f) ?: 42f,
                         useChinaMirror = mirror,
                         autoCheckUpdate = autoCheck,
-                        autoDownloadPromptInstall = autoInstall
+                        autoDownloadPromptInstall = autoInstall,
+                        darkMode = darkMode
                     )
                 )
             }) { Text("保存") }
