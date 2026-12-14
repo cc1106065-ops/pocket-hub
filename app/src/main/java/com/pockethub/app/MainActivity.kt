@@ -1,16 +1,19 @@
 package com.pockethub.app
 
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,7 +25,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -71,6 +73,7 @@ private val CardBorder = Color(0xFF26354F)
 private val AccentCyan = Color(0xFF38BDF8)
 private val AccentGreen = Color(0xFF34D399)
 private val AccentAmber = Color(0xFFFBBF24)
+private val AccentPurple = Color(0xFFA78BFA)
 private val AccentRed = Color(0xFFF87171)
 private val TextMain = Color(0xFFF1F5F9)
 private val TextSub = Color(0xFF94A3B8)
@@ -103,16 +106,15 @@ private fun PocketHubRoot() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    // 0 = Home Mode Selector, 1 = API Relay & Chat, 2 = Glue Automation, 3 = LAN File Vault
+    // 0 = Home, 1 = AI Chat & Relay, 2 = Glue Server, 3 = LAN File Vault, 4 = 1-Sec LAN Clipboard
     var currentScreen by remember { mutableIntStateOf(0) }
     var tick by remember { mutableIntStateOf(0) }
     var showSettingsDialog by remember { mutableStateOf(false) }
 
-    // OTA Auto-Updater State
-    var updateStatus by remember { mutableStateOf("自动检测更新已开启") }
+    var updateStatus by remember { mutableStateOf("实时监测中（每 15 秒检测新版本）") }
     var downloadedApk by remember { mutableStateOf<File?>(null) }
-    var pendingRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
     var isUpdating by remember { mutableStateOf(false) }
+    var battery by remember { mutableStateOf(NetworkUtils.getBatteryStatus(context)) }
 
     DisposableEffect(Unit) {
         val listener = { tick++ }
@@ -125,7 +127,29 @@ private fun PocketHubRoot() {
     val apiLogs = remember(tick) { HubStore.loadApiLogs(context) }
     val glueTasks = remember(tick) { HubStore.loadGlueTasks(context) }
     val glueLogs = remember(tick) { HubStore.loadGlueLogs(context) }
+    val clips = remember(tick) { HubStore.loadClips(context) }
     val lanIp = remember(tick) { NetworkUtils.getLocalIpAddress() }
+
+    // Keep screen on when in AI Chat mode if enabled
+    DisposableEffect(currentScreen, cfg.keepScreenOnAi) {
+        val act = context as? Activity
+        if (currentScreen == 1 && cfg.keepScreenOnAi) {
+            act?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    // Refresh battery status every 15s
+    LaunchedEffect(Unit) {
+        while (true) {
+            battery = NetworkUtils.getBatteryStatus(context)
+            delay(15_000L)
+        }
+    }
 
     fun triggerUpdateCheck(manual: Boolean) {
         if (isUpdating) return
@@ -135,45 +159,45 @@ private fun PocketHubRoot() {
             val res = AppUpdater.checkLatest(cfg.githubRepo, cfg.useChinaMirror)
             res.onSuccess { info ->
                 if (info.versionCode > BuildConfig.VERSION_CODE) {
-                    pendingRelease = info
                     if (cfg.autoDownloadPromptInstall || manual) {
-                        updateStatus = "发现 v${info.versionName}，自动下载中 0%"
+                        updateStatus = "发现 v${info.versionName}，高速下载中 0%"
                         val dl = AppUpdater.downloadApk(context, info.apkUrl, cfg.useChinaMirror) { pct ->
-                            updateStatus = "自动下载 v${info.versionName}: $pct%"
+                            updateStatus = "高速下载 v${info.versionName}: $pct%"
                         }
                         dl.onSuccess { file ->
                             downloadedApk = file
                             updateStatus = "v${info.versionName} 已就绪，请点继续安装"
                             AppUpdater.installApk(context, file)
                         }.onFailure { err ->
-                            updateStatus = "下载失败: ${err.message?.take(28) ?: "网络错误"}"
+                            updateStatus = "下载重试中: ${err.message?.take(24) ?: "网络波动"}"
                         }
                     } else {
                         updateStatus = "发现新版本 v${info.versionName}，点此下载"
                     }
                 } else {
-                    updateStatus = "当前 v${BuildConfig.VERSION_NAME} 已是最新"
+                    updateStatus = "v${BuildConfig.VERSION_NAME} 最新 · 每 ${cfg.updateCheckSeconds}s 实时监测"
                     if (manual) {
                         Toast.makeText(context, "已是最新版本 v${BuildConfig.VERSION_NAME}", Toast.LENGTH_SHORT).show()
                     }
                 }
             }.onFailure {
                 if (manual) {
-                    updateStatus = "检测失败，请确认仓库已编译发布"
-                    Toast.makeText(context, "暂未检测到 Release，推送代码编译后即可自动更新", Toast.LENGTH_SHORT).show()
+                    updateStatus = "暂未检测到新 Release"
                 }
             }
             isUpdating = false
         }
     }
 
-    // Continuous background update check every 3 minutes
-    LaunchedEffect(cfg.autoCheckUpdate, cfg.githubRepo) {
+    // Ultra-fast continuous polling (default every 15 seconds)
+    LaunchedEffect(cfg.autoCheckUpdate, cfg.githubRepo, cfg.updateCheckSeconds) {
         if (!cfg.autoCheckUpdate) return@LaunchedEffect
-        delay(2500L)
+        delay(1500L)
         while (true) {
-            triggerUpdateCheck(manual = false)
-            delay(180_000L)
+            if (downloadedApk == null) {
+                triggerUpdateCheck(manual = false)
+            }
+            delay(cfg.updateCheckSeconds.coerceIn(5, 600) * 1000L)
         }
     }
 
@@ -181,8 +205,10 @@ private fun PocketHubRoot() {
         0 -> HomeSelectorScreen(
             cfg = cfg,
             lanIp = lanIp,
+            battery = battery,
             channelsCount = channels.count { it.enabled },
             glueTasksCount = glueTasks.count { it.enabled },
+            clipsCount = clips.size,
             updateStatus = updateStatus,
             hasDownloadedApk = downloadedApk != null,
             onCheckOrInstallUpdate = {
@@ -217,6 +243,9 @@ private fun PocketHubRoot() {
             onToggleRunning = { on ->
                 HubStore.saveConfig(context, cfg.copy(apiEnabled = on))
                 HubForegroundService.sync(context)
+            },
+            onToggleKeepScreen = { on ->
+                HubStore.saveConfig(context, cfg.copy(keepScreenOnAi = on))
             }
         )
         2 -> GlueServerModeScreen(
@@ -237,6 +266,12 @@ private fun PocketHubRoot() {
                 HubStore.saveConfig(context, cfg.copy(fileEnabled = on))
                 HubForegroundService.sync(context)
             }
+        )
+        4 -> LanClipboardScreen(
+            cfg = cfg,
+            lanIp = lanIp,
+            clips = clips,
+            onBack = { currentScreen = 0 }
         )
     }
 
@@ -262,8 +297,10 @@ private fun PocketHubRoot() {
 private fun HomeSelectorScreen(
     cfg: HubConfig,
     lanIp: String,
+    battery: BatteryStatus,
     channelsCount: Int,
     glueTasksCount: Int,
+    clipsCount: Int,
     updateStatus: String,
     hasDownloadedApk: Boolean,
     onCheckOrInstallUpdate: () -> Unit,
@@ -275,33 +312,28 @@ private fun HomeSelectorScreen(
 ) {
     val context = LocalContext.current
     val vaultDir = remember { NetworkUtils.getVaultDir(context) }
-    val (availBytes, totalBytes) = remember(cfg.fileEnabled) { NetworkUtils.getStorageInfo(vaultDir) }
+    val (availBytes, _) = remember(cfg.fileEnabled) { NetworkUtils.getStorageInfo(vaultDir) }
     val fileCount = remember(cfg.fileEnabled) { vaultDir.listFiles()?.size ?: 0 }
+    val isHot = battery.tempC >= cfg.batteryAlertTempC
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Header
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
+                Text("极客中枢 PocketHub", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = TextMain)
                 Text(
-                    text = "极客中枢 PocketHub",
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextMain
-                )
-                Text(
-                    text = "v${BuildConfig.VERSION_NAME} · 局域网 IP: $lanIp",
-                    fontSize = 13.sp,
-                    color = AccentCyan
+                    text = "v${BuildConfig.VERSION_NAME} · $lanIp · 电量 ${battery.levelPct}% · ${battery.tempC}°C${if (battery.isCharging) " 充电" else ""}",
+                    fontSize = 12.sp,
+                    color = if (isHot) AccentRed else AccentCyan
                 )
             }
             OutlinedButton(
@@ -309,11 +341,11 @@ private fun HomeSelectorScreen(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 shape = RoundedCornerShape(10.dp)
             ) {
-                Text("设置/保活", fontSize = 13.sp, color = TextMain)
+                Text("设置/保活", fontSize = 12.sp, color = TextMain)
             }
         }
 
-        // Auto-Update Status Bar (Non-root continuous check + auto download + prompt install)
+        // Fast Real-time OTA Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -327,7 +359,7 @@ private fun HomeSelectorScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (hasDownloadedApk) "新版本已下载，点此继续安装" else "免 Root 自动更新监测",
+                    text = if (hasDownloadedApk) "新版本已下好，点此继续安装" else "多线路高速实时自动更新",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = if (hasDownloadedApk) AccentGreen else TextMain
@@ -335,64 +367,75 @@ private fun HomeSelectorScreen(
                 Text(text = updateStatus, fontSize = 12.sp, color = TextSub)
             }
             Text(
-                text = if (hasDownloadedApk) "安装 →" else "检查",
+                text = if (hasDownloadedApk) "安装 →" else "立刻查",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
                 color = AccentCyan
             )
         }
 
-        Text(
-            text = "选择运行模式（支持同时开启，后台常驻保活）",
-            fontSize = 13.sp,
-            color = TextSub,
-            modifier = Modifier.padding(top = 2.dp)
-        )
-
-        // Mode 1 Card: AI API Relay & Chat
+        // Mode 1: AI Relay & Always-On Gemini/DeepSeek Chat
         ModeCard(
-            badge = "模式一",
-            title = "私人 AI API 聚合中转站 & 聊天",
-            subtitle = "接入 DeepSeek / 一折站，支持手机直接聊天 + 局域网网页聊天 + 自动故障切换",
-            statusLine = if (cfg.apiEnabled) "运行中 · http://$lanIp:${cfg.apiPort} · 已启用 $channelsCount 条通道"
-            else "未启动 · 已启用 $channelsCount 条通道 · 点击进入配置/聊天",
+            badge = "模式一 · AI 科研挂机",
+            title = "Gemini + DeepSeek 聚合中转 & 聊天",
+            subtitle = "支持 Google Gemini 原生 + DeepSeek / 一折站，内置科研/润色/代码角色，支持屏幕常亮随时提问",
+            statusLine = if (cfg.apiEnabled) "运行中 · http://$lanIp:${cfg.apiPort} · $channelsCount 条通道"
+            else "未启动 · $channelsCount 条通道 · 点击直接聊天/配置",
             accent = AccentCyan,
             enabled = cfg.apiEnabled,
             onToggle = onToggleApi,
             onClick = { onEnterMode(1) }
         )
 
-        // Mode 2 Card: Glue Automation Server
+        // Bonus Quick Card: 1-Sec Cross-Device LAN Clipboard
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(CardDark)
+                .border(1.dp, AccentPurple.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
+                .clickable { onEnterMode(4) }
+                .padding(14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("跨设备 1 秒剪贴板同步", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = AccentPurple)
+                Text(
+                    text = "手机/电脑/平板秒传文字和链接 · 网页 http://$lanIp:${cfg.apiPort}/clip · $clipsCount 条",
+                    fontSize = 12.sp,
+                    color = TextSub,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text("打开 →", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = AccentPurple)
+        }
+
+        // Mode 2: Glue Automation Server
         ModeCard(
-            badge = "模式二",
-            title = "自动化胶水服务器",
-            subtitle = "24 小时自动盯 GitHub 编译绿勾、监控 API 存活、定时发 Webhook 通知",
-            statusLine = if (cfg.glueEnabled) "运行中 · $glueTasksCount 个定时任务巡检中"
-            else "未启动 · $glueTasksCount 个预设任务就绪 · 点击进入管理",
+            badge = "模式二 · 自动化胶水",
+            title = "24 小时监控与定时任务引擎",
+            subtitle = "自动盯 GitHub 编译绿勾、监控网站接口、定时发 Webhook 通知",
+            statusLine = if (cfg.glueEnabled) "运行中 · $glueTasksCount 个任务巡检中"
+            else "未启动 · $glueTasksCount 个任务就绪",
             accent = AccentAmber,
             enabled = cfg.glueEnabled,
             onToggle = onToggleGlue,
             onClick = { onEnterMode(2) }
         )
 
-        // Mode 3 Card: LAN File Vault
+        // Mode 3: LAN File Vault
         ModeCard(
-            badge = "模式三",
-            title = "局域网秒传文件库（机身存储）",
-            subtitle = "无需内存卡，直接用机身 32GB 空间！电脑/主力机浏览器打开即可零限速秒传",
-            statusLine = if (cfg.fileEnabled) "运行中 · http://$lanIp:${cfg.filePort} · 剩余 ${NetworkUtils.formatBytes(availBytes)}"
-            else "未启动 · 已有 $fileCount 个文件 · 剩余 ${NetworkUtils.formatBytes(availBytes)}",
+            badge = "模式三 · 局域网秒传",
+            title = "机身 32GB 零限速文件库",
+            subtitle = "免内存卡，电脑/主力机浏览器打开拖拽秒传，传 APK 还能本机一键安装",
+            statusLine = if (cfg.fileEnabled) "运行中 · http://$lanIp:${cfg.filePort} · 剩 ${NetworkUtils.formatBytes(availBytes)}"
+            else "未启动 · $fileCount 个文件 · 剩 ${NetworkUtils.formatBytes(availBytes)}",
             accent = AccentGreen,
             enabled = cfg.fileEnabled,
             onToggle = onToggleFile,
             onClick = { onEnterMode(3) }
-        )
-
-        Text(
-            text = "提示：EMUI 手机请在「设置/保活」里允许后台运行，即可 24 小时挂机当微型服务器。",
-            fontSize = 12.sp,
-            color = TextSub,
-            modifier = Modifier.padding(top = 4.dp)
         )
     }
 }
@@ -415,8 +458,8 @@ private fun ModeCard(
             .background(CardDark)
             .border(1.dp, if (enabled) accent.copy(alpha = 0.7f) else CardBorder, RoundedCornerShape(16.dp))
             .clickable { onClick() }
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -445,10 +488,8 @@ private fun ModeCard(
                 colors = SwitchDefaults.colors(checkedThumbColor = BgDark, checkedTrackColor = accent)
             )
         }
-
-        Text(title, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextMain)
-        Text(subtitle, fontSize = 13.sp, color = TextSub, lineHeight = 18.sp)
-
+        Text(title, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextMain)
+        Text(subtitle, fontSize = 12.sp, color = TextSub, lineHeight = 17.sp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -472,7 +513,7 @@ private fun ModeCard(
 }
 
 // ============================================================================
-// Mode 1: AI API Relay & Chat Screen
+// Mode 1: Gemini + DeepSeek AI Chat & Relay Screen
 // ============================================================================
 @Composable
 private fun ApiRelayModeScreen(
@@ -481,17 +522,20 @@ private fun ApiRelayModeScreen(
     channels: List<ApiChannel>,
     logs: List<ApiLogEntry>,
     onBack: () -> Unit,
-    onToggleRunning: (Boolean) -> Unit
+    onToggleRunning: (Boolean) -> Unit,
+    onToggleKeepScreen: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
-    var subTab by remember { mutableIntStateOf(0) } // 0=直接聊天, 1=通道管理, 2=接入地址与日志
+    var subTab by remember { mutableIntStateOf(0) }
+    var selectedRole by remember { mutableStateOf("科研助手") }
+    var selectedModel by remember { mutableStateOf("auto") }
     var chatMessages by remember {
         mutableStateOf(
             listOf(
-                ChatMessage("assistant", "你好！先去「通道管理」填入你的 DeepSeek 或一折中转站 Base URL 和 API Key，然后就能直接在这里聊天，也能让家里电脑浏览器连进来用。")
+                ChatMessage("assistant", "已就绪！点上方「通道」可一键添加 Google Gemini 或 DeepSeek 一折站。本页面支持屏幕常亮挂机，随时随手提问。")
             )
         )
     }
@@ -500,28 +544,34 @@ private fun ApiRelayModeScreen(
     var editingChannel by remember { mutableStateOf<ApiChannel?>(null) }
     var showAddChannel by remember { mutableStateOf(false) }
 
-    Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
-        // Top Bar
+    Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            TextButton(onClick = onBack) { Text("← 返回大厅", color = AccentCyan) }
-            Text("AI API 中转站", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextMain)
-            Switch(
-                checked = cfg.apiEnabled,
-                onCheckedChange = onToggleRunning,
-                colors = SwitchDefaults.colors(checkedThumbColor = BgDark, checkedTrackColor = AccentCyan)
-            )
+            TextButton(onClick = onBack) { Text("← 大厅", color = AccentCyan) }
+            Text("AI 科研 & 中转站", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextMain)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = if (cfg.keepScreenOnAi) "常亮开" else "常亮关",
+                    fontSize = 11.sp,
+                    color = if (cfg.keepScreenOnAi) AccentAmber else TextSub,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(CardDark)
+                        .clickable { onToggleKeepScreen(!cfg.keepScreenOnAi) }
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                )
+                Switch(checked = cfg.apiEnabled, onCheckedChange = onToggleRunning)
+            }
         }
 
-        // Sub-tabs
         Row(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            listOf("直接聊天", "通道 (${channels.size})", "局域网地址 & 日志").forEachIndexed { idx, label ->
+            listOf("直接聊天", "通道 (${channels.size})", "局域网 & 日志").forEachIndexed { idx, label ->
                 val selected = subTab == idx
                 Box(
                     modifier = Modifier
@@ -529,22 +579,51 @@ private fun ApiRelayModeScreen(
                         .clip(RoundedCornerShape(10.dp))
                         .background(if (selected) AccentCyan else CardDark)
                         .clickable { subTab = idx }
-                        .padding(vertical = 9.dp),
+                        .padding(vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = label,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (selected) BgDark else TextMain
-                    )
+                    Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (selected) BgDark else TextMain)
                 }
             }
         }
 
         when (subTab) {
             0 -> {
-                // Native Chat UI
+                // Role & Model selector bar
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    PromptPresets.roles.forEach { (roleName, _) ->
+                        val sel = selectedRole == roleName
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (sel) AccentPurple else CardDark)
+                                .clickable { selectedRole = roleName }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(roleName, fontSize = 11.sp, color = if (sel) BgDark else TextMain, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                    val modelChoices = listOf("auto") + channels.filter { it.enabled }.map { it.defaultModel }.distinct()
+                    modelChoices.forEach { m ->
+                        val sel = selectedModel == m
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (sel) AccentGreen else CardDark)
+                                .clickable { selectedModel = m }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(if (m == "auto") "自动模型" else m, fontSize = 11.sp, color = if (sel) BgDark else TextSub)
+                        }
+                    }
+                }
+
                 LazyColumn(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -560,11 +639,11 @@ private fun ApiRelayModeScreen(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(if (isUser) Color(0xFF0284C7) else CardDark)
-                                    .border(
-                                        1.dp,
-                                        if (isUser) Color.Transparent else CardBorder,
-                                        RoundedCornerShape(14.dp)
-                                    )
+                                    .border(1.dp, if (isUser) Color.Transparent else CardBorder, RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        clipboard.setText(AnnotatedString(msg.content))
+                                        Toast.makeText(context, "已复制该条回复", Toast.LENGTH_SHORT).show()
+                                    }
                                     .padding(12.dp)
                             ) {
                                 Text(msg.content, color = TextMain, fontSize = 14.sp, lineHeight = 20.sp)
@@ -574,14 +653,14 @@ private fun ApiRelayModeScreen(
                 }
 
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     OutlinedTextField(
                         value = inputText,
                         onValueChange = { inputText = it },
-                        placeholder = { Text("直接问 DeepSeek 问题...", fontSize = 13.sp) },
+                        placeholder = { Text("问 Gemini / DeepSeek...", fontSize = 13.sp) },
                         modifier = Modifier.weight(1f),
                         maxLines = 3
                     )
@@ -594,7 +673,12 @@ private fun ApiRelayModeScreen(
                             chatMessages = updated
                             sending = true
                             scope.launch {
-                                val res = ApiRelayServer.directChat(context, updated.filter { it.role != "system" })
+                                val res = ApiRelayServer.directChat(
+                                    context = context,
+                                    messages = updated.filter { it.role != "system" },
+                                    model = selectedModel,
+                                    systemPrompt = PromptPresets.systemPromptFor(selectedRole)
+                                )
                                 val reply = res.getOrElse { "请求出错：${it.message}" }
                                 chatMessages = chatMessages + ChatMessage("assistant", reply)
                                 sending = false
@@ -607,7 +691,7 @@ private fun ApiRelayModeScreen(
                 }
             }
             1 -> {
-                // Channel Management
+                // Quick 1-tap Presets for Google Gemini & DeepSeek!
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -615,7 +699,24 @@ private fun ApiRelayModeScreen(
                     Button(
                         onClick = {
                             editingChannel = ApiChannel(
-                                name = "DeepSeek 一折通道",
+                                name = "Google Gemini 科研",
+                                protocol = "GEMINI",
+                                baseUrl = "https://generativelanguage.googleapis.com",
+                                apiKey = "",
+                                defaultModel = "gemini-2.5-flash"
+                            )
+                            showAddChannel = true
+                        },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentPurple)
+                    ) {
+                        Text("+ 加 Gemini", color = BgDark, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                    Button(
+                        onClick = {
+                            editingChannel = ApiChannel(
+                                name = "DeepSeek 一折站",
+                                protocol = "OPENAI",
                                 baseUrl = "https://api.deepseek.com",
                                 apiKey = "",
                                 defaultModel = "deepseek-chat"
@@ -625,24 +726,16 @@ private fun ApiRelayModeScreen(
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(containerColor = AccentCyan)
                     ) {
-                        Text("+ 添加 API 通道", color = BgDark, fontWeight = FontWeight.Bold)
+                        Text("+ 加 DeepSeek/中转", color = BgDark, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     }
                 }
 
                 if (channels.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(
-                            text = "还没有 API 通道
-点上方按钮填入你的 DeepSeek 或一折中转站 Key 即可",
-                            color = TextSub,
-                            fontSize = 14.sp
-                        )
+                        Text("点上方按钮一键添加 Google Gemini 或 DeepSeek API Key", color = TextSub, fontSize = 13.sp)
                     }
                 } else {
-                    LazyColumn(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
+                    LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(channels, key = { it.id }) { ch ->
                             Column(
                                 modifier = Modifier
@@ -651,14 +744,14 @@ private fun ApiRelayModeScreen(
                                     .background(CardDark)
                                     .border(1.dp, CardBorder, RoundedCornerShape(14.dp))
                                     .padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(ch.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextMain)
+                                    Text("${ch.name} [${ch.protocol}]", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextMain)
                                     Switch(
                                         checked = ch.enabled,
                                         onCheckedChange = { on ->
@@ -666,9 +759,9 @@ private fun ApiRelayModeScreen(
                                         }
                                     )
                                 }
-                                Text("地址: ${ch.baseUrl}", fontSize = 12.sp, color = TextSub, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("默认模型: ${ch.defaultModel} · 请求 ${ch.totalRequests} 次 · Tokens ${ch.totalTokens}", fontSize = 12.sp, color = AccentCyan)
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("模型: ${ch.defaultModel} · 请求 ${ch.totalRequests} 次", fontSize = 12.sp, color = AccentCyan)
+                                Text("地址: ${ch.baseUrl}", fontSize = 11.sp, color = TextSub, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedButton(onClick = {
                                         editingChannel = ch
                                         showAddChannel = true
@@ -683,7 +776,6 @@ private fun ApiRelayModeScreen(
                 }
             }
             2 -> {
-                // LAN Endpoints & Request Logs
                 val webUrl = "http://$lanIp:${cfg.apiPort}"
                 val apiBase = "http://$lanIp:${cfg.apiPort}/v1"
                 Column(
@@ -695,57 +787,39 @@ private fun ApiRelayModeScreen(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("同一 Wi-Fi 下其他设备直接连接：", fontSize = 13.sp, color = TextSub)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("网页聊天地址", fontSize = 11.sp, color = TextSub)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("网页聊天 + 剪贴板地址", fontSize = 11.sp, color = TextSub)
                             Text(webUrl, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = AccentCyan)
                         }
                         TextButton(onClick = {
                             clipboard.setText(AnnotatedString(webUrl))
-                            Toast.makeText(context, "已复制网页聊天地址", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
                         }) { Text("复制", color = AccentGreen) }
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("OpenAI 兼容接口地址 (Key 随便填)", fontSize = 11.sp, color = TextSub)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("OpenAI 兼容聚合网关 (Gemini/DeepSeek 通用)", fontSize = 11.sp, color = TextSub)
                             Text(apiBase, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = AccentGreen)
                         }
                         TextButton(onClick = {
                             clipboard.setText(AnnotatedString(apiBase))
-                            Toast.makeText(context, "已复制 API Base URL", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
                         }) { Text("复制", color = AccentGreen) }
                     }
                 }
-
-                Spacer(Modifier.height(10.dp))
-                Text("最近调用日志 (${logs.size})", fontSize = 13.sp, color = TextSub)
-                Spacer(Modifier.height(6.dp))
-
-                LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Spacer(Modifier.height(8.dp))
+                LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(logs) { log ->
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(CardDark)
-                                .padding(10.dp),
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(CardDark).padding(10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("${log.channelName} · ${log.model}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TextMain)
+                            Column(Modifier.weight(1f)) {
+                                Text("${log.channelName} · ${log.model}", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextMain)
                                 Text("${HubStore.formatTime(log.timestamp)} · ${log.summary}", fontSize = 11.sp, color = if (log.statusCode in 200..299) AccentGreen else AccentRed)
                             }
-                            Text("${log.latencyMs}ms
-${log.tokens} tok", fontSize = 11.sp, color = TextSub)
+                            Text("${log.latencyMs}ms", fontSize = 11.sp, color = TextSub)
                         }
                     }
                 }
@@ -774,28 +848,169 @@ private fun ChannelEditDialog(
     onSave: (ApiChannel) -> Unit
 ) {
     var name by remember { mutableStateOf(initial.name) }
+    var protocol by remember { mutableStateOf(initial.protocol) }
     var baseUrl by remember { mutableStateOf(initial.baseUrl) }
     var apiKey by remember { mutableStateOf(initial.apiKey) }
     var model by remember { mutableStateOf(initial.defaultModel) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("配置 AI API 通道") },
+        title = { Text("配置 AI 通道") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("通道名称 (如 DeepSeek 一折站)") })
-                OutlinedTextField(value = baseUrl, onValueChange = { baseUrl = it }, label = { Text("API 地址 (Base URL)") })
-                OutlinedTextField(value = apiKey, onValueChange = { apiKey = it }, label = { Text("API Key (sk-开头)") })
-                OutlinedTextField(value = model, onValueChange = { model = it }, label = { Text("默认模型名 (如 deepseek-chat)") })
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("GEMINI" to "Google Gemini", "OPENAI" to "DeepSeek / OpenAI").forEach { (p, label) ->
+                        val sel = protocol == p
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (sel) AccentCyan else BgDark)
+                                .clickable {
+                                    protocol = p
+                                    if (p == "GEMINI") {
+                                        if (baseUrl.contains("deepseek")) baseUrl = "https://generativelanguage.googleapis.com"
+                                        if (model.contains("deepseek")) model = "gemini-2.5-flash"
+                                    } else {
+                                        if (baseUrl.contains("googleapis")) baseUrl = "https://api.deepseek.com"
+                                        if (model.contains("gemini")) model = "deepseek-chat"
+                                    }
+                                }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) BgDark else TextMain)
+                        }
+                    }
+                }
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("名称") })
+                OutlinedTextField(value = baseUrl, onValueChange = { baseUrl = it }, label = { Text("接口地址 (Base URL)") })
+                OutlinedTextField(value = apiKey, onValueChange = { apiKey = it }, label = { Text("API Key") })
+                OutlinedTextField(value = model, onValueChange = { model = it }, label = { Text("模型名 (如 gemini-2.5-flash / deepseek-chat)") })
             }
         },
         confirmButton = {
             Button(onClick = {
-                onSave(initial.copy(name = name.ifBlank { "AI通道" }, baseUrl = baseUrl.trim(), apiKey = apiKey.trim(), defaultModel = model.trim().ifBlank { "deepseek-chat" }))
+                onSave(
+                    initial.copy(
+                        name = name.ifBlank { "AI通道" },
+                        protocol = protocol,
+                        baseUrl = baseUrl.trim(),
+                        apiKey = apiKey.trim(),
+                        defaultModel = model.trim().ifBlank { if (protocol == "GEMINI") "gemini-2.5-flash" else "deepseek-chat" }
+                    )
+                )
             }) { Text("保存") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
+}
+
+// ============================================================================
+// Mode 4: Cross-Device 1-Second LAN Clipboard Screen
+// ============================================================================
+@Composable
+private fun LanClipboardScreen(
+    cfg: HubConfig,
+    lanIp: String,
+    clips: List<ClipItem>,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var draft by remember { mutableStateOf("") }
+    val clipUrl = "http://$lanIp:${cfg.apiPort}/clip"
+
+    Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(onClick = onBack) { Text("← 返回大厅", color = AccentPurple) }
+            Text("跨设备 1 秒剪贴板", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextMain)
+            TextButton(onClick = {
+                clipboard.setText(AnnotatedString(clipUrl))
+                Toast.makeText(context, "已复制剪贴板网址", Toast.LENGTH_SHORT).show()
+            }) { Text("复制网址", color = AccentCyan, fontSize = 12.sp) }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(CardDark)
+                .border(1.dp, AccentPurple.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("电脑/主力机/平板浏览器打开：$clipUrl", fontSize = 12.sp, color = AccentPurple)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        val txt = clipboard.getText()?.text?.trim() ?: ""
+                        if (txt.isNotEmpty()) {
+                            HubStore.addClip(context, txt, "华为手机剪贴板")
+                            Toast.makeText(context, "已 1 秒同步到所有设备！", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "本机剪贴板为空", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentPurple)
+                ) {
+                    Text("一键把本机剪贴板传给电脑", color = BgDark, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    placeholder = { Text("或直接输入文字/链接发送...", fontSize = 12.sp) },
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2
+                )
+                Button(
+                    enabled = draft.isNotBlank(),
+                    onClick = {
+                        HubStore.addClip(context, draft.trim(), "华为手机")
+                        draft = ""
+                    }
+                ) { Text("发送", fontSize = 12.sp) }
+            }
+        }
+
+        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(clips, key = { it.id }) { item ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(CardDark)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(item.text, fontSize = 14.sp, color = TextMain)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("${item.source} · ${HubStore.formatTime(item.timestamp)}", fontSize = 11.sp, color = TextSub)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = {
+                                clipboard.setText(AnnotatedString(item.text))
+                                Toast.makeText(context, "已复制到本机剪贴板", Toast.LENGTH_SHORT).show()
+                            }) { Text("复制", color = AccentGreen, fontSize = 12.sp) }
+                            TextButton(onClick = { HubStore.deleteClip(context, item.id) }) {
+                                Text("删除", color = AccentRed, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -820,11 +1035,7 @@ private fun GlueServerModeScreen(
         ) {
             TextButton(onClick = onBack) { Text("← 返回大厅", color = AccentAmber) }
             Text("自动化胶水服务器", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextMain)
-            Switch(
-                checked = cfg.glueEnabled,
-                onCheckedChange = onToggleRunning,
-                colors = SwitchDefaults.colors(checkedThumbColor = BgDark, checkedTrackColor = AccentAmber)
-            )
+            Switch(checked = cfg.glueEnabled, onCheckedChange = onToggleRunning)
         }
 
         Button(
@@ -846,14 +1057,10 @@ private fun GlueServerModeScreen(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
                             Text(task.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextMain)
-                            Text("类型: ${task.type} · 每 ${task.intervalMinutes} 分钟", fontSize = 11.sp, color = AccentAmber)
+                            Text("${task.type} · 每 ${task.intervalMinutes} 分钟", fontSize = 11.sp, color = AccentAmber)
                         }
                         Switch(
                             checked = task.enabled,
@@ -870,33 +1077,11 @@ private fun GlueServerModeScreen(
                                 HubForegroundService.sync(context)
                             }
                             HubForegroundService.instance?.runGlueTaskNow(task.id)
-                            Toast.makeText(context, "已触发执行：${task.name}", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "已触发：${task.name}", Toast.LENGTH_SHORT).show()
                         }) { Text("立即跑一次", fontSize = 12.sp) }
                         OutlinedButton(onClick = {
                             HubStore.saveGlueTasks(context, tasks.filterNot { it.id == task.id })
                         }) { Text("删除", fontSize = 12.sp, color = AccentRed) }
-                    }
-                }
-            }
-
-            if (logs.isNotEmpty()) {
-                item {
-                    Text("最近执行记录", fontSize = 13.sp, color = TextSub, modifier = Modifier.padding(top = 8.dp))
-                }
-                items(logs.take(15)) { log ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(CardDark)
-                            .padding(10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(log.taskName, fontSize = 13.sp, color = TextMain, fontWeight = FontWeight.Medium)
-                            Text(log.message, fontSize = 11.sp, color = if (log.success) AccentGreen else AccentRed)
-                        }
-                        Text(HubStore.formatTime(log.timestamp), fontSize = 11.sp, color = TextSub)
                     }
                 }
             }
@@ -931,9 +1116,9 @@ private fun GlueServerModeScreen(
                     }
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("任务名称") })
                     OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("目标 URL") })
-                    OutlinedTextField(value = interval, onValueChange = { interval = it }, label = { Text("检查间隔 (分钟)") })
+                    OutlinedTextField(value = interval, onValueChange = { interval = it }, label = { Text("间隔 (分钟)") })
                     if (type == "WEBHOOK_POST") {
-                        OutlinedTextField(value = bodyJson, onValueChange = { bodyJson = it }, label = { Text("POST JSON 内容 (可选)") })
+                        OutlinedTextField(value = bodyJson, onValueChange = { bodyJson = it }, label = { Text("POST JSON") })
                     }
                 }
             },
@@ -956,7 +1141,7 @@ private fun GlueServerModeScreen(
 }
 
 // ============================================================================
-// Mode 3: LAN File Vault Screen
+// Mode 3: LAN File Vault Screen (with 1-tap APK install!)
 // ============================================================================
 @Composable
 private fun LanFileVaultScreen(
@@ -983,11 +1168,7 @@ private fun LanFileVaultScreen(
         ) {
             TextButton(onClick = onBack) { Text("← 返回大厅", color = AccentGreen) }
             Text("局域网秒传文件库", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextMain)
-            Switch(
-                checked = cfg.fileEnabled,
-                onCheckedChange = onToggleRunning,
-                colors = SwitchDefaults.colors(checkedThumbColor = BgDark, checkedTrackColor = AccentGreen)
-            )
+            Switch(checked = cfg.fileEnabled, onCheckedChange = onToggleRunning)
         }
 
         Column(
@@ -999,73 +1180,41 @@ private fun LanFileVaultScreen(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text("电脑/主力机浏览器打开下面地址即可不限速秒传：", fontSize = 12.sp, color = TextSub)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            Text("同一 Wi-Fi 下浏览器打开即可不限速秒传（传 APK 可在下方点安装）：", fontSize = 12.sp, color = TextSub)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text(vaultUrl, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = AccentGreen)
                 Button(
                     onClick = {
                         clipboard.setText(AnnotatedString(vaultUrl))
-                        Toast.makeText(context, "已复制文件库地址", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "已复制网址", Toast.LENGTH_SHORT).show()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = AccentGreen)
-                ) { Text("复制网址", color = BgDark, fontWeight = FontWeight.Bold) }
+                ) { Text("复制", color = BgDark, fontWeight = FontWeight.Bold) }
             }
-            Text(
-                text = "使用机身内置存储（免内存卡）· 剩余 ${NetworkUtils.formatBytes(avail)} / 共 ${NetworkUtils.formatBytes(total)}",
-                fontSize = 12.sp,
-                color = TextSub
-            )
+            Text("机身内置存储 · 剩余 ${NetworkUtils.formatBytes(avail)} / 共 ${NetworkUtils.formatBytes(total)}", fontSize = 12.sp, color = TextSub)
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("已存文件 (${files.size})", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextMain)
-            TextButton(onClick = { refreshTick++ }) { Text("刷新列表", color = AccentCyan) }
+            TextButton(onClick = { refreshTick++ }) { Text("刷新", color = AccentCyan) }
         }
 
-        if (files.isEmpty()) {
-            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text(
-                    text = "文件库还是空的
-打开右上角开关后，用电脑或主力机浏览器访问
-$vaultUrl
-拖进文件即可局域网秒传！",
-                    color = TextSub,
-                    fontSize = 13.sp
-                )
-            }
-        } else {
-            LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(files, key = { it.absolutePath }) { f ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(CardDark)
-                            .padding(12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = (if (f.isDirectory) "📁 " else "📄 ") + f.name,
-                                fontSize = 14.sp,
-                                color = TextMain,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = if (f.isDirectory) "文件夹" else NetworkUtils.formatBytes(f.length()),
-                                fontSize = 11.sp,
-                                color = TextSub
-                            )
+        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(files, key = { it.absolutePath }) { f ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(CardDark).padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text((if (f.isDirectory) "📁 " else "📄 ") + f.name, fontSize = 14.sp, color = TextMain, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(if (f.isDirectory) "文件夹" else NetworkUtils.formatBytes(f.length()), fontSize = 11.sp, color = TextSub)
+                    }
+                    Row {
+                        if (!f.isDirectory && f.name.endsWith(".apk", ignoreCase = true)) {
+                            TextButton(onClick = { AppUpdater.installApk(context, f) }) {
+                                Text("安装", color = AccentGreen, fontSize = 12.sp)
+                            }
                         }
                         TextButton(onClick = {
                             f.deleteRecursively()
@@ -1079,7 +1228,7 @@ $vaultUrl
 }
 
 // ============================================================================
-// Settings & EMUI Keep-Alive / Auto-Update Dialog
+// Settings & 24h Battery Guard / Real-time Update Dialog
 // ============================================================================
 @Composable
 private fun HubSettingsDialog(
@@ -1090,15 +1239,15 @@ private fun HubSettingsDialog(
 ) {
     val context = LocalContext.current
     var repo by remember { mutableStateOf(cfg.githubRepo) }
-    var apiPort by remember { mutableStateOf(cfg.apiPort.toString()) }
-    var filePort by remember { mutableStateOf(cfg.filePort.toString()) }
+    var checkSec by remember { mutableStateOf(cfg.updateCheckSeconds.toString()) }
+    var tempLimit by remember { mutableStateOf(cfg.batteryAlertTempC.toInt().toString()) }
     var mirror by remember { mutableStateOf(cfg.useChinaMirror) }
     var autoCheck by remember { mutableStateOf(cfg.autoCheckUpdate) }
     var autoInstall by remember { mutableStateOf(cfg.autoDownloadPromptInstall) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("中枢设置与免 Root 自动更新") },
+        title = { Text("设置 · 实时更新与电池保护") },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1106,19 +1255,19 @@ private fun HubSettingsDialog(
             ) {
                 OutlinedTextField(value = repo, onValueChange = { repo = it }, label = { Text("GitHub 更新仓库") })
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = apiPort, onValueChange = { apiPort = it }, label = { Text("API 端口") }, modifier = Modifier.weight(1f))
-                    OutlinedTextField(value = filePort, onValueChange = { filePort = it }, label = { Text("文件库端口") }, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = checkSec, onValueChange = { checkSec = it }, label = { Text("检测间隔(秒)") }, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = tempLimit, onValueChange = { tempLimit = it }, label = { Text("高温报警(°C)") }, modifier = Modifier.weight(1f))
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("国内镜像加速下载", fontSize = 13.sp)
+                    Text("多线路国内镜像加速", fontSize = 13.sp)
                     Switch(checked = mirror, onCheckedChange = { mirror = it })
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("定时自动检测新版本", fontSize = 13.sp)
+                    Text("实时监测新版本", fontSize = 13.sp)
                     Switch(checked = autoCheck, onCheckedChange = { autoCheck = it })
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("自动下载并弹系统安装", fontSize = 13.sp)
+                    Text("自动下载并弹继续安装", fontSize = 13.sp)
                     Switch(checked = autoInstall, onCheckedChange = { autoInstall = it })
                 }
                 OutlinedButton(
@@ -1137,11 +1286,10 @@ private fun HubSettingsDialog(
                             }
                         }
                     }
-                ) { Text("华为 EMUI 忽略电池优化（防杀后台）", fontSize = 12.sp) }
-                OutlinedButton(
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = onCheckUpdateNow
-                ) { Text("立即检查 GitHub 更新", fontSize = 12.sp, color = AccentCyan) }
+                ) { Text("华为 EMUI 忽略电池优化（24h 保活）", fontSize = 12.sp) }
+                OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = onCheckUpdateNow) {
+                    Text("立即检查更新", fontSize = 12.sp, color = AccentCyan)
+                }
             }
         },
         confirmButton = {
@@ -1149,8 +1297,8 @@ private fun HubSettingsDialog(
                 onSave(
                     cfg.copy(
                         githubRepo = repo.trim().ifEmpty { "cc1106065-ops/pocket-hub" },
-                        apiPort = apiPort.toIntOrNull()?.coerceIn(1024, 65535) ?: 8080,
-                        filePort = filePort.toIntOrNull()?.coerceIn(1024, 65535) ?: 8090,
+                        updateCheckSeconds = checkSec.toIntOrNull()?.coerceIn(5, 600) ?: 15,
+                        batteryAlertTempC = tempLimit.toFloatOrNull()?.coerceIn(35f, 55f) ?: 42f,
                         useChinaMirror = mirror,
                         autoCheckUpdate = autoCheck,
                         autoDownloadPromptInstall = autoInstall

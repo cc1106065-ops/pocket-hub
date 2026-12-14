@@ -1,11 +1,20 @@
 package com.pockethub.app
 
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.StatFs
 import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.Locale
+
+data class BatteryStatus(
+    val levelPct: Int,
+    val tempC: Float,
+    val isCharging: Boolean
+)
 
 object NetworkUtils {
     fun getLocalIpAddress(): String {
@@ -29,6 +38,19 @@ object NetworkUtils {
             }
             fallback ?: "127.0.0.1"
         }.getOrDefault("127.0.0.1")
+    }
+
+    fun getBatteryStatus(context: Context): BatteryStatus {
+        return runCatching {
+            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+            val pct = if (level >= 0 && scale > 0) (level * 100) / scale else 0
+            val tempTenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+            BatteryStatus(pct, tempTenths / 10f, charging)
+        }.getOrDefault(BatteryStatus(0, 0f, false))
     }
 
     fun getVaultDir(context: Context): File {

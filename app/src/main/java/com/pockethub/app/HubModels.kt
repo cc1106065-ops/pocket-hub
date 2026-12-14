@@ -11,6 +11,7 @@ import java.util.UUID
 data class ApiChannel(
     val id: String = UUID.randomUUID().toString().take(8),
     val name: String,
+    val protocol: String = "OPENAI", // OPENAI or GEMINI
     val baseUrl: String,
     val apiKey: String,
     val defaultModel: String = "deepseek-chat",
@@ -38,6 +39,13 @@ data class ChatMessage(
     val timestamp: Long = System.currentTimeMillis()
 )
 
+data class ClipItem(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val text: String,
+    val source: String = "本机",
+    val timestamp: Long = System.currentTimeMillis()
+)
+
 data class GlueTask(
     val id: String = UUID.randomUUID().toString().take(8),
     val name: String,
@@ -61,14 +69,30 @@ data class GlueLogEntry(
 data class HubConfig(
     val apiPort: Int = 8080,
     val filePort: Int = 8090,
-    val apiEnabled: Boolean = false,
+    val apiEnabled: Boolean = true,
     val glueEnabled: Boolean = false,
-    val fileEnabled: Boolean = false,
+    val fileEnabled: Boolean = true,
     val githubRepo: String = "cc1106065-ops/pocket-hub",
     val useChinaMirror: Boolean = true,
     val autoCheckUpdate: Boolean = true,
-    val autoDownloadPromptInstall: Boolean = true
+    val autoDownloadPromptInstall: Boolean = true,
+    val updateCheckSeconds: Int = 15,
+    val batteryAlertTempC: Float = 42.0f,
+    val keepScreenOnAi: Boolean = true
 )
+
+object PromptPresets {
+    val roles = listOf(
+        "普通快问" to "",
+        "科研助手" to "你是一位严谨的科研与学术助手。回答问题时请逻辑清晰、分点阐述核心原理、方法、公式或实验思路，直接给出可落地结论，不废话。",
+        "论文润色" to "你是一位专业学术编辑。请帮我将文本润色或翻译为地道、流畅、严谨的学术表达，保留专业术语准确性。",
+        "代码调试" to "你是一位资深全栈工程师。直接定位问题根因并给出完整可运行代码，避免空泛解释。"
+    )
+
+    fun systemPromptFor(roleName: String): String {
+        return roles.firstOrNull { it.first == roleName }?.second ?: ""
+    }
+}
 
 object HubStore {
     private const val PREF = "pockethub_store_v1"
@@ -97,13 +121,16 @@ object HubStore {
         return HubConfig(
             apiPort = sp.getInt("api_port", 8080),
             filePort = sp.getInt("file_port", 8090),
-            apiEnabled = sp.getBoolean("api_enabled", false),
+            apiEnabled = sp.getBoolean("api_enabled", true),
             glueEnabled = sp.getBoolean("glue_enabled", false),
-            fileEnabled = sp.getBoolean("file_enabled", false),
+            fileEnabled = sp.getBoolean("file_enabled", true),
             githubRepo = sp.getString("github_repo", "cc1106065-ops/pocket-hub") ?: "cc1106065-ops/pocket-hub",
             useChinaMirror = sp.getBoolean("use_china_mirror", true),
             autoCheckUpdate = sp.getBoolean("auto_check_update", true),
-            autoDownloadPromptInstall = sp.getBoolean("auto_download_install", true)
+            autoDownloadPromptInstall = sp.getBoolean("auto_download_install", true),
+            updateCheckSeconds = sp.getInt("update_check_sec", 15).coerceIn(5, 600),
+            batteryAlertTempC = sp.getFloat("battery_alert_temp", 42.0f),
+            keepScreenOnAi = sp.getBoolean("keep_screen_on_ai", true)
         )
     }
 
@@ -118,6 +145,9 @@ object HubStore {
             .putBoolean("use_china_mirror", cfg.useChinaMirror)
             .putBoolean("auto_check_update", cfg.autoCheckUpdate)
             .putBoolean("auto_download_install", cfg.autoDownloadPromptInstall)
+            .putInt("update_check_sec", cfg.updateCheckSeconds.coerceIn(5, 600))
+            .putFloat("battery_alert_temp", cfg.batteryAlertTempC)
+            .putBoolean("keep_screen_on_ai", cfg.keepScreenOnAi)
             .apply()
         notifyChanged()
     }
@@ -134,6 +164,7 @@ object HubStore {
                     ApiChannel(
                         id = o.optString("id", UUID.randomUUID().toString().take(8)),
                         name = o.optString("name", "未命名通道"),
+                        protocol = o.optString("protocol", "OPENAI"),
                         baseUrl = o.optString("baseUrl", ""),
                         apiKey = o.optString("apiKey", ""),
                         defaultModel = o.optString("defaultModel", "deepseek-chat"),
@@ -155,6 +186,7 @@ object HubStore {
             arr.put(JSONObject().apply {
                 put("id", ch.id)
                 put("name", ch.name)
+                put("protocol", ch.protocol)
                 put("baseUrl", ch.baseUrl.trim())
                 put("apiKey", ch.apiKey.trim())
                 put("defaultModel", ch.defaultModel.trim().ifEmpty { "deepseek-chat" })
@@ -232,6 +264,68 @@ object HubStore {
         }
     }
 
+    fun loadClips(context: Context): List<ClipItem> {
+        val raw = context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString("lan_clips", null)
+        if (raw.isNullOrBlank()) return emptyList()
+        val list = mutableListOf<ClipItem>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    ClipItem(
+                        id = o.optString("id", UUID.randomUUID().toString().take(8)),
+                        text = o.optString("text", ""),
+                        source = o.optString("source", "局域网"),
+                        timestamp = o.optLong("timestamp", 0L)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun addClip(context: Context, text: String, source: String): ClipItem {
+        val item = ClipItem(text = text, source = source)
+        synchronized(this) {
+            val existing = loadClips(context).filterNot { it.text == text }
+            val next = (listOf(item) + existing).take(40)
+            val arr = JSONArray()
+            next.forEach {
+                arr.put(JSONObject().apply {
+                    put("id", it.id)
+                    put("text", it.text)
+                    put("source", it.source)
+                    put("timestamp", it.timestamp)
+                })
+            }
+            context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+                .putString("lan_clips", arr.toString())
+                .apply()
+            notifyChanged()
+        }
+        return item
+    }
+
+    fun deleteClip(context: Context, id: String) {
+        synchronized(this) {
+            val next = loadClips(context).filterNot { it.id == id }
+            val arr = JSONArray()
+            next.forEach {
+                arr.put(JSONObject().apply {
+                    put("id", it.id)
+                    put("text", it.text)
+                    put("source", it.source)
+                    put("timestamp", it.timestamp)
+                })
+            }
+            context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+                .putString("lan_clips", arr.toString())
+                .apply()
+            notifyChanged()
+        }
+    }
+
     fun loadGlueTasks(context: Context): List<GlueTask> {
         val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
         val raw = sp.getString("glue_tasks", null)
@@ -250,8 +344,8 @@ object HubStore {
                     name = "盯极客中枢自身编译",
                     type = "GITHUB_ACTIONS",
                     url = "https://api.github.com/repos/cc1106065-ops/pocket-hub/actions/runs?per_page=1",
-                    intervalMinutes = 3,
-                    enabled = false
+                    intervalMinutes = 2,
+                    enabled = true
                 )
             )
             saveGlueTasks(context, defaults)

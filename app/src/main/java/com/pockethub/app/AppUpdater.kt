@@ -22,25 +22,38 @@ data class ReleaseInfo(
 )
 
 object AppUpdater {
-    private const val CHINA_MIRROR_PREFIX = "https://gh-proxy.com/"
+    private val CHINA_MIRRORS = listOf(
+        "https://gh-proxy.com/",
+        "https://ghfast.top/",
+        "https://ghproxy.net/",
+        "https://mirror.ghproxy.com/"
+    )
+
+    private fun buildCandidateUrls(directUrl: String, useChinaMirror: Boolean): List<String> {
+        val cleanDirect = directUrl.trim()
+        val mirrored = CHINA_MIRRORS.map { it + cleanDirect }
+        return if (useChinaMirror) {
+            listOf(cleanDirect) + mirrored
+        } else {
+            listOf(cleanDirect) + mirrored.take(2)
+        }
+    }
 
     suspend fun checkLatest(repo: String, useChinaMirror: Boolean): Result<ReleaseInfo> = withContext(Dispatchers.IO) {
         val cleanRepo = repo.trim().removePrefix("https://github.com/").trim('/')
         val directUrl = "https://github.com/$cleanRepo/releases/latest/download/version.json"
-        val urlsToTry = if (useChinaMirror) {
-            listOf(CHINA_MIRROR_PREFIX + directUrl, directUrl)
-        } else {
-            listOf(directUrl, CHINA_MIRROR_PREFIX + directUrl)
-        }
+        val urlsToTry = buildCandidateUrls(directUrl, useChinaMirror)
 
         var lastErr: Exception? = null
         for (urlStr in urlsToTry) {
             try {
                 val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 10000
-                    readTimeout = 10000
+                    connectTimeout = 6000
+                    readTimeout = 8000
                     instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "PocketHub-Updater")
+                    useCaches = false
+                    setRequestProperty("Cache-Control", "no-cache")
+                    setRequestProperty("User-Agent", "PocketHub-Updater/1.1")
                 }
                 if (conn.responseCode in 200..299) {
                     val body = conn.inputStream.bufferedReader().use { it.readText() }
@@ -62,7 +75,7 @@ object AppUpdater {
                 lastErr = e
             }
         }
-        Result.failure(lastErr ?: Exception("检查更新失败，请确认仓库已发布 Release"))
+        Result.failure(lastErr ?: Exception("检查更新失败"))
     }
 
     suspend fun downloadApk(
@@ -71,12 +84,7 @@ object AppUpdater {
         useChinaMirror: Boolean,
         onProgress: (Int) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
-        val urlsToTry = if (useChinaMirror && !apkUrl.startsWith(CHINA_MIRROR_PREFIX)) {
-            listOf(CHINA_MIRROR_PREFIX + apkUrl, apkUrl)
-        } else {
-            listOf(apkUrl, CHINA_MIRROR_PREFIX + apkUrl)
-        }
-
+        val urlsToTry = buildCandidateUrls(apkUrl, useChinaMirror)
         val dir = File(context.externalCacheDir ?: context.cacheDir, "updates").apply { mkdirs() }
         val outFile = File(dir, "PocketHub_latest.apk")
 
@@ -84,10 +92,10 @@ object AppUpdater {
         for (urlStr in urlsToTry) {
             try {
                 val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 15000
-                    readTimeout = 30000
+                    connectTimeout = 10000
+                    readTimeout = 25000
                     instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "PocketHub-Updater")
+                    setRequestProperty("User-Agent", "PocketHub-Updater/1.1")
                 }
                 if (conn.responseCode in 200..299) {
                     val total = conn.contentLengthLong
@@ -119,7 +127,7 @@ object AppUpdater {
                 lastErr = e
             }
         }
-        Result.failure(lastErr ?: Exception("下载安装包失败，请稍后重试"))
+        Result.failure(lastErr ?: Exception("下载安装包失败"))
     }
 
     fun installApk(context: Context, apkFile: File) {

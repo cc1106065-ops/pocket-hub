@@ -13,6 +13,13 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 class HubForegroundService : Service() {
     private var apiServer: ApiRelayServer? = null
@@ -20,6 +27,9 @@ class HubForegroundService : Service() {
     private var glueEngine: GlueAutomationEngine? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var batteryJob: Job? = null
+    private var lastTempAlertMs = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -39,6 +49,35 @@ class HubForegroundService : Service() {
             setReferenceCounted(false)
             acquire()
         }
+
+        batteryJob = scope.launch {
+            while (isActive) {
+                val cfg = HubStore.loadConfig(applicationContext)
+                val bat = NetworkUtils.getBatteryStatus(applicationContext)
+                val now = System.currentTimeMillis()
+                if (bat.tempC >= cfg.batteryAlertTempC && now - lastTempAlertMs > 15 * 60_000L) {
+                    lastTempAlertMs = now
+                    sendBatteryAlert("⚠️ 电池高温预警 ${bat.tempC}°C", "当前电量 ${bat.levelPct}%，建议暂时拔掉充电线防鼓包")
+                }
+                delay(60_000L)
+            }
+        }
+    }
+
+    private fun sendBatteryAlert(title: String, msg: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val chId = "pockethub_battery"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            nm.createNotificationChannel(NotificationChannel(chId, "24小时电池安全保护", NotificationManager.IMPORTANCE_HIGH))
+        }
+        val n = NotificationCompat.Builder(this, chId)
+            .setSmallIcon(R.drawable.ic_stat_hub)
+            .setContentTitle(title)
+            .setContentText(msg)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+        nm.notify(7099, n)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -75,11 +114,12 @@ class HubForegroundService : Service() {
         }
         val cfg = HubStore.loadConfig(this)
         val ip = NetworkUtils.getLocalIpAddress()
+        val bat = NetworkUtils.getBatteryStatus(this)
         val active = mutableListOf<String>()
-        if (cfg.apiEnabled) active.add("AI中转:${cfg.apiPort}")
-        if (cfg.glueEnabled) active.add("胶水引擎")
+        if (cfg.apiEnabled) active.add("AI+剪贴板:${cfg.apiPort}")
+        if (cfg.glueEnabled) active.add("胶水")
         if (cfg.fileEnabled) active.add("文件库:${cfg.filePort}")
-        val summary = if (active.isEmpty()) "待命 · 局域网 $ip" else "${active.joinToString(" | ")} · $ip"
+        val summary = "${active.joinToString(" | ").ifEmpty { "待命" }} · $ip · ${bat.tempC}°C"
 
         val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -88,7 +128,7 @@ class HubForegroundService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_hub)
-            .setContentTitle("极客中枢运行中")
+            .setContentTitle("极客中枢 24h 运行中")
             .setContentText(summary)
             .setOngoing(true)
             .setContentIntent(pi)
@@ -96,6 +136,7 @@ class HubForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        batteryJob?.cancel()
         apiServer?.stop()
         fileServer?.stop()
         glueEngine?.stop()
