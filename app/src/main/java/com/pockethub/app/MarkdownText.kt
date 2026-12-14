@@ -87,6 +87,15 @@ fun MarkdownText(
                     lines.forEach { rawLine ->
                         val line = rawLine.trimEnd()
                         when {
+                            line.startsWith("#### ") -> {
+                                Text(
+                                    text = parseInlineMarkdown(line.removePrefix("#### "), accentColor, codeBg),
+                                    color = textColor,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    lineHeight = 20.sp
+                                )
+                            }
                             line.startsWith("### ") -> {
                                 Text(
                                     text = parseInlineMarkdown(line.removePrefix("### "), accentColor, codeBg),
@@ -165,7 +174,7 @@ private fun parseInlineMarkdown(line: String, accentColor: Color, codeBg: Color)
                 i + 1 < n && line[i] == '*' && line[i + 1] == '*' -> {
                     val end = line.indexOf("**", i + 2)
                     if (end > i + 2) {
-                        withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                        withStyle(SpanStyle(fontWeight = FontWeight.ExtraBold)) {
                             append(line.substring(i + 2, end))
                         }
                         i = end + 2

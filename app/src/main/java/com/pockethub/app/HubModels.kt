@@ -33,10 +33,21 @@ data class ApiLogEntry(
     val summary: String
 )
 
+data class ChatAttachment(
+    val name: String,
+    val mimeType: String,
+    val isImage: Boolean,
+    val base64Data: String = "",
+    val textContent: String = "",
+    val sizeBytes: Long = 0L
+)
+
 data class ChatMessage(
     val role: String,
     val content: String,
     val model: String = "",
+    val thinking: String = "",
+    val attachmentLabel: String = "",
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -449,4 +460,45 @@ object HubStore {
             notifyChanged()
         }
     }
+
+    fun loadChatHistory(context: Context): List<ChatMessage> {
+        val raw = context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString("chat_history_v1", null)
+        if (raw.isNullOrBlank()) return emptyList()
+        val list = mutableListOf<ChatMessage>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    ChatMessage(
+                        role = o.optString("role", "assistant"),
+                        content = o.optString("content", ""),
+                        model = o.optString("model", ""),
+                        thinking = o.optString("thinking", ""),
+                        attachmentLabel = o.optString("attachmentLabel", ""),
+                        timestamp = o.optLong("timestamp", 0L)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun saveChatHistory(context: Context, messages: List<ChatMessage>) {
+        val arr = JSONArray()
+        messages.takeLast(80).forEach { msg ->
+            arr.put(JSONObject().apply {
+                put("role", msg.role)
+                put("content", msg.content)
+                put("model", msg.model)
+                put("thinking", msg.thinking)
+                put("attachmentLabel", msg.attachmentLabel)
+                put("timestamp", msg.timestamp)
+            })
+        }
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString("chat_history_v1", arr.toString())
+            .apply()
+    }
+
 }

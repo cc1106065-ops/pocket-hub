@@ -676,15 +676,49 @@ switchTab('""" + defaultTab + """');
             for (i in 0 until messages.length()) {
                 val m = messages.getJSONObject(i)
                 val role = m.optString("role", "user")
-                val text = m.optString("content", "")
+                val rawContent = m.opt("content")
                 if (role == "system") {
-                    if (text.isNotBlank()) systemParts.add(text)
+                    val sText = rawContent?.toString()?.trim() ?: ""
+                    if (sText.isNotBlank()) systemParts.add(sText)
                 } else {
                     val gRole = if (role == "assistant") "model" else "user"
-                    contents.put(JSONObject().apply {
-                        put("role", gRole)
-                        put("parts", JSONArray().put(JSONObject().put("text", text)))
-                    })
+                    val partsArr = JSONArray()
+                    when (rawContent) {
+                        is JSONArray -> {
+                            for (j in 0 until rawContent.length()) {
+                                val pObj = rawContent.optJSONObject(j) ?: continue
+                                when (pObj.optString("type")) {
+                                    "text" -> {
+                                        val t = pObj.optString("text", "")
+                                        if (t.isNotEmpty()) partsArr.put(JSONObject().put("text", t))
+                                    }
+                                    "image_url" -> {
+                                        val dataUrl = pObj.optJSONObject("image_url")?.optString("url", "") ?: ""
+                                        if (dataUrl.startsWith("data:") && dataUrl.contains(";base64,")) {
+                                            val mime = dataUrl.substringAfter("data:").substringBefore(";base64,")
+                                            val b64 = dataUrl.substringAfter(";base64,")
+                                            partsArr.put(
+                                                JSONObject().put(
+                                                    "inlineData",
+                                                    JSONObject().put("mimeType", mime).put("data", b64)
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        else -> {
+                            val text = rawContent?.toString() ?: ""
+                            partsArr.put(JSONObject().put("text", text))
+                        }
+                    }
+                    if (partsArr.length() > 0) {
+                        contents.put(JSONObject().apply {
+                            put("role", gRole)
+                            put("parts", partsArr)
+                        })
+                    }
                 }
             }
 
@@ -696,40 +730,85 @@ switchTab('""" + defaultTab + """');
                 )
             }
 
-            val conn = openCompatConnection(endpoint, "POST", 90_000).apply {
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("User-Agent", "PocketHub-Gemini/1.4")
+            val genCfg = JSONObject()
+            if (reqObj.has("temperature")) {
+                genCfg.put("temperature", reqObj.optDouble("temperature", 0.7))
             }
-            conn.outputStream.use { it.write(gemBody.toString().toByteArray(StandardCharsets.UTF_8)) }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val respText = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
-            conn.disconnect()
+            val thinkLevel = reqObj.optString("_thinking_level", "off")
+            val budget = when (thinkLevel) {
+                "low" -> 1024
+                "medium" -> 4096
+                "high" -> 16384
+                else -> -1
+            }
+            if (budget > 0) {
+                genCfg.put(
+                    "thinkingConfig",
+                    JSONObject().put("thinkingBudget", budget).put("includeThoughts", true)
+                )
+            }
+            if (genCfg.length() > 0) {
+                gemBody.put("generationConfig", genCfg)
+            }
+
+            fun doPost(bodyStr: String): Pair<Int, String> {
+                val conn = openCompatConnection(endpoint, "POST", 90_000).apply {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("User-Agent", "PocketHub-Gemini/1.5")
+                }
+                conn.outputStream.use { it.write(bodyStr.toByteArray(StandardCharsets.UTF_8)) }
+                val c = conn.responseCode
+                val stream = if (c in 200..299) conn.inputStream else conn.errorStream
+                val txt = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+                conn.disconnect()
+                return c to txt
+            }
+
+            var (code, respText) = doPost(gemBody.toString())
+            // If older Gemini model rejects thinkingConfig, retry cleanly without thinkingConfig
+            if (code == 400 && genCfg.has("thinkingConfig")) {
+                genCfg.remove("thinkingConfig")
+                if (genCfg.length() > 0) gemBody.put("generationConfig", genCfg) else gemBody.remove("generationConfig")
+                val retry = doPost(gemBody.toString())
+                code = retry.first
+                respText = retry.second
+            }
 
             if (code !in 200..299) return code to respText
 
             val gemObj = JSONObject(respText)
-            val candText = runCatching {
+            val thoughtSb = StringBuilder()
+            val answerSb = StringBuilder()
+            runCatching {
                 val parts = gemObj.getJSONArray("candidates")
                     .getJSONObject(0)
                     .getJSONObject("content")
                     .getJSONArray("parts")
-                buildString {
-                    for (i in 0 until parts.length()) {
-                        append(parts.getJSONObject(i).optString("text", ""))
+                for (i in 0 until parts.length()) {
+                    val pObj = parts.getJSONObject(i)
+                    val txt = pObj.optString("text", "")
+                    if (pObj.optBoolean("thought", false)) {
+                        thoughtSb.append(txt)
+                    } else {
+                        answerSb.append(txt)
                     }
                 }
-            }.getOrDefault(respText)
+            }
+            val candText = answerSb.toString().ifEmpty { respText }
             val totalTok = gemObj.optJSONObject("usageMetadata")?.optInt("totalTokenCount", 0) ?: 0
 
+            val msgObj = JSONObject().put("role", "assistant").put("content", candText)
+            if (thoughtSb.isNotBlank()) {
+                msgObj.put("reasoning_content", thoughtSb.toString().trim())
+            }
             val openAiCompat = JSONObject().apply {
                 put("id", "gem-${System.currentTimeMillis()}")
                 put("object", "chat.completion")
                 put("model", modelId)
                 put("choices", JSONArray().put(JSONObject().apply {
                     put("index", 0)
-                    put("message", JSONObject().put("role", "assistant").put("content", candText))
+                    put("message", msgObj)
                     put("finish_reason", "stop")
                 }))
                 put("usage", JSONObject().put("total_tokens", totalTok))
@@ -748,6 +827,7 @@ switchTab('""" + defaultTab + """');
                 ?: return 400 to JSONObject().put("error", JSONObject().put("message", "无效的 JSON 请求体")).toString()
 
             val requestedModel = reqObj.optString("model", "").trim()
+            val thinkLevel = reqObj.optString("_thinking_level", "off")
             val ordered = if (requestedModel.isNotBlank() && requestedModel != "auto") {
                 allEnabled.sortedByDescending { ch ->
                     when {
@@ -769,28 +849,51 @@ switchTab('""" + defaultTab + """');
                     ch.defaultModel.equals(requestedModel, ignoreCase = true) ||
                         ch.models.any { it.equals(requestedModel, ignoreCase = true) }
                 )
-                val targetModel = if (supportsRequested) requestedModel else ch.defaultModel
+                var targetModel = if (supportsRequested) requestedModel else ch.defaultModel
+
+                // DeepSeek smart thinking switch: if user turns thinking ON while on deepseek-chat, switch to deepseek-reasoner automatically
+                if (!ch.protocol.equals("GEMINI", ignoreCase = true) &&
+                    thinkLevel != "off" &&
+                    targetModel.equals("deepseek-chat", ignoreCase = true) &&
+                    (ch.baseUrl.contains("deepseek", ignoreCase = true) || ch.models.any { it.equals("deepseek-reasoner", ignoreCase = true) })
+                ) {
+                    targetModel = "deepseek-reasoner"
+                }
 
                 try {
                     val (code, respText) = if (ch.protocol.equals("GEMINI", ignoreCase = true)) {
                         callGeminiNative(ch, reqObj, targetModel)
                     } else {
                         val forwardObj = JSONObject(reqObj.toString())
+                        forwardObj.remove("_thinking_level")
                         forwardObj.put("stream", false)
                         forwardObj.put("model", targetModel)
-                        val endpoint = normalizeOpenAiEndpoint(ch.baseUrl)
-                        val conn = openCompatConnection(endpoint, "POST", 90_000).apply {
-                            doOutput = true
-                            setRequestProperty("Content-Type", "application/json")
-                            setRequestProperty("Authorization", "Bearer ${cleanApiKey(ch.apiKey)}")
-                            setRequestProperty("User-Agent", "PocketHub-Relay/1.4")
+                        if (thinkLevel in listOf("low", "medium", "high") && !targetModel.contains("deepseek", ignoreCase = true)) {
+                            forwardObj.put("reasoning_effort", thinkLevel)
                         }
-                        conn.outputStream.use { it.write(forwardObj.toString().toByteArray(StandardCharsets.UTF_8)) }
-                        val c = conn.responseCode
-                        val stream = if (c in 200..299) conn.inputStream else conn.errorStream
-                        val txt = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
-                        conn.disconnect()
-                        c to txt
+                        val endpoint = normalizeOpenAiEndpoint(ch.baseUrl)
+                        fun postOpenAi(payload: String): Pair<Int, String> {
+                            val conn = openCompatConnection(endpoint, "POST", 90_000).apply {
+                                doOutput = true
+                                setRequestProperty("Content-Type", "application/json")
+                                setRequestProperty("Authorization", "Bearer ${cleanApiKey(ch.apiKey)}")
+                                setRequestProperty("User-Agent", "PocketHub-Relay/1.5")
+                            }
+                            conn.outputStream.use { it.write(payload.toByteArray(StandardCharsets.UTF_8)) }
+                            val c = conn.responseCode
+                            val stream = if (c in 200..299) conn.inputStream else conn.errorStream
+                            val txt = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
+                            conn.disconnect()
+                            return c to txt
+                        }
+                        var res = postOpenAi(forwardObj.toString())
+                        // Fallback if upstream rejects reasoning_effort or temperature on reasoner models
+                        if (res.first == 400 && (forwardObj.has("reasoning_effort") || targetModel.contains("reasoner", ignoreCase = true))) {
+                            forwardObj.remove("reasoning_effort")
+                            if (targetModel.contains("reasoner", ignoreCase = true)) forwardObj.remove("temperature")
+                            res = postOpenAi(forwardObj.toString())
+                        }
+                        res
                     }
 
                     val latency = System.currentTimeMillis() - t0
@@ -853,34 +956,67 @@ switchTab('""" + defaultTab + """');
             context: Context,
             messages: List<ChatMessage>,
             model: String = "auto",
-            systemPrompt: String = ""
-        ): Result<String> = withContext(Dispatchers.IO) {
+            systemPrompt: String = "",
+            temperature: Double = 0.7,
+            thinkingLevel: String = "off",
+            attachment: ChatAttachment? = null
+        ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
             val arr = JSONArray()
             if (systemPrompt.isNotBlank()) {
                 arr.put(JSONObject().put("role", "system").put("content", systemPrompt))
             }
-            messages.takeLast(14).forEach {
-                arr.put(JSONObject().put("role", it.role).put("content", it.content))
+            val recent = messages.takeLast(14)
+            recent.forEachIndexed { idx, msg ->
+                val isLastUser = (idx == recent.lastIndex && msg.role == "user" && attachment != null)
+                if (isLastUser && attachment != null) {
+                    if (attachment.isImage && attachment.base64Data.isNotBlank()) {
+                        val contentArr = JSONArray().apply {
+                            put(JSONObject().put("type", "text").put("text", msg.content.ifBlank { "请帮我分析这张图片" }))
+                            put(
+                                JSONObject().put("type", "image_url").put(
+                                    "image_url",
+                                    JSONObject().put("url", "data:${attachment.mimeType};base64,${attachment.base64Data}")
+                                )
+                            )
+                        }
+                        arr.put(JSONObject().put("role", "user").put("content", contentArr))
+                    } else if (attachment.textContent.isNotBlank()) {
+                        val combined = "${msg.content}\n\n--- 附件文件：${attachment.name} ---\n${attachment.textContent}"
+                        arr.put(JSONObject().put("role", "user").put("content", combined))
+                    } else {
+                        arr.put(JSONObject().put("role", msg.role).put("content", msg.content))
+                    }
+                } else {
+                    arr.put(JSONObject().put("role", msg.role).put("content", msg.content))
+                }
             }
             val req = JSONObject()
                 .put("model", model)
                 .put("messages", arr)
+                .put("temperature", temperature)
+                .put("_thinking_level", thinkingLevel)
                 .put("stream", false)
             val (code, resp) = forwardChatCompletion(context, req.toString())
             if (code in 200..299) {
-                val content = runCatching {
-                    JSONObject(resp)
+                var content = resp
+                var thinking = ""
+                runCatching {
+                    val msgObj = JSONObject(resp)
                         .getJSONArray("choices")
                         .getJSONObject(0)
                         .getJSONObject("message")
-                        .getString("content")
-                }.getOrElse { resp }
-                Result.success(content)
+                    content = msgObj.optString("content", resp)
+                    thinking = msgObj.optString("reasoning_content", "").trim()
+                }
+                Result.success(content to thinking)
             } else {
                 val errMsg = runCatching {
                     JSONObject(resp).optJSONObject("error")?.optString("message") ?: resp
                 }.getOrDefault(resp)
-                Result.failure(Exception(errMsg))
+                val extraHint = if (attachment?.isImage == true && code == 400) {
+                    "（提示：当前模型可能不支持看图，如 DeepSeek 纯文本模型；请切换支持视觉的模型如 Gemini / GPT-4o / Qwen-VL）"
+                } else ""
+                Result.failure(Exception("$errMsg$extraHint"))
             }
         }
     }

@@ -68,6 +68,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.provider.OpenableColumns
+import android.util.Base64
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import java.io.ByteArrayOutputStream
 import java.io.File
 
 private data class HubPalette(
@@ -614,14 +621,20 @@ private fun ApiRelayModeScreen(
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
+    // 0 = 纯净聊天页 (默认), 1 = 通道配置, 2 = 局域网 & 日志
     var subTab by remember { mutableIntStateOf(0) }
-    var selectedRole by remember { mutableStateOf("科研助手") }
+    var selectedMode by remember { mutableStateOf("平衡") } // 精确 / 平衡 / 创意
+    var thinkingLevel by remember { mutableStateOf("off") } // off / low / medium / high
     var selectedModel by remember { mutableStateOf("auto") }
+    var showParamsDialog by remember { mutableStateOf(false) }
+    var pendingAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     var chatMessages by remember {
         mutableStateOf(
-            listOf(
-                ChatMessage("assistant", "已就绪！点上方「通道」填好 DeepSeek / Gemini 接口地址和 API Key，点「检测模型」选好模型就能直接对话。")
-            )
+            HubStore.loadChatHistory(context).ifEmpty {
+                listOf(
+                    ChatMessage("assistant", "已就绪！直接输入即可开始对话，点左下角 **📎** 可传照片或文件；点顶部 **参数** 可调思考等级与创造模式，点 **通道** 配置 API。")
+                )
+            }
         )
     }
     var inputText by remember { mutableStateOf("") }
@@ -631,92 +644,147 @@ private fun ApiRelayModeScreen(
     var testingId by remember { mutableStateOf<String?>(null) }
     var channelStatusMap by remember { mutableStateOf<Map<String, Pair<Boolean, String>>>(emptyMap()) }
 
-    Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+    // 在通道/局域网子页按返回键先退回聊天页，不直接退回大厅
+    BackHandler(enabled = subTab != 0) {
+        subTab = 0
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val att = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    loadAttachmentFromUri(context, uri)
+                }
+                if (att != null) {
+                    pendingAttachment = att
+                } else {
+                    Toast.makeText(context, "读取文件失败，请换一个图片或文本文件", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    val modelChoices = remember(channels) {
+        (listOf("auto") + channels.filter { it.enabled }.flatMap { listOf(it.defaultModel) + it.models }.filter { it.isNotBlank() } + listOf("deepseek-chat", "deepseek-reasoner", "gemini-2.5-flash", "gemini-2.5-pro")).distinct()
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp)) {
+        // 超精简顶部单行导航栏（不占屏幕空间）
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            TextButton(onClick = onBack) { Text("← 大厅", color = p.cyan) }
-            Text("AI 科研 & 中转", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.textMain)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = if (cfg.keepScreenOnAi) "常亮开" else "常亮关",
-                    fontSize = 11.sp,
-                    color = if (cfg.keepScreenOnAi) p.amber else p.textSub,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .background(p.card)
                         .border(1.dp, p.border, RoundedCornerShape(6.dp))
-                        .clickable { onToggleKeepScreen(!cfg.keepScreenOnAi) }
-                        .padding(horizontal = 7.dp, vertical = 5.dp)
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            listOf("直接聊天", "通道 (${channels.size})", "局域网 & 日志").forEachIndexed { idx, label ->
-                val selected = subTab == idx
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (selected) p.cyan else p.card)
-                        .border(1.dp, if (selected) p.cyan else p.border, RoundedCornerShape(10.dp))
-                        .clickable { subTab = idx }
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center
+                        .clickable {
+                            if (subTab != 0) subTab = 0 else onBack()
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
-                    Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (selected) p.onAccent else p.textMain)
+                    Text(if (subTab != 0) "← 聊天" else "←", fontSize = 12.sp, color = p.cyan, fontWeight = FontWeight.Bold)
+                }
+
+                if (subTab == 0) {
+                    val activeLabel = if (selectedModel == "auto") {
+                        channels.firstOrNull { it.enabled }?.defaultModel ?: "未配通道"
+                    } else selectedModel
+                    val thinkTag = when (thinkingLevel) {
+                        "low" -> "·思低"
+                        "medium" -> "·思中"
+                        "high" -> "·思高"
+                        else -> ""
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(p.card)
+                            .border(1.dp, p.border, RoundedCornerShape(6.dp))
+                            .clickable { showParamsDialog = true }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "$activeLabel$thinkTag ▾",
+                            fontSize = 11.sp,
+                            color = p.textMain,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(1 to "通道(${channels.size})", 2 to "局域网").forEach { (tabIdx, label) ->
+                            val sel = subTab == tabIdx
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (sel) p.cyan else p.card)
+                                    .border(1.dp, if (sel) p.cyan else p.border, RoundedCornerShape(6.dp))
+                                    .clickable { subTab = tabIdx }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(label, fontSize = 11.sp, color = if (sel) p.onAccent else p.textMain, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (subTab == 0) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(p.card)
+                            .border(1.dp, p.border, RoundedCornerShape(6.dp))
+                            .clickable { subTab = 1 }
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                    ) {
+                        Text("通道", fontSize = 11.sp, color = p.textSub)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(p.card)
+                            .border(1.dp, p.border, RoundedCornerShape(6.dp))
+                            .clickable {
+                                val fresh = listOf(
+                                    ChatMessage("assistant", "已开启新对话，直接提问或点 **📎** 上传图片/文件即可。")
+                                )
+                                chatMessages = fresh
+                                HubStore.saveChatHistory(context, fresh)
+                                pendingAttachment = null
+                            }
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                    ) {
+                        Text("新对话", fontSize = 11.sp, color = p.cyan)
+                    }
                 }
             }
         }
 
         when (subTab) {
             0 -> {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    PromptPresets.roles.forEach { (roleName, _) ->
-                        val sel = selectedRole == roleName
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (sel) p.purple else p.card)
-                                .border(1.dp, if (sel) p.purple else p.border, RoundedCornerShape(8.dp))
-                                .clickable { selectedRole = roleName }
-                                .padding(horizontal = 10.dp, vertical = 5.dp)
-                        ) {
-                            Text(roleName, fontSize = 11.sp, color = if (sel) p.onAccent else p.textMain, fontWeight = FontWeight.Medium)
-                        }
-                    }
-                    val modelChoices = (listOf("auto") + channels.filter { it.enabled }.flatMap { listOf(it.defaultModel) + it.models }.filter { it.isNotBlank() } + listOf("deepseek-chat", "deepseek-reasoner", "gemini-2.5-flash", "gemini-2.5-pro")).distinct()
-                    modelChoices.forEach { m ->
-                        val sel = selectedModel == m
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (sel) p.green else p.card)
-                                .border(1.dp, if (sel) p.green else p.border, RoundedCornerShape(8.dp))
-                                .clickable { selectedModel = m }
-                                .padding(horizontal = 10.dp, vertical = 5.dp)
-                        ) {
-                            Text(if (m == "auto") "自动模型" else m, fontSize = 11.sp, color = if (sel) p.onAccent else p.textSub)
-                        }
-                    }
-                }
-
                 LazyColumn(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(vertical = 8.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(vertical = 4.dp)
                 ) {
                     items(chatMessages) { msg ->
                         val isUser = msg.role == "user"
@@ -724,17 +792,43 @@ private fun ApiRelayModeScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
                         ) {
-                            Box(
+                            Column(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(14.dp))
+                                    .clip(RoundedCornerShape(12.dp))
                                     .background(if (isUser) p.cyan else p.card)
-                                    .border(1.dp, if (isUser) Color.Transparent else p.border, RoundedCornerShape(14.dp))
+                                    .border(1.dp, if (isUser) Color.Transparent else p.border, RoundedCornerShape(12.dp))
                                     .clickable {
                                         clipboard.setText(AnnotatedString(msg.content))
                                         Toast.makeText(context, "已复制该条内容", Toast.LENGTH_SHORT).show()
                                     }
-                                    .padding(12.dp)
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
+                                if (msg.attachmentLabel.isNotBlank()) {
+                                    Text(
+                                        text = msg.attachmentLabel,
+                                        fontSize = 11.sp,
+                                        color = if (isUser) p.onAccent.copy(alpha = 0.85f) else p.purple,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                if (!isUser && msg.thinking.isNotBlank()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(p.cardInner)
+                                            .border(1.dp, p.border, RoundedCornerShape(8.dp))
+                                            .padding(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "💭 思考过程：\n${msg.thinking}",
+                                            fontSize = 11.sp,
+                                            color = p.textSub,
+                                            lineHeight = 16.sp
+                                        )
+                                    }
+                                }
                                 if (isUser) {
                                     Text(msg.content, color = p.onAccent, fontSize = 14.sp, lineHeight = 20.sp)
                                 } else {
@@ -751,41 +845,107 @@ private fun ApiRelayModeScreen(
                     }
                 }
 
+                // 待发送附件预览条
+                val att = pendingAttachment
+                if (att != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(p.card)
+                            .border(1.dp, p.purple.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${if (att.isImage) "🖼️" else "📄"} ${att.name} (${NetworkUtils.formatBytes(att.sizeBytes)})",
+                            fontSize = 11.sp,
+                            color = p.purple,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "✕",
+                            fontSize = 12.sp,
+                            color = p.red,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable { pendingAttachment = null }.padding(horizontal = 4.dp)
+                        )
+                    }
+                }
+
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(p.card)
+                            .border(1.dp, if (pendingAttachment != null) p.purple else p.border, RoundedCornerShape(10.dp))
+                            .clickable(enabled = !sending) {
+                                filePickerLauncher.launch(arrayOf("image/*", "text/*", "application/json", "application/pdf", "*/*"))
+                            }
+                            .padding(horizontal = 9.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("📎", fontSize = 15.sp)
+                    }
                     OutlinedTextField(
                         value = inputText,
                         onValueChange = { inputText = it },
-                        placeholder = { Text("问 Gemini / DeepSeek...", fontSize = 13.sp) },
+                        placeholder = { Text("输入问题...", fontSize = 13.sp) },
                         modifier = Modifier.weight(1f),
                         maxLines = 3
                     )
                     Button(
-                        enabled = !sending && inputText.isNotBlank(),
+                        enabled = !sending && (inputText.isNotBlank() || pendingAttachment != null),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         onClick = {
-                            val q = inputText.trim()
+                            val q = inputText.trim().ifBlank { if (pendingAttachment?.isImage == true) "请分析这张图片" else "请阅读并总结这个文件" }
+                            val currentAtt = pendingAttachment
                             inputText = ""
-                            val updated = chatMessages + ChatMessage("user", q)
+                            pendingAttachment = null
+                            val attLabel = currentAtt?.let { "${if (it.isImage) "🖼️" else "📄"} ${it.name}" } ?: ""
+                            val updated = chatMessages + ChatMessage("user", q, attachmentLabel = attLabel)
                             chatMessages = updated
+                            HubStore.saveChatHistory(context, updated)
                             sending = true
+                            val temp = when (selectedMode) {
+                                "精确" -> 0.1
+                                "创意" -> 1.2
+                                else -> 0.7
+                            }
                             scope.launch {
                                 val res = ApiRelayServer.directChat(
                                     context = context,
                                     messages = updated.filter { it.role != "system" },
                                     model = selectedModel,
-                                    systemPrompt = PromptPresets.systemPromptFor(selectedRole)
+                                    systemPrompt = "回答时请使用清晰的 Markdown 排版，将核心关键词、专有名词和重点结论用 **加粗** 突出显示，分点条理清晰。",
+                                    temperature = temp,
+                                    thinkingLevel = thinkingLevel,
+                                    attachment = currentAtt
                                 )
-                                val reply = res.getOrElse { "请求出错：${it.message}" }
-                                chatMessages = chatMessages + ChatMessage("assistant", reply)
+                                val nextList = res.fold(
+                                    onSuccess = { (reply, thought) ->
+                                        chatMessages + ChatMessage("assistant", reply, thinking = thought)
+                                    },
+                                    onFailure = { err ->
+                                        chatMessages + ChatMessage("assistant", "请求出错：${err.message}")
+                                    }
+                                )
+                                chatMessages = nextList
+                                HubStore.saveChatHistory(context, nextList)
                                 sending = false
                             }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = p.cyan)
                     ) {
-                        Text(if (sending) "..." else "发送", color = p.onAccent, fontWeight = FontWeight.Bold)
+                        Text(if (sending) "..." else "发送", color = p.onAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     }
                 }
             }
@@ -966,6 +1126,96 @@ private fun ApiRelayModeScreen(
                 }
             }
         }
+    }
+
+    // 精简对话参数弹窗（点顶部模型名弹出：选模型 / 思考等级 / 创造模式 / 屏幕常亮）
+    if (showParamsDialog) {
+        AlertDialog(
+            onDismissRequest = { showParamsDialog = false },
+            title = { Text("模型与对话参数", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("思考等级", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("off" to "关", "low" to "低", "medium" to "中", "high" to "高").forEach { (lvl, label) ->
+                            val sel = thinkingLevel == lvl
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (sel) p.purple else p.cardInner)
+                                    .clickable { thinkingLevel = lvl }
+                                    .padding(vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(label, fontSize = 12.sp, color = if (sel) p.onAccent else p.textMain, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    Text("回答模式", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("精确" to "精确", "平衡" to "平衡", "创意" to "创造模式").forEach { (mk, label) ->
+                            val sel = selectedMode == mk
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (sel) p.amber else p.cardInner)
+                                    .clickable { selectedMode = mk }
+                                    .padding(vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(label, fontSize = 12.sp, color = if (sel) p.onAccent else p.textMain, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    Text("切换模型", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        modelChoices.forEach { mName ->
+                            val sel = selectedModel == mName
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (sel) p.cyan.copy(alpha = 0.16f) else p.cardInner)
+                                    .clickable { selectedModel = mName }
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (mName == "auto") "自动选择已启用模型" else mName,
+                                    fontSize = 12.sp,
+                                    color = if (sel) p.cyan else p.textMain,
+                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal
+                                )
+                                if (sel) Text("✓", fontSize = 12.sp, color = p.cyan, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("屏幕常亮防锁屏", fontSize = 12.sp, color = p.textMain)
+                        Switch(checked = cfg.keepScreenOnAi, onCheckedChange = onToggleKeepScreen)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showParamsDialog = false }) { Text("完成") }
+            }
+        )
     }
 
     if (showAddChannel && editingChannel != null) {
@@ -1715,4 +1965,57 @@ private fun HubSettingsDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
+}
+
+
+private fun loadAttachmentFromUri(context: android.content.Context, uri: Uri): ChatAttachment? {
+    return runCatching {
+        val cr = context.contentResolver
+        var fileName = "附件"
+        cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) fileName = c.getString(idx) ?: "附件"
+            }
+        }
+        val mime = cr.getType(uri) ?: when {
+            fileName.endsWith(".jpg", true) || fileName.endsWith(".jpeg", true) -> "image/jpeg"
+            fileName.endsWith(".png", true) -> "image/png"
+            fileName.endsWith(".webp", true) -> "image/webp"
+            else -> "text/plain"
+        }
+        if (mime.startsWith("image/")) {
+            val rawBytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return null
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts)
+            var sample = 1
+            while (opts.outWidth / sample > 1280 || opts.outHeight / sample > 1280) {
+                sample *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts) ?: return null
+            val baos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+            bmp.recycle()
+            val jpgBytes = baos.toByteArray()
+            val b64 = Base64.encodeToString(jpgBytes, Base64.NO_WRAP)
+            ChatAttachment(
+                name = fileName,
+                mimeType = "image/jpeg",
+                isImage = true,
+                base64Data = b64,
+                sizeBytes = jpgBytes.size.toLong()
+            )
+        } else {
+            val rawBytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return null
+            val txt = String(rawBytes, Charsets.UTF_8).take(30_000)
+            ChatAttachment(
+                name = fileName,
+                mimeType = mime,
+                isImage = false,
+                textContent = txt,
+                sizeBytes = rawBytes.size.toLong()
+            )
+        }
+    }.getOrNull()
 }

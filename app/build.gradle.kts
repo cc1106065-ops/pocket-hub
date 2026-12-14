@@ -12,8 +12,8 @@ android {
         applicationId = "com.pockethub.app"
         minSdk = 21
         targetSdk = 34
-        versionCode = 9
-        versionName = "1.4.2"
+        versionCode = 11
+        versionName = "1.5.1"
     }
 
     signingConfigs {
