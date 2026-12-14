@@ -119,6 +119,7 @@ private val DarkPalette = HubPalette(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         HubForegroundService.sync(this)
         setContent {
             PocketHubAppShell()
@@ -186,16 +187,14 @@ private fun PocketHubRoot(cfg: HubConfig, tick: Int, p: HubPalette) {
     val clips = remember(tick) { HubStore.loadClips(context) }
     val lanIp = remember(tick) { NetworkUtils.getLocalIpAddress() }
 
-    DisposableEffect(currentScreen, cfg.keepScreenOnAi) {
+    DisposableEffect(cfg.keepScreenOnAi) {
         val act = context as? Activity
-        if (currentScreen == 1 && cfg.keepScreenOnAi) {
+        if (cfg.keepScreenOnAi) {
             act?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
-        onDispose {
-            act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
+        onDispose { }
     }
 
     LaunchedEffect(Unit) {
@@ -452,6 +451,36 @@ private fun HomeSelectorScreen(
             )
         }
 
+        // 路线 A：官方 Gemini 全屏精简入口（免谷歌三件套，支持登录谷歌账号、原版加粗公式与模型切换）
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(p.purple.copy(alpha = 0.12f))
+                .border(1.5.dp, p.purple.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+                .clickable { GeminiLauncher.openInAppBrowser(context, "https://gemini.google.com/app", p.bg) }
+                .padding(14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("✨ 官方 Gemini 精简入口（免三件套）", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.purple)
+                Text(
+                    text = "登录一次谷歌账号即直达聊天 · 支持官方加粗/公式/自由切模型",
+                    fontSize = 12.sp,
+                    color = p.textSub
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(p.purple)
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+            ) {
+                Text("打开 →", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.onAccent)
+            }
+        }
+
         ModeCard(
             p = p,
             badge = "模式一 · AI 科研挂机",
@@ -643,9 +672,7 @@ private fun ApiRelayModeScreen(
                         .background(p.card)
                         .border(1.dp, p.purple.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
                         .clickable {
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://gemini.google.com")))
-                            }
+                            GeminiLauncher.openInAppBrowser(context, "https://gemini.google.com/app", p.bg)
                         }
                         .padding(horizontal = 7.dp, vertical = 5.dp)
                 )
@@ -706,7 +733,7 @@ private fun ApiRelayModeScreen(
                             Text(roleName, fontSize = 11.sp, color = if (sel) p.onAccent else p.textMain, fontWeight = FontWeight.Medium)
                         }
                     }
-                    val modelChoices = listOf("auto") + channels.filter { it.enabled }.map { it.defaultModel }.distinct()
+                    val modelChoices = (listOf("auto") + channels.filter { it.enabled }.map { it.defaultModel } + listOf("gemini-2.5-flash", "gemini-2.5-pro", "deepseek-chat", "deepseek-reasoner")).distinct()
                     modelChoices.forEach { m ->
                         val sel = selectedModel == m
                         Box(
@@ -744,7 +771,17 @@ private fun ApiRelayModeScreen(
                                     }
                                     .padding(12.dp)
                             ) {
-                                Text(msg.content, color = if (isUser) p.onAccent else p.textMain, fontSize = 14.sp, lineHeight = 20.sp)
+                                if (isUser) {
+                                    Text(msg.content, color = p.onAccent, fontSize = 14.sp, lineHeight = 20.sp)
+                                } else {
+                                    MarkdownText(
+                                        text = msg.content,
+                                        textColor = p.textMain,
+                                        codeBg = p.cardInner,
+                                        codeBorder = p.border,
+                                        accentColor = p.cyan
+                                    )
+                                }
                             }
                         }
                     }
@@ -1370,6 +1407,7 @@ private fun HubSettingsDialog(
     var autoCheck by remember { mutableStateOf(cfg.autoCheckUpdate) }
     var autoInstall by remember { mutableStateOf(cfg.autoDownloadPromptInstall) }
     var darkMode by remember { mutableStateOf(cfg.darkMode) }
+    var keepScreenOn by remember { mutableStateOf(cfg.keepScreenOnAi) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1382,6 +1420,10 @@ private fun HubSettingsDialog(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("深色模式（关闭为清新白天模式）", fontSize = 13.sp)
                     Switch(checked = darkMode, onCheckedChange = { darkMode = it })
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("打开软件即关闭自动锁屏（常亮）", fontSize = 13.sp)
+                    Switch(checked = keepScreenOn, onCheckedChange = { keepScreenOn = it })
                 }
                 OutlinedTextField(value = repo, onValueChange = { repo = it }, label = { Text("GitHub 更新仓库") })
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1432,7 +1474,8 @@ private fun HubSettingsDialog(
                         useChinaMirror = mirror,
                         autoCheckUpdate = autoCheck,
                         autoDownloadPromptInstall = autoInstall,
-                        darkMode = darkMode
+                        darkMode = darkMode,
+                        keepScreenOnAi = keepScreenOn
                     )
                 )
             }) { Text("保存") }
