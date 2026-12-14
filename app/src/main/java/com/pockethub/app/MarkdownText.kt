@@ -144,8 +144,7 @@ private fun parseCodeSegments(input: String): List<Pair<Boolean, String>> {
     parts.forEachIndexed { idx, part ->
         if (part.isEmpty()) return@forEachIndexed
         if (idx % 2 == 1) {
-            // Strip optional language header on first line (e.g. "python
-")
+            // Strip optional language header on first line
             val nl = part.indexOf('\n')
             val clean = if (nl in 0..16) part.substring(nl + 1) else part
             result.add(true to clean)
