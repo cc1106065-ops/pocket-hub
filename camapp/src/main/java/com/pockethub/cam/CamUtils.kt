@@ -74,23 +74,30 @@ object CamUtils {
     fun getLocalIpAddress(): String {
         return runCatching {
             val interfaces = NetworkInterface.getNetworkInterfaces()
+            var wlanIp: String? = null
+            var lan192: String? = null
             var fallback = "127.0.0.1"
             while (interfaces.hasMoreElements()) {
                 val nif = interfaces.nextElement()
                 if (!nif.isUp || nif.isLoopback) continue
+                val name = nif.name.lowercase(Locale.US)
+                if (name.startsWith("tun") || name.startsWith("tap") || name.startsWith("ppp") || name.contains("vpn")) continue
                 val addrs = nif.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
                     if (!addr.isLoopbackAddress && addr is Inet4Address) {
                         val ip = addr.hostAddress ?: continue
-                        if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
-                            return ip
+                        if (name.startsWith("wlan") || name.startsWith("ap")) {
+                            wlanIp = ip
+                        } else if (ip.startsWith("192.168.")) {
+                            lan192 = ip
+                        } else if (fallback == "127.0.0.1") {
+                            fallback = ip
                         }
-                        fallback = ip
                     }
                 }
             }
-            fallback
+            wlanIp ?: lan192 ?: fallback
         }.getOrDefault("127.0.0.1")
     }
 

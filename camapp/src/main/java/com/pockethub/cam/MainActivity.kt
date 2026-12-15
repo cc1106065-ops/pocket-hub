@@ -3,6 +3,9 @@ package com.pockethub.cam
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.pm.ActivityInfo
+import android.graphics.Matrix
+import android.view.View
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
@@ -173,6 +176,45 @@ internal fun MonitorAppRoot(
     var blackScreenMode by remember { mutableStateOf(false) }
     var actualResText by remember { mutableStateOf("") }
     var cameraRestartNonce by remember { mutableIntStateOf(0) }
+    var fullScreenFill by remember { mutableStateOf(false) } // false=最大广角全视角不裁切, true=9:16铺满全屏
+    val textureViewRef = remember { arrayOfNulls<TextureView>(1) }
+    var camW by remember { mutableIntStateOf(640) }
+    var camH by remember { mutableIntStateOf(480) }
+
+    fun applyPreviewTransform(tv: TextureView?, previewW: Int, previewH: Int, fill: Boolean) {
+        if (tv == null || tv.width <= 0 || tv.height <= 0 || previewW <= 0 || previewH <= 0) return
+        // Portrait display orientation 90deg -> rotated camera frame is (previewH x previewW)
+        val viewW = tv.width.toFloat()
+        val viewH = tv.height.toFloat()
+        val camPortraitW = previewH.toFloat()
+        val camPortraitH = previewW.toFloat()
+        val viewRatio = viewW / viewH
+        val camRatio = camPortraitW / camPortraitH
+        val scaleX: Float
+        val scaleY: Float
+        if (fill) {
+            // Center-crop fill 9:16 edge-to-edge without distortion
+            if (camRatio > viewRatio) {
+                scaleX = camRatio / viewRatio
+                scaleY = 1f
+            } else {
+                scaleX = 1f
+                scaleY = viewRatio / camRatio
+            }
+        } else {
+            // Aspect-fit: show 100% of widest full-sensor FOV without cropping or stretching
+            if (camRatio > viewRatio) {
+                scaleX = 1f
+                scaleY = viewRatio / camRatio
+            } else {
+                scaleX = camRatio / viewRatio
+                scaleY = 1f
+            }
+        }
+        val m = Matrix()
+        m.setScale(scaleX, scaleY, viewW / 2f, viewH / 2f)
+        tv.setTransform(m)
+    }
 
     // 弹窗状态（全屏行车记录仪用）
     var showDashSettings by remember { mutableStateOf(false) }
@@ -431,7 +473,10 @@ internal fun MonitorAppRoot(
             val actualSize = cam.parameters.previewSize
             val w = actualSize.width
             val h = actualSize.height
+            camW = w
+            camH = h
             actualResText = "${w}×${h} 广角"
+            mainHandler.post { applyPreviewTransform(textureViewRef[0], w, h, fullScreenFill) }
             val orientDeg = if (useFront) 270 else 90
             val jpegQ = if (selectedRes.targetH >= 720) 76 else 70
             val useAudioNow = audioEnabled && hasAudioPerm
@@ -607,6 +652,20 @@ internal fun MonitorAppRoot(
         } else {
             act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
+        if (subMode == 2) {
+            act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            act?.window?.decorView?.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    or View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
+        } else {
+            act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            act?.window?.decorView?.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+        }
         val lp = act?.window?.attributes
         if (lp != null) {
             lp.screenBrightness = if (blackScreenMode) 0.01f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
@@ -619,6 +678,8 @@ internal fun MonitorAppRoot(
                 lp2.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
                 act.window.attributes = lp2
             }
+            act?.window?.decorView?.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+            act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
 
@@ -636,6 +697,10 @@ internal fun MonitorAppRoot(
             releaseCamera()
             blackScreenMode = false
         }
+    }
+
+    LaunchedEffect(fullScreenFill, camW, camH) {
+        applyPreviewTransform(textureViewRef[0], camW, camH, fullScreenFill)
     }
 
     LaunchedEffect(segmentMinutes, retentionDays, selectedRes, selectedFps) {
@@ -812,54 +877,48 @@ internal fun MonitorAppRoot(
     }
 
     // ========================================================================
-    // 子页面 0：首页（第一个：行车记录仪模式，第二个：监控模式）
+    // 子页面 0：极简零废话首页（一屏装下）
     // ========================================================================
     if (subMode == 0) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text("监控软件 v${BuildConfig.VERSION_NAME}", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = p.textMain)
-                    Text("广角拍照视角 · 离线可用 · IP: $lanIp", fontSize = 11.sp, color = p.textSub)
-                }
+                Text("监控软件 v${BuildConfig.VERSION_NAME}", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = p.textMain)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                         onClick = {
                             if (checkingUpdate) return@OutlinedButton
                             checkingUpdate = true
-                            updateText = "检查中..."
+                            updateText = "检查中"
                             scope.launch {
                                 val res = CamUpdater.checkLatest()
                                 res.onSuccess { info ->
                                     if (info.versionCode > BuildConfig.VERSION_CODE) {
-                                        updateText = "下载中..."
-                                        val dl = CamUpdater.downloadApk(context, info.apkUrl) { pct ->
-                                            updateText = "$pct%"
-                                        }
+                                        updateText = "下载中"
+                                        val dl = CamUpdater.downloadApk(context, info.apkUrl) { pct -> updateText = "$pct%" }
                                         dl.onSuccess { apk ->
-                                            updateText = "去安装"
+                                            updateText = "安装"
                                             CamUpdater.installApk(context, apk)
                                         }.onFailure {
-                                            updateText = "下载失败"
-                                            Toast.makeText(context, "下载失败，请检查网络", Toast.LENGTH_SHORT).show()
+                                            updateText = "更新"
+                                            Toast.makeText(context, "下载失败", Toast.LENGTH_SHORT).show()
                                         }
                                     } else {
-                                        updateText = "已是最新"
-                                        Toast.makeText(context, "当前已是最新版 v${BuildConfig.VERSION_NAME}", Toast.LENGTH_SHORT).show()
+                                        updateText = "最新"
+                                        Toast.makeText(context, "已是最新 v${BuildConfig.VERSION_NAME}", Toast.LENGTH_SHORT).show()
                                     }
                                 }.onFailure {
-                                    updateText = "检查更新"
-                                    Toast.makeText(context, "检查更新失败，请检查网络", Toast.LENGTH_SHORT).show()
+                                    updateText = "更新"
+                                    Toast.makeText(context, "检查失败", Toast.LENGTH_SHORT).show()
                                 }
                                 checkingUpdate = false
                             }
@@ -873,13 +932,14 @@ internal fun MonitorAppRoot(
                 }
             }
 
-            // 第一个界面：🚗 行车记录仪模式（全屏原生相机式）
+            // 按钮 1：🚗 行车记录仪
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
+                    .weight(1f)
+                    .clip(RoundedCornerShape(18.dp))
                     .background(p.card)
-                    .border(1.5.dp, p.cyan.copy(alpha = 0.75f), RoundedCornerShape(16.dp))
+                    .border(2.dp, p.cyan.copy(alpha = 0.8f), RoundedCornerShape(18.dp))
                     .clickable {
                         segmentMinutes = 5
                         retentionDays = 1
@@ -889,31 +949,23 @@ internal fun MonitorAppRoot(
                         subMode = 2
                         requestPermissionsAndStart()
                     }
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("🚗 行车记录仪模式", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = p.cyan)
-                    Text("全屏进入 →", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = p.cyan)
-                }
-                Text(
-                    "• 像原生相机一样全屏广角录制（拍照模式不裁切视角）\n" +
-                        "• 自由选 360P/480P/720P/1080P × 15/30/45/60帧 + 实时算空间\n" +
-                        "• 放车上无网络直接离线存本机，支持本机直接回放\n" +
-                        "• 碰撞/急刹自动加锁保护 + 随时一键开实时监控扫码导出",
-                    fontSize = 12.sp,
-                    color = p.textSub,
-                    lineHeight = 19.sp
-                )
+                Text("🚗 行车记录仪", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                Spacer(Modifier.height(6.dp))
+                Text("竖屏全屏广角 · 离线循环 · 碰撞锁存", fontSize = 13.sp, color = p.textSub)
             }
 
-            // 第二个界面：🏠 监控模式（24h 家庭监控）
+            // 按钮 2：🏠 监控模式
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
+                    .weight(1f)
+                    .clip(RoundedCornerShape(18.dp))
                     .background(p.card)
-                    .border(1.5.dp, p.green.copy(alpha = 0.75f), RoundedCornerShape(16.dp))
+                    .border(2.dp, p.green.copy(alpha = 0.8f), RoundedCornerShape(18.dp))
                     .clickable {
                         segmentMinutes = 60
                         retentionDays = 1
@@ -922,51 +974,68 @@ internal fun MonitorAppRoot(
                         loopRecordEnabled = true
                         subMode = 1
                     }
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("🏠 监控模式（24h 家庭监控）", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = p.green)
-                    Text("进入 →", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = p.green)
-                }
-                Text(
-                    "• 1 小时自动分段循环录像（1天/3天/7天自动删旧）\n" +
-                        "• 移动侦测 + 异响自动抓拍留证，可选现场警报音\n" +
-                        "• 支持实时听现场声音、录像带声音、远程语音喊话\n" +
-                        "• 一键黑屏省电挂机，插电 24 小时稳稳录",
-                    fontSize = 12.sp,
-                    color = p.textSub,
-                    lineHeight = 19.sp
-                )
+                Text("🏠 监控模式", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = p.green)
+                Spacer(Modifier.height(6.dp))
+                Text("24h循环 · 移动侦测 · 听声音/喊话", fontSize = 13.sp, color = p.textSub)
             }
 
-            // 离线本机录像 & 扫码卡片
-            Column(
+            // 底部极简快捷栏
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
                     .background(p.card)
                     .border(1.dp, p.border, RoundedCornerShape(14.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("已存录像与扫码回放：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
-                        Text(camUrl, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.cyan)
-                        Text(
-                            "已存 ${recStatus.totalCount} 段（锁存 ${recStatus.lockedCount} 段）· 剩余 ${CamUtils.formatBytes(recStatus.freeBytes)}",
-                            fontSize = 11.sp,
-                            color = p.textSub
-                        )
-                        OutlinedButton(
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            onClick = { showLocalList = true }
-                        ) { Text("📂 本机离线看录像", fontSize = 11.sp, color = p.green) }
-                    }
-                    QrCodeCard(url = camUrl, size = 94.dp, borderColor = p.cyan.copy(alpha = 0.45f))
+                Column {
+                    Text("IP: $lanIp", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                    Text("余 ${CamUtils.formatBytes(recStatus.freeBytes)} · ${recStatus.totalCount}段", fontSize = 11.sp, color = p.textSub)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        onClick = { showLocalList = true }
+                    ) { Text("📂 录像", fontSize = 12.sp, color = p.green) }
+                    OutlinedButton(
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        onClick = { showDashQr = true }
+                    ) { Text("📡 扫码", fontSize = 12.sp, color = p.cyan) }
                 }
             }
+        }
+
+        if (showDashQr) {
+            AlertDialog(
+                onDismissRequest = { showDashQr = false },
+                containerColor = p.card,
+                title = { Text("📡 扫码看实时画面与录像", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.green) },
+                text = {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        QrCodeCard(url = camUrl, size = 168.dp, borderColor = p.green.copy(alpha = 0.6f))
+                        Text(camUrl, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        clipboard.setText(AnnotatedString(camUrl))
+                        Toast.makeText(context, "已复制网址", Toast.LENGTH_SHORT).show()
+                    }) { Text("复制", color = p.cyan) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDashQr = false }) { Text("关闭", color = p.textSub) }
+                }
+            )
         }
         return
     }
@@ -981,16 +1050,21 @@ internal fun MonitorAppRoot(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
                         TextureView(ctx).apply {
+                            textureViewRef[0] = this
                             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
                                     surfaceHolderRef[0] = st
+                                    applyPreviewTransform(this@apply, camW, camH, fullScreenFill)
                                     if (camRunning) {
                                         startCameraOnTexture(st, autoStartRec = loopRecordEnabled)
                                     }
                                 }
-                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
+                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                                    applyPreviewTransform(this@apply, camW, camH, fullScreenFill)
+                                }
                                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                                     surfaceHolderRef[0] = null
+                                    textureViewRef[0] = null
                                     releaseCamera()
                                     return true
                                 }
@@ -1050,22 +1124,30 @@ internal fun MonitorAppRoot(
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xBB334155))
+                            .clickable { fullScreenFill = !fullScreenFill }
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                    ) { Text(if (fullScreenFill) "铺满屏" else "最大广角", fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.Bold) }
+
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .background(Color(0xCC059669))
                             .clickable { showDashQr = true }
-                            .padding(horizontal = 9.dp, vertical = 6.dp)
-                    ) { Text("📡 实时监控", fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.Bold) }
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                    ) { Text("📡 监控", fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.Bold) }
 
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .background(Color(0xCC0284C7))
                             .clickable { showDashSettings = true }
-                            .padding(horizontal = 9.dp, vertical = 6.dp)
-                    ) { Text("⚙ 参数", fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.Bold) }
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                    ) { Text("⚙ 参数", fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.Bold) }
                 }
             }
 
