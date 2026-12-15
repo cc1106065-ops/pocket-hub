@@ -487,8 +487,11 @@ private fun DirectPrintRoot(
                                 }
                             }
                         }
-                        totalSentBytes += sendRes.getOrThrow()
-                        lastDiag = GutenBridge.lastError()
+                        val sr = sendRes.getOrThrow()
+                        totalSentBytes += sr.bytesSent
+                        val stHex = if (sr.portStatus >= 0) "st=0x${sr.portStatus.toString(16)}" else "st=na"
+                        val inTag = "in=${sr.backChannelBytes}B"
+                        lastDiag = "${GutenBridge.lastError()} $stHex $inTag"
                     }
                 }
                 succeeded = true

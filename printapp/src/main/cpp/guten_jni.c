@@ -448,7 +448,13 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
             try_override_param(v, "JobMode", "Job");
             try_override_param(v, "PrintingMode", pm);
             try_override_param(v, "MediaType", mtype);
-            try_override_param(v, "Quality", qual);
+            if (qual && strcmp(qual, "Draft") == 0) {
+                try_override_param(v, "Resolution", "600x600dpi_draft");
+            } else if (qual && (strcmp(qual, "High") == 0 || strcmp(qual, "Photo") == 0)) {
+                try_override_param(v, "Resolution", "600x600dpi_high");
+            } else {
+                try_override_param(v, "Resolution", "600x600dpi");
+            }
         }
         (void)slot;
 
