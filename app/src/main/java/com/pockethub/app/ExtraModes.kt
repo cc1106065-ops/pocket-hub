@@ -1,6 +1,9 @@
 package com.pockethub.app
 
 import android.Manifest
+import androidx.compose.ui.graphics.Color
+import android.view.WindowManager
+import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
@@ -802,7 +805,7 @@ internal fun MacroPadScreen(
 }
 
 // ============================================================================
-// 模式七：局域网高清高帧率实时监控 + 定时延时抓拍
+// 模式七：24小时循环录像监控 + 局域网实时画面 + 扫码在线回放
 // ============================================================================
 @Suppress("DEPRECATION")
 @Composable
@@ -813,6 +816,7 @@ internal fun LanCamScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val act = context as? Activity
     val clipboard = LocalClipboardManager.current
     val camPort = 8091
     val camUrl = "http://$lanIp:$camPort"
@@ -823,21 +827,28 @@ internal fun LanCamScreen(
         )
     }
     var camRunning by remember { mutableStateOf(false) }
+    var loopRecordEnabled by remember { mutableStateOf(true) }
+    var recordPresetId by remember { mutableIntStateOf(1) } // 0=超省空间(一周), 1=省空间(默认), 2=高清720P
+    var segmentMinutes by remember { mutableIntStateOf(60) } // 10 / 30 / 60 分钟
+    var retentionDays by remember { mutableIntStateOf(1) } // 1 / 3 / 7 天
     var useFront by remember { mutableStateOf(false) }
     var torchOn by remember { mutableStateOf(false) }
-    var qualityLevel by remember { mutableIntStateOf(1) } // 0=省流(640), 1=高清(1280x720), 2=超清(1920x1080)
-    var timelapseSec by remember { mutableIntStateOf(0) }
-    var savedShots by remember { mutableIntStateOf(0) }
+    var blackScreenMode by remember { mutableStateOf(false) }
     var liveFps by remember { mutableIntStateOf(0) }
-    var statusText by remember { mutableStateOf("已优化高清高帧率推流（默认 720P 异步编码），开启后扫码即看") }
+    var statusText by remember { mutableStateOf("开启后自动实时推流 + 每小时自动切段录像，扫码可看直播与回放") }
 
-    val camServer = remember { LanCameraServer() }
+    val loopRecorder = remember { LoopVideoRecorder(context) }
+    val camServer = remember { LanCameraServer(loopRecorder) }
     val cameraHolder = remember { arrayOfNulls<Camera>(1) }
     val encodeExecutor = remember { Executors.newSingleThreadExecutor() }
     val encodingBusy = remember { AtomicBoolean(false) }
-    var lastShotMs by remember { mutableStateOf(0L) }
     var fpsWindowStart by remember { mutableStateOf(System.currentTimeMillis()) }
     var fpsCount by remember { mutableIntStateOf(0) }
+
+    var recStatus by remember { mutableStateOf(loopRecorder.getStatus()) }
+    var recFiles by remember { mutableStateOf(loopRecorder.listRecordings()) }
+    var lastTapBlackMs by remember { mutableStateOf(0L) }
+    var clockStr by remember { mutableStateOf("") }
 
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasPerm = granted
@@ -849,6 +860,7 @@ internal fun LanCamScreen(
     }
 
     fun releaseCamera() {
+        loopRecorder.stop()
         runCatching {
             cameraHolder[0]?.setPreviewCallback(null)
             cameraHolder[0]?.stopPreview()
@@ -868,28 +880,19 @@ internal fun LanCamScreen(
             }
             val cam = Camera.open(camId)
             val params = cam.parameters
-            val targetW = when (qualityLevel) {
-                0 -> 640
-                2 -> 1920
-                else -> 1280
-            }
-            val targetH = when (qualityLevel) {
-                0 -> 480
-                2 -> 1080
-                else -> 720
-            }
-            val jpegQ = when (qualityLevel) {
-                0 -> 68
-                2 -> 82
-                else -> 76
-            }
+            val targetW = if (recordPresetId == 2) 1280 else 640
+            val targetH = if (recordPresetId == 2) 720 else 480
+            val jpegQ = if (recordPresetId == 2) 76 else 70
+
             val bestSize = params.supportedPreviewSizes
+                ?.filter { it.width % 16 == 0 && it.height % 16 == 0 }
                 ?.minByOrNull { abs(it.width - targetW) + abs(it.height - targetH) }
+                ?: params.supportedPreviewSizes
+                    ?.minByOrNull { abs(it.width - targetW) + abs(it.height - targetH) }
             if (bestSize != null) {
                 params.setPreviewSize(bestSize.width, bestSize.height)
             }
             params.previewFormat = ImageFormat.NV21
-            // 优先选高帧率范围（如 24~30fps）
             val bestFps = params.supportedPreviewFpsRange?.maxByOrNull { it[1] }
             if (bestFps != null) {
                 runCatching { params.setPreviewFpsRange(bestFps[0], bestFps[1]) }
@@ -907,34 +910,35 @@ internal fun LanCamScreen(
             val actualSize = cam.parameters.previewSize
             val w = actualSize.width
             val h = actualSize.height
+            val orientDeg = if (useFront) 270 else 90
+
+            if (loopRecordEnabled) {
+                loopRecorder.start(w, h, orientDeg, segmentMinutes, retentionDays, recordPresetId)
+            }
 
             cam.setPreviewCallback { data, _ ->
                 if (data == null) return@setPreviewCallback
+                val now = System.currentTimeMillis()
+                // 1. Feed hardware H.264 loop recorder on its own dedicated thread
+                if (loopRecordEnabled) {
+                    loopRecorder.feedNv21(data, now)
+                }
+                // 2. Feed live MJPEG stream asynchronously
                 if (!encodingBusy.compareAndSet(false, true)) return@setPreviewCallback
                 val copy = data.copyOf()
                 encodeExecutor.execute {
                     try {
                         val yuv = YuvImage(copy, ImageFormat.NV21, w, h, null)
-                        val baos = ByteArrayOutputStream(64 * 1024)
+                        val baos = ByteArrayOutputStream(48 * 1024)
                         yuv.compressToJpeg(Rect(0, 0, w, h), jpegQ, baos)
-                        val jpg = baos.toByteArray()
-                        camServer.updateFrame(jpg)
+                        camServer.updateFrame(baos.toByteArray())
 
-                        val now = System.currentTimeMillis()
+                        val t = System.currentTimeMillis()
                         fpsCount += 1
-                        if (now - fpsWindowStart >= 1000L) {
+                        if (t - fpsWindowStart >= 1000L) {
                             liveFps = fpsCount
                             fpsCount = 0
-                            fpsWindowStart = now
-                        }
-
-                        val tl = timelapseSec
-                        if (tl > 0 && now - lastShotMs >= tl * 1000L) {
-                            lastShotMs = now
-                            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(now))
-                            val outFile = File(NetworkUtils.getVaultDir(context), "cam_$ts.jpg")
-                            FileOutputStream(outFile).use { it.write(jpg) }
-                            savedShots += 1
+                            fpsWindowStart = t
                         }
                     } catch (_: Exception) {
                     } finally {
@@ -945,10 +949,43 @@ internal fun LanCamScreen(
             cam.startPreview()
             cameraHolder[0] = cam
             camServer.start(camPort)
-            statusText = "高清推流中 ($w×$h · ${liveFps}fps)"
+            statusText = "监控运行中 ($w×$h)"
         }.onFailure { err ->
             statusText = "启动相机失败：${err.message}"
             camRunning = false
+        }
+    }
+
+    // Start web server immediately so QR code can view past recordings anytime
+    LaunchedEffect(Unit) {
+        camServer.start(camPort)
+        while (true) {
+            recStatus = loopRecorder.getStatus()
+            recFiles = loopRecorder.listRecordings()
+            clockStr = SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date())
+            delay(2000L)
+        }
+    }
+
+    // Keep screen awake during monitoring; dim brightness in black-screen mode
+    DisposableEffect(camRunning, blackScreenMode) {
+        if (camRunning) {
+            act?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        val lp = act?.window?.attributes
+        if (lp != null) {
+            lp.screenBrightness = if (blackScreenMode) 0.01f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            act.window.attributes = lp
+        }
+        onDispose {
+            act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            val lp2 = act?.window?.attributes
+            if (lp2 != null) {
+                lp2.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                act.window.attributes = lp2
+            }
         }
     }
 
@@ -956,152 +993,313 @@ internal fun LanCamScreen(
         onDispose {
             releaseCamera()
             camServer.stop()
-            runCatching { encodeExecutor.shutdownNow() }
+            loopRecorder.shutdown()
+            encodeExecutor.shutdownNow()
         }
     }
 
     LaunchedEffect(camRunning) {
         if (!camRunning) {
             releaseCamera()
-            camServer.stop()
-            statusText = "已停止监控"
+            blackScreenMode = false
+            statusText = "已停止实时监控（扫码仍可回放历史录像）"
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            TextButton(onClick = {
-                releaseCamera()
-                camServer.stop()
-                onBack()
-            }) { Text("← 返回", color = p.green) }
-            Text("模式七 · 高清局域网监控", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.textMain)
-            Switch(
-                checked = camRunning,
-                onCheckedChange = { on ->
-                    if (on) {
-                        if (hasPerm) camRunning = true else permLauncher.launch(Manifest.permission.CAMERA)
-                    } else {
-                        camRunning = false
-                    }
-                }
-            )
-        }
+    LaunchedEffect(segmentMinutes, retentionDays, recordPresetId) {
+        loopRecorder.updateConfig(segmentMinutes, retentionDays, recordPresetId)
+    }
 
+    Box(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(p.card)
-                .border(1.dp, p.green.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
-                .padding(12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = if (camRunning) "监控运行中 · 实时约 ${liveFps} FPS（不卡顿）" else statusText,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (camRunning) p.green else p.textSub
-            )
-            if (camRunning && hasPerm) {
-                AndroidView(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(190.dp)
-                        .clip(RoundedCornerShape(10.dp)),
-                    factory = { ctx ->
-                        TextureView(ctx).apply {
-                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                                    startCameraOnTexture(st)
-                                }
-                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
-                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                    releaseCamera()
-                                    return true
-                                }
-                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-                            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = {
+                    releaseCamera()
+                    camServer.stop()
+                    onBack()
+                }) { Text("← 返回", color = p.green) }
+                Text("模式七 · 24h 循环录像监控", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                Switch(
+                    checked = camRunning,
+                    onCheckedChange = { on ->
+                        if (on) {
+                            if (hasPerm) camRunning = true else permLauncher.launch(Manifest.permission.CAMERA)
+                        } else {
+                            camRunning = false
                         }
                     }
                 )
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("另一台手机扫码看高清画面：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.green)
-                    Text(camUrl, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.textMain)
-                    OutlinedButton(
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        onClick = {
-                            clipboard.setText(AnnotatedString(camUrl))
-                            Toast.makeText(context, "已复制监控地址", Toast.LENGTH_SHORT).show()
-                        }
-                    ) { Text("复制网址", fontSize = 11.sp, color = p.cyan) }
+
+            // 预览 + 状态 + 二维码卡片
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(p.card)
+                    .border(1.dp, p.green.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                    .padding(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val recMins = recStatus.elapsedSec / 60
+                val recSecs = recStatus.elapsedSec % 60
+                val recBadge = if (recStatus.active) {
+                    "🔴 录像中 %02d:%02d（每${segmentMinutes}分切段）".format(recMins, recSecs)
+                } else if (camRunning) {
+                    "监控运行中 · 约 ${liveFps} FPS"
+                } else {
+                    statusText
                 }
-                QrCodeCard(url = camUrl, size = 104.dp, borderColor = p.green.copy(alpha = 0.45f))
+                Text(
+                    text = recBadge,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (recStatus.active) p.red else if (camRunning) p.green else p.textSub
+                )
+                if (recStatus.lastError.isNotBlank()) {
+                    Text(recStatus.lastError, fontSize = 11.sp, color = p.amber)
+                }
+                if (camRunning && hasPerm) {
+                    AndroidView(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(175.dp)
+                            .clip(RoundedCornerShape(10.dp)),
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                        startCameraOnTexture(st)
+                                    }
+                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
+                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                        releaseCamera()
+                                        return true
+                                    }
+                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                                }
+                            }
+                        }
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { blackScreenMode = true },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = p.cardInner, contentColor = p.textMain)
+                        ) { Text("黑屏省电挂机", fontSize = 12.sp) }
+                        Button(
+                            onClick = {
+                                if (loopRecorder.isActive()) {
+                                    loopRecorder.stop()
+                                    loopRecordEnabled = false
+                                    Toast.makeText(context, "已停止并保存当前录像段", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    loopRecordEnabled = true
+                                    val sz = cameraHolder[0]?.parameters?.previewSize
+                                    if (sz != null) {
+                                        loopRecorder.start(sz.width, sz.height, if (useFront) 270 else 90, segmentMinutes, retentionDays, recordPresetId)
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (recStatus.active) p.red else p.green,
+                                contentColor = p.onAccent
+                            )
+                        ) { Text(if (recStatus.active) "停止录像(存盘)" else "开始循环录像", fontSize = 12.sp) }
+                    }
+                }
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("另一台手机扫码：看直播 + 回放历史录像", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.green)
+                        Text(camUrl, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                        Text(
+                            "手机剩余 ${NetworkUtils.formatBytes(recStatus.freeBytes)} · 已存 ${recStatus.totalCount} 段 (${NetworkUtils.formatBytes(recStatus.totalBytes)})",
+                            fontSize = 11.sp,
+                            color = p.textSub
+                        )
+                        OutlinedButton(
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            onClick = {
+                                clipboard.setText(AnnotatedString(camUrl))
+                                Toast.makeText(context, "已复制监控与回放网址", Toast.LENGTH_SHORT).show()
+                            }
+                        ) { Text("复制网址", fontSize = 11.sp, color = p.cyan) }
+                    }
+                    QrCodeCard(url = camUrl, size = 104.dp, borderColor = p.green.copy(alpha = 0.45f))
+                }
+            }
+
+            // 循环录像参数配置卡片
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(p.card)
+                    .border(1.dp, p.border, RoundedCornerShape(14.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("开启监控时自动循环录像", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                    Switch(checked = loopRecordEnabled, onCheckedChange = { loopRecordEnabled = it })
+                }
+
+                Text("录像画质与省空间档位（重开监控生效）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CamRecordPreset.ALL.forEach { preset ->
+                        val sel = recordPresetId == preset.id
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (sel) p.cyan else p.cardInner)
+                                .clickable { recordPresetId = preset.id }
+                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(preset.label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.onAccent else p.textMain, maxLines = 1)
+                        }
+                    }
+                }
+                Text(
+                    "当前档位估算：${CamRecordPreset.byId(recordPresetId).shortDesc}（低于 1.5GB 剩余空间自动删最早录像防爆盘）",
+                    fontSize = 11.sp,
+                    color = p.textSub
+                )
+
+                Text("多久切一个独立视频文件", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(10 to "10分钟(测试)", 30 to "30分钟", 60 to "1小时(默认)").forEach { (m, label) ->
+                        val sel = segmentMinutes == m
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (sel) p.amber else p.cardInner)
+                                .clickable { segmentMinutes = m }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.onAccent else p.textMain)
+                        }
+                    }
+                }
+
+                Text("录像保留周期（到期自动删旧循环录）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(1 to "保留 1 天", 3 to "保留 3 天", 7 to "保留 7 天(一周)").forEach { (d, label) ->
+                        val sel = retentionDays == d
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (sel) p.green else p.cardInner)
+                                .clickable { retentionDays = d }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.onAccent else p.textMain)
+                        }
+                    }
+                }
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("使用前置摄像头（需重开监控）", fontSize = 12.sp, color = p.textMain)
+                    Switch(checked = useFront, onCheckedChange = { useFront = it })
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("后置闪光灯常亮补光（需重开监控）", fontSize = 12.sp, color = p.textMain)
+                    Switch(checked = torchOn, onCheckedChange = { torchOn = it })
+                }
+            }
+
+            // 本机历史录像列表卡片
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(p.card)
+                    .border(1.dp, p.border, RoundedCornerShape(14.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("已存历史录像（${recFiles.size} 段 · 扫码直接播放）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                    if (recFiles.isNotEmpty()) {
+                        TextButton(onClick = {
+                            val n = loopRecorder.clearAllRecordings()
+                            recFiles = loopRecorder.listRecordings()
+                            recStatus = loopRecorder.getStatus()
+                            Toast.makeText(context, "已清空 $n 段录像", Toast.LENGTH_SHORT).show()
+                        }) { Text("清空录像", fontSize = 11.sp, color = p.red) }
+                    }
+                }
+                if (recFiles.isEmpty()) {
+                    Text("暂无已完成的分段录像。开启监控录像后，每到切段或点击“停止录像”都会自动生成可回放视频。", fontSize = 11.sp, color = p.textSub)
+                } else {
+                    recFiles.take(15).forEach { rf ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(p.cardInner)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(rf.label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                                Text(NetworkUtils.formatBytes(rf.sizeBytes), fontSize = 10.sp, color = p.textSub)
+                            }
+                            TextButton(onClick = {
+                                loopRecorder.deleteRecording(rf.name)
+                                recFiles = loopRecorder.listRecordings()
+                                recStatus = loopRecorder.getStatus()
+                            }) { Text("删除", fontSize = 11.sp, color = p.red) }
+                        }
+                    }
+                }
             }
         }
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(p.card)
-                .border(1.dp, p.border, RoundedCornerShape(14.dp))
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text("清晰度档位（切换后重开开关生效）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(0 to "流畅 480P", 1 to "高清 720P", 2 to "超清 1080P").forEach { (lv, label) ->
-                    val sel = qualityLevel == lv
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (sel) p.cyan else p.cardInner)
-                            .clickable { qualityLevel = lv }
-                            .padding(vertical = 8.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.onAccent else p.textMain)
-                    }
-                }
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("使用前置摄像头（需重开）", fontSize = 12.sp, color = p.textMain)
-                Switch(checked = useFront, onCheckedChange = { useFront = it })
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("后置闪光灯补光（需重开）", fontSize = 12.sp, color = p.textMain)
-                Switch(checked = torchOn, onCheckedChange = { torchOn = it })
-            }
-            Text("定时延时抓拍（存到模式三文件库，已拍 $savedShots 张）", fontSize = 12.sp, color = p.textSub)
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(0 to "关", 5 to "5秒", 15 to "15秒", 30 to "30秒", 60 to "60秒").forEach { (sec, label) ->
-                    val sel = timelapseSec == sec
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (sel) p.amber else p.cardInner)
-                            .clickable { timelapseSec = sec }
-                            .padding(vertical = 7.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.onAccent else p.textMain)
-                    }
+        // 省电黑屏挂机遮罩（双击退出，防止长时间挂机烧屏发热）
+        if (blackScreenMode) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .clickable {
+                        val now = System.currentTimeMillis()
+                        if (now - lastTapBlackMs < 500L) {
+                            blackScreenMode = false
+                        } else {
+                            lastTapBlackMs = now
+                            Toast.makeText(context, "再点一下退出黑屏挂机", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(clockStr, fontSize = 36.sp, fontWeight = FontWeight.Light, color = Color(0xFF334155))
+                    Text(
+                        if (recStatus.active) "🔴 循环录像中 · 已存 ${recStatus.totalCount} 段" else "监控推流挂机中",
+                        fontSize = 13.sp,
+                        color = Color(0xFF475569)
+                    )
+                    Text("双击屏幕恢复操作界面", fontSize = 11.sp, color = Color(0xFF334155))
                 }
             }
         }

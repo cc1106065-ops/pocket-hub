@@ -670,8 +670,8 @@ private fun HomeSelectorScreen(
         CompactModeRow(
             p = p,
             badge = "模式七",
-            title = "高清局域网监控 / 延时拍",
-            subtitle = "720P/1080P 高帧率防卡顿 · 闪光灯补光 · 定时抓拍",
+            title = "24h 循环录像监控",
+            subtitle = "1小时自动分段 · 1~7天自动删旧 · 扫码看直播与回放",
             accent = p.green,
             onClick = { onEnterMode(8) }
         )
