@@ -9,6 +9,7 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import java.io.File
+import java.io.FileOutputStream
 
 enum class PaperSizeOption(val label: String, val stpName: String, val pxW: Int, val pxH: Int, val ptW: Double, val ptH: Double) {
     A4("A4", "A4", 1240, 1754, 595.0, 842.0),
@@ -77,11 +78,12 @@ object GutenBridge {
     }
 
     @JvmStatic
-    external fun nativeProbe(soPath: String): String
+    external fun nativeProbe(soPath: String, dataPath: String): String
 
     @JvmStatic
     external fun nativeRenderRgbToFile(
         soPath: String,
+        dataPath: String,
         driverName: String,
         rgbData: ByteArray,
         width: Int,
@@ -101,9 +103,53 @@ object GutenBridge {
         return if (f.exists()) f.absolutePath else "libgutenprint.so"
     }
 
+    private fun copyAssetDir(context: Context, assetPath: String, outDir: File) {
+        val list = runCatching { context.assets.list(assetPath) }.getOrNull() ?: return
+        if (list.isEmpty()) {
+            outDir.parentFile?.mkdirs()
+            runCatching {
+                context.assets.open(assetPath).use { input ->
+                    FileOutputStream(outDir).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+            }
+        } else {
+            outDir.mkdirs()
+            for (child in list) {
+                copyAssetDir(context, "$assetPath/$child", File(outDir, child))
+            }
+        }
+    }
+
+    /**
+     * 解压 APK 内置的 assets/gutenprint_data 到内部私有目录作为 STP_DATA_PATH；
+     * 若未内置则自动回退尝试外部 PrinterShare 驱动目录。
+     */
+    fun ensureGutenDataPath(context: Context): String {
+        val target = File(context.filesDir, "gutenprint_data")
+        val marker = File(target, ".extracted_v1")
+        if (!marker.exists()) {
+            val bundled = runCatching { context.assets.list("gutenprint_data") }.getOrNull()
+            if (bundled != null && bundled.isNotEmpty()) {
+                copyAssetDir(context, "gutenprint_data", target)
+                runCatching { marker.writeText("ok") }
+            }
+        }
+        if (target.exists() && (target.list()?.isNotEmpty() == true)) {
+            return target.absolutePath
+        }
+        val externalPs = File("/storage/emulated/0/Android/data/com.dynamixsoftware.printershare/files/drv_gutenprint")
+        if (externalPs.exists() && externalPs.isDirectory) {
+            return externalPs.absolutePath
+        }
+        return target.absolutePath
+    }
+
     fun probe(context: Context): String {
         return runCatching {
-            nativeProbe(getGutenSoPath(context))
+            val dataPath = ensureGutenDataPath(context)
+            nativeProbe(getGutenSoPath(context), dataPath)
         }.getOrElse { "ERR: ${it.message}" }
     }
 
@@ -113,6 +159,7 @@ object GutenBridge {
         options: PrintOptions,
         outFile: File
     ): Long {
+        val dataPath = ensureGutenDataPath(context)
         val wantLandscape = when (options.orientation) {
             OrientationOption.LANDSCAPE -> true
             OrientationOption.PORTRAIT -> false
@@ -186,6 +233,7 @@ object GutenBridge {
 
         return nativeRenderRgbToFile(
             soPath = getGutenSoPath(context),
+            dataPath = dataPath,
             driverName = "bjc-PIXUS-iP2700",
             rgbData = rgb,
             width = targetW,

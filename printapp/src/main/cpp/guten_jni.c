@@ -73,8 +73,13 @@ static fn_stp_start_job p_stp_start_job = NULL;
 static fn_stp_print p_stp_print = NULL;
 static fn_stp_end_job p_stp_end_job = NULL;
 
-static int ensure_loaded(const char *so_path) {
+static int ensure_loaded(const char *so_path, const char *data_path) {
     if (g_inited) return 1;
+    if (data_path && data_path[0]) {
+        setenv("STP_DATA_PATH", data_path, 1);
+        setenv("STP_MODULE_PATH", data_path, 1);
+        LOGI("Set STP_DATA_PATH=%s", data_path);
+    }
     if (!g_lib && so_path && so_path[0]) {
         g_lib = dlopen(so_path, RTLD_NOW);
     }
@@ -153,11 +158,13 @@ static void file_outfunc(void *data, const char *buffer, size_t bytes) {
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_pockethub_print_GutenBridge_nativeProbe(JNIEnv *env, jclass clazz, jstring soPath) {
+Java_com_pockethub_print_GutenBridge_nativeProbe(JNIEnv *env, jclass clazz, jstring soPath, jstring dataPath) {
     (void)clazz;
     const char *path = soPath ? (*env)->GetStringUTFChars(env, soPath, NULL) : NULL;
-    int ok = ensure_loaded(path);
+    const char *dpath = dataPath ? (*env)->GetStringUTFChars(env, dataPath, NULL) : NULL;
+    int ok = ensure_loaded(path, dpath);
     if (path) (*env)->ReleaseStringUTFChars(env, soPath, path);
+    if (dpath) (*env)->ReleaseStringUTFChars(env, dataPath, dpath);
     if (!ok) {
         return (*env)->NewStringUTF(env, "ERR: libgutenprint.so 加载失败");
     }
@@ -173,6 +180,7 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
     JNIEnv *env,
     jclass clazz,
     jstring soPath,
+    jstring dataPath,
     jstring driverName,
     jbyteArray rgbData,
     jint width,
@@ -188,8 +196,10 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
 ) {
     (void)clazz;
     const char *so_p = soPath ? (*env)->GetStringUTFChars(env, soPath, NULL) : NULL;
-    int ok = ensure_loaded(so_p);
+    const char *data_p = dataPath ? (*env)->GetStringUTFChars(env, dataPath, NULL) : NULL;
+    int ok = ensure_loaded(so_p, data_p);
     if (so_p) (*env)->ReleaseStringUTFChars(env, soPath, so_p);
+    if (data_p) (*env)->ReleaseStringUTFChars(env, dataPath, data_p);
     if (!ok) return -1L;
 
     const char *drv = (*env)->GetStringUTFChars(env, driverName, NULL);
