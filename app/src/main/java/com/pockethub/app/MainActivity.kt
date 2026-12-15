@@ -483,6 +483,7 @@ private fun HomeSelectorScreen(
             }
         }
 
+        val homeCtx = androidx.compose.ui.platform.LocalContext.current
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -490,7 +491,7 @@ private fun HomeSelectorScreen(
                 .background(p.card)
                 .border(1.5.dp, p.cyan.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
                 .clickable {
-                    ctx.startActivity(Intent(ctx, GeminiGeckoActivity::class.java))
+                    homeCtx.startActivity(Intent(homeCtx, GeminiGeckoActivity::class.java))
                 }
                 .padding(14.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
