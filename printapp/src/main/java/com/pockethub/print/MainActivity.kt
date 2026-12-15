@@ -18,6 +18,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -51,6 +53,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -153,6 +157,17 @@ private fun paletteFor(isDark: Boolean): AppPalette = if (isDark) {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val f = File(filesDir, "last_crash.txt")
+                f.writeText("${throwable::class.java.simpleName}: ${throwable.message}
+" +
+                    throwable.stackTrace.take(8).joinToString("
+"))
+            }
+            prevHandler?.uncaughtException(thread, throwable)
+        }
         setContent {
             val prefs = remember { getSharedPreferences("direct_print_prefs", Context.MODE_PRIVATE) }
             var isDarkMode by remember { mutableStateOf(prefs.getBoolean("dark_mode", false)) }
@@ -216,6 +231,15 @@ private fun DirectPrintRoot(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    var lastCrashLog by remember {
+        mutableStateOf(
+            runCatching {
+                val f = File(context.filesDir, "last_crash.txt")
+                if (f.exists()) f.readText().take(360) else ""
+            }.getOrDefault("")
+        )
+    }
 
     var hasStoragePerm by remember { mutableStateOf(checkStoragePermission(context)) }
     var recentDocs by remember { mutableStateOf<List<RecentDocItem>>(emptyList()) }
@@ -232,6 +256,8 @@ private fun DirectPrintRoot(
     var printOptions by remember { mutableStateOf(loadSavedOptions(prefs)) }
     var showOptionsPanel by remember { mutableStateOf(false) }
     var pagePickMode by remember { mutableStateOf("ALL") }
+    var customPickerOpen by remember { mutableStateOf(false) }
+    var customPageInput by remember { mutableStateOf("") }
 
     fun updateOptions(newOpt: PrintOptions) {
         printOptions = newOpt
@@ -296,9 +322,11 @@ private fun DirectPrintRoot(
     }
 
     // 系统返回手势逐级返回：先收起选项面板 -> 再退回最近文档列表
-    BackHandler(enabled = showOptionsPanel || selectedDoc != null) {
+    BackHandler(enabled = showOptionsPanel || customPickerOpen || selectedDoc != null) {
         if (showOptionsPanel) {
             showOptionsPanel = false
+        } else if (customPickerOpen) {
+            customPickerOpen = false
         } else if (selectedDoc != null) {
             queuedWaitPrint = false
             selectedDoc = null
@@ -350,7 +378,9 @@ private fun DirectPrintRoot(
                     updateBannerMsg = "⬇ 发现新版本 v${remote.versionName}，极速下载中..."
                     val apkFile = withContext(Dispatchers.IO) {
                         AutoUpdater.downloadApk(context, remote.apkUrl) { pct ->
-                            updateBannerMsg = "⬇ 发现新版本 v${remote.versionName}，下载中 $pct%..."
+                            mainHandler.post {
+                                updateBannerMsg = "⬇ 发现新版本 v${remote.versionName}，下载中 $pct%..."
+                            }
                         }
                     }
                     if (apkFile != null) {
@@ -380,11 +410,12 @@ private fun DirectPrintRoot(
         val count = withContext(Dispatchers.IO) { countDocPages(context, doc) }
         totalPages = count.coerceAtLeast(1)
         pagePickMode = "ALL"
+        customPickerOpen = false
+        customPageInput = ""
         selectedPages = (0 until totalPages).toSet()
         if (printOptions.copies != 1) {
             printOptions = printOptions.copy(copies = 1)
         }
-        previewBitmap = withContext(Dispatchers.IO) { renderDocBitmap(context, doc, 0, forPrint = false) }
     }
 
     LaunchedEffect(selectedDoc, previewPageIdx) {
@@ -431,13 +462,15 @@ private fun DirectPrintRoot(
                         }
                         bmp.recycle()
                         if (bytesLen <= 0L) {
-                            throw IllegalStateException("驱动生成打印指令失败 (ret=$bytesLen, $driverProbeMsg)")
+                            throw IllegalStateException("驱动生成打印指令失败 (ret=$bytesLen, ${GutenBridge.lastError()}, $driverProbeMsg)")
                         }
 
                         printStatusMsg = "正在发送到佳能 iP2780（第 ${pageIdx + 1} 面 · ${bytesLen / 1024} KB）$copyTag..."
                         val sendRes = withContext(Dispatchers.IO) {
                             UsbPrinterManager.sendFileToPrinter(context, dev, outPrn) { pct ->
-                                printStatusMsg = "发送第 ${pageIdx + 1} 面$copyTag... $pct%"
+                                mainHandler.post {
+                                    printStatusMsg = "发送第 ${pageIdx + 1} 面$copyTag... $pct%"
+                                }
                             }
                         }
                         sendRes.getOrThrow()
@@ -500,6 +533,24 @@ private fun DirectPrintRoot(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         onClick = { filePickerLauncher.launch(arrayOf("application/pdf", "text/plain")) }
                     ) { Text("📂 选文档", fontSize = 12.sp, color = pal.accent) }
+                }
+            }
+
+            if (lastCrashLog.isNotBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(pal.red.copy(alpha = 0.14f))
+                        .border(1.dp, pal.red, RoundedCornerShape(10.dp))
+                        .clickable {
+                            lastCrashLog = ""
+                            runCatching { File(context.filesDir, "last_crash.txt").delete() }
+                        }
+                        .padding(10.dp)
+                ) {
+                    Text("上次异常记录（点此关闭，可截图发我）：", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.red)
+                    Text(lastCrashLog, fontSize = 10.sp, color = pal.textMain, maxLines = 5, overflow = TextOverflow.Ellipsis)
                 }
             }
 
@@ -645,7 +696,7 @@ private fun DirectPrintRoot(
     // ========================================================================
     // 界面 B：点开文档直接进「打印预览 + 全套打印模式选项 + 先排队插线自动打」
     // ========================================================================
-    val doc = selectedDoc!!
+    val doc = selectedDoc ?: return
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -814,8 +865,18 @@ private fun DirectPrintRoot(
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (active) pal.accent else pal.cardInner)
                             .clickable {
-                                pagePickMode = modeKey
-                                if (modeKey != "CUSTOM") {
+                                if (modeKey == "CUSTOM") {
+                                    if (pagePickMode == "CUSTOM") {
+                                        customPickerOpen = !customPickerOpen
+                                    } else {
+                                        pagePickMode = "CUSTOM"
+                                        customPickerOpen = true
+                                        selectedPages = emptySet()
+                                        customPageInput = ""
+                                    }
+                                } else {
+                                    pagePickMode = modeKey
+                                    customPickerOpen = false
                                     selectedPages = targetSet
                                     previewPageIdx = targetSet.firstOrNull() ?: 0
                                 }
@@ -823,8 +884,11 @@ private fun DirectPrintRoot(
                             .padding(vertical = 9.dp),
                         contentAlignment = Alignment.Center
                     ) {
+                        val displayLabel = if (modeKey == "CUSTOM" && active) {
+                            if (customPickerOpen) "自由选择 ▲" else "自由选择 ▼"
+                        } else label
                         Text(
-                            label,
+                            displayLabel,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             color = if (active) pal.onAccent else pal.textMain,
@@ -834,31 +898,58 @@ private fun DirectPrintRoot(
                 }
             }
 
-            // 仅在点选「自由选择」时展开 P1 P2 P3 P4 P5... 自由勾选
-            if (pagePickMode == "CUSTOM") {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items((0 until totalPages).toList()) { idx ->
-                        val picked = selectedPages.contains(idx)
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (picked) pal.green else pal.cardInner)
-                                .clickable {
-                                    previewPageIdx = idx
-                                    selectedPages = if (picked && selectedPages.size > 1) {
-                                        selectedPages - idx
-                                    } else {
-                                        selectedPages + idx
-                                    }
-                                }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
-                        ) {
+            // 点选「自由选择」展开，再点一次自动收起；超过 10 页支持逗号输入（如 1,20 或 1-3,20）
+            if (pagePickMode == "CUSTOM" && customPickerOpen) {
+                if (totalPages > 10) {
+                    OutlinedTextField(
+                        value = customPageInput,
+                        onValueChange = { txt ->
+                            customPageInput = txt
+                            val parsed = parseCommaPages(txt, totalPages)
+                            selectedPages = parsed
+                            parsed.lastOrNull()?.let { previewPageIdx = it }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        placeholder = {
                             Text(
-                                "P${idx + 1}",
+                                "逗号输入页码，如 1,20 或 1-3,20（共${totalPages}页）",
                                 fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (picked) Color.White else pal.textSub
+                                color = pal.textSub
                             )
+                        },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = pal.textMain,
+                            unfocusedTextColor = pal.textMain,
+                            focusedBorderColor = pal.accent,
+                            unfocusedBorderColor = pal.border
+                        )
+                    )
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items((0 until totalPages).toList()) { idx ->
+                            val picked = selectedPages.contains(idx)
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (picked) pal.green else pal.cardInner)
+                                    .clickable {
+                                        previewPageIdx = idx
+                                        selectedPages = if (picked) {
+                                            selectedPages - idx
+                                        } else {
+                                            selectedPages + idx
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                            ) {
+                                Text(
+                                    "P${idx + 1}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (picked) Color.White else pal.textSub
+                                )
+                            }
                         }
                     }
                 }
@@ -988,6 +1079,8 @@ private fun DirectPrintRoot(
                     if (queuedWaitPrint) {
                         queuedWaitPrint = false
                         printStatusMsg = "已取消等待"
+                    } else if (selectedPages.isEmpty()) {
+                        printStatusMsg = "请先勾选要打印的页码"
                     } else {
                         showOptionsPanel = false
                         queuedWaitPrint = true
@@ -1008,6 +1101,7 @@ private fun DirectPrintRoot(
                     text = when {
                         printingNow -> "正在打印中..."
                         queuedWaitPrint -> "⏳ 等待插线自动打（点此取消）"
+                        selectedPages.isEmpty() -> "请先勾选要打印的页码"
                         usbDevice != null -> "🖨 立即打印（第 $selectedDesc 面$copyDesc）"
                         else -> "🖨 打印并等待插线（第 $selectedDesc 面$copyDesc）"
                     },
@@ -1102,13 +1196,16 @@ private fun scanRecentDocumentsOnly(): List<RecentDocItem> {
         if (f.isFile) addIfDoc(f)
     }
 
-    // 扫描常见文档目录（自动跳过所有以 . 开头的隐藏文件夹）
+    // 扫描常见文档目录（自动跳过所有以 . 开头的隐藏文件夹，容错防权限异常）
     for (d in dirs) {
-        if (!d.exists() || !d.isDirectory) continue
-        d.walkTopDown()
-            .maxDepth(4)
-            .onEnter { dir -> !dir.name.startsWith(".") }
-            .forEach { f -> addIfDoc(f) }
+        runCatching {
+            if (!d.exists() || !d.isDirectory) return@runCatching
+            d.walkTopDown()
+                .maxDepth(4)
+                .onEnter { dir -> !dir.name.startsWith(".") && dir.canRead() }
+                .onFail { _, _ -> }
+                .forEach { f -> runCatching { addIfDoc(f) } }
+        }
     }
 
     return results.sortedByDescending { it.modifiedMs }.take(80)
@@ -1193,7 +1290,7 @@ private fun renderDocBitmap(context: Context, doc: RecentDocItem, pageIdx: Int, 
                     val safeIdx = pageIdx.coerceIn(0, (renderer.pageCount - 1).coerceAtLeast(0))
                     renderer.openPage(safeIdx).use { page ->
                         val targetW = if (forPrint) 1240 else 720
-                        val targetH = ((targetW.toFloat() / page.width.coerceAtLeast(1)) * page.height).toInt().coerceAtLeast(1)
+                        val targetH = ((targetW.toFloat() / page.width.coerceAtLeast(1)) * page.height).toInt().coerceIn(1, 4096)
                         val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
                         bmp.eraseColor(AndroidColor.WHITE)
                         page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
@@ -1224,6 +1321,35 @@ private fun renderDocBitmap(context: Context, doc: RecentDocItem, pageIdx: Int, 
             bmp
         }
     }.getOrNull()
+}
+
+/**
+ * 解析逗号分隔的页码（兼容中英文逗号、空格、连字符范围），如 "1,20" 或 "1，3-5，20"
+ */
+private fun parseCommaPages(raw: String, totalPages: Int): Set<Int> {
+    if (raw.isBlank() || totalPages <= 0) return emptySet()
+    val result = LinkedHashSet<Int>()
+    val tokens = raw.replace("，", ",").replace("、", ",").replace(" ", ",").split(",")
+    for (tok in tokens) {
+        val t = tok.trim()
+        if (t.isEmpty()) continue
+        if (t.contains("-")) {
+            val parts = t.split("-")
+            val a = parts.getOrNull(0)?.trim()?.toIntOrNull()
+            val b = parts.getOrNull(1)?.trim()?.toIntOrNull()
+            if (a != null && b != null) {
+                val lo = minOf(a, b).coerceIn(1, totalPages)
+                val hi = maxOf(a, b).coerceIn(1, totalPages)
+                for (p in lo..hi) result.add(p - 1)
+            }
+        } else {
+            val p = t.toIntOrNull()
+            if (p != null && p in 1..totalPages) {
+                result.add(p - 1)
+            }
+        }
+    }
+    return result
 }
 
 private fun formatDocTime(modifiedMs: Long): String {

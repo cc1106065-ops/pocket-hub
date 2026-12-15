@@ -81,6 +81,9 @@ object GutenBridge {
     external fun nativeProbe(soPath: String, dataPath: String): String
 
     @JvmStatic
+    external fun nativeGetLastError(): String
+
+    @JvmStatic
     external fun nativeRenderRgbToFile(
         soPath: String,
         dataPath: String,
@@ -145,6 +148,8 @@ object GutenBridge {
         }
         return target.absolutePath
     }
+
+    fun lastError(): String = runCatching { nativeGetLastError() }.getOrDefault("")
 
     fun probe(context: Context): String {
         return runCatching {
