@@ -6,14 +6,18 @@ plugins {
 
 android {
     namespace = "com.pockethub.app"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.pockethub.app"
-        minSdk = 21
+        minSdk = 24
         targetSdk = 34
-        versionCode = 17
-        versionName = "1.7.2"
+        versionCode = 18
+        versionName = "1.8.0"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     signingConfigs {
@@ -59,4 +63,5 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
     implementation("com.google.zxing:core:3.5.3")
+    implementation("org.mozilla.geckoview:geckoview-arm64-v8a:138.0.20250512124033")
 }
