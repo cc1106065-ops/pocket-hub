@@ -30,12 +30,9 @@ typedef void (*stp_outfunc_t)(void *data, const char *buffer, size_t bytes);
 typedef void (*fn_stp_init)(void);
 typedef int (*fn_stp_get_printer_count)(void);
 typedef const void *(*fn_stp_get_printer_by_driver)(const char *driver);
-typedef const void *(*fn_stp_printer_get_defaults)(const void *printer);
 typedef void *(*fn_stp_vars_create)(void);
-typedef void *(*fn_stp_vars_create_copy)(const void *v);
 typedef void (*fn_stp_vars_destroy)(void *v);
 typedef void (*fn_stp_set_printer_defaults)(void *v, const void *printer, const char *ppd_file);
-typedef void (*fn_stp_merge_printvars)(void *user, const void *print);
 typedef void (*fn_stp_set_driver)(void *v, const char *driver);
 typedef void (*fn_stp_set_string_parameter)(void *v, const char *parameter, const char *value);
 typedef void (*fn_stp_clear_string_parameter)(void *v, const char *parameter);
@@ -64,12 +61,9 @@ static char g_last_err[512] = "";
 static fn_stp_init p_stp_init = NULL;
 static fn_stp_get_printer_count p_stp_get_printer_count = NULL;
 static fn_stp_get_printer_by_driver p_stp_get_printer_by_driver = NULL;
-static fn_stp_printer_get_defaults p_stp_printer_get_defaults = NULL;
 static fn_stp_vars_create p_stp_vars_create = NULL;
-static fn_stp_vars_create_copy p_stp_vars_create_copy = NULL;
 static fn_stp_vars_destroy p_stp_vars_destroy = NULL;
 static fn_stp_set_printer_defaults p_stp_set_printer_defaults = NULL;
-static fn_stp_merge_printvars p_stp_merge_printvars = NULL;
 static fn_stp_set_driver p_stp_set_driver = NULL;
 static fn_stp_set_string_parameter p_stp_set_string_parameter = NULL;
 static fn_stp_clear_string_parameter p_stp_clear_string_parameter = NULL;
@@ -114,12 +108,9 @@ static int ensure_loaded(const char *so_path, const char *data_path) {
         p_stp_get_printer_count = (fn_stp_get_printer_count)dlsym(g_lib, "stp_get_printer_count");
     }
     p_stp_get_printer_by_driver = (fn_stp_get_printer_by_driver)dlsym(g_lib, "stp_get_printer_by_driver");
-    p_stp_printer_get_defaults = (fn_stp_printer_get_defaults)dlsym(g_lib, "stp_printer_get_defaults");
     p_stp_vars_create = (fn_stp_vars_create)dlsym(g_lib, "stp_vars_create");
-    p_stp_vars_create_copy = (fn_stp_vars_create_copy)dlsym(g_lib, "stp_vars_create_copy");
     p_stp_vars_destroy = (fn_stp_vars_destroy)dlsym(g_lib, "stp_vars_destroy");
     p_stp_set_printer_defaults = (fn_stp_set_printer_defaults)dlsym(g_lib, "stp_set_printer_defaults");
-    p_stp_merge_printvars = (fn_stp_merge_printvars)dlsym(g_lib, "stp_merge_printvars");
     p_stp_set_driver = (fn_stp_set_driver)dlsym(g_lib, "stp_set_driver");
     p_stp_set_string_parameter = (fn_stp_set_string_parameter)dlsym(g_lib, "stp_set_string_parameter");
     p_stp_clear_string_parameter = (fn_stp_clear_string_parameter)dlsym(g_lib, "stp_clear_string_parameter");
@@ -199,8 +190,17 @@ static void err_outfunc(void *data, const char *buffer, size_t bytes) {
     }
 }
 
-/* Safely set an optional Gutenprint string parameter: revert if stp_verify rejects it */
-static void try_set_param(void *v, const char *key, const char *val) {
+/* Fill a parameter only if currently unset */
+static void set_if_unset(void *v, const char *key, const char *val) {
+    if (!p_stp_set_string_parameter || !val || !val[0]) return;
+    const char *cur = p_stp_get_string_parameter ? p_stp_get_string_parameter(v, key) : NULL;
+    if (!cur || !cur[0]) {
+        p_stp_set_string_parameter(v, key, val);
+    }
+}
+
+/* Try overriding an optional parameter ONLY when v is already valid; revert if stp_verify rejects it */
+static void try_override_param(void *v, const char *key, const char *val) {
     if (!p_stp_set_string_parameter || !val || !val[0]) return;
     char prev[128] = "";
     int had_prev = 0;
@@ -286,18 +286,13 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
     FILE *fp = fopen(out_p, "wb");
     if (fp && rgb) {
         const void *printer = p_stp_get_printer_by_driver ? p_stp_get_printer_by_driver(drv) : NULL;
-        void *v = NULL;
-        if (printer && p_stp_printer_get_defaults && p_stp_vars_create_copy) {
-            const void *defs = p_stp_printer_get_defaults(printer);
-            if (defs) v = p_stp_vars_create_copy(defs);
-        }
-        if (!v) {
-            v = p_stp_vars_create();
-            if (printer && p_stp_set_printer_defaults) {
-                p_stp_set_printer_defaults(v, printer, NULL);
-            } else if (p_stp_set_driver) {
-                p_stp_set_driver(v, drv);
-            }
+        void *v = p_stp_vars_create();
+
+        /* Always call stp_set_printer_defaults so ALL mandatory Canon parameters are populated! */
+        if (printer && p_stp_set_printer_defaults) {
+            p_stp_set_printer_defaults(v, printer, NULL);
+        } else if (p_stp_set_driver) {
+            p_stp_set_driver(v, drv);
         }
 
         err_out_t eo;
@@ -305,14 +300,23 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
         if (p_stp_set_errfunc) p_stp_set_errfunc(v, err_outfunc);
         if (p_stp_set_errdata) p_stp_set_errdata(v, &eo);
 
-        /* Set guaranteed core image parameters */
+        /* Core image input format */
         if (p_stp_set_string_parameter) {
             p_stp_set_string_parameter(v, "ChannelBitDepth", "8");
             p_stp_set_string_parameter(v, "InputImageType", "RGB");
             p_stp_set_string_parameter(v, "PageSize", ps && ps[0] ? ps : "A4");
         }
 
-        /* Query exact media size & imageable area from Gutenprint 5.2.8 (int points!) */
+        /* Belt-and-suspenders: ensure the 6 mandatory Canon params are never empty */
+        set_if_unset(v, "MediaType", "Plain");
+        set_if_unset(v, "InputSlot", "Auto");
+        set_if_unset(v, "Resolution", "600x600dpi");
+        set_if_unset(v, "InkType", "CMYK");
+        set_if_unset(v, "ColorCorrection", "Default");
+        set_if_unset(v, "DitherAlgorithm", "Adaptive");
+        set_if_unset(v, "PrintingMode", "Color");
+
+        /* Query exact media size & imageable area (int points in Gutenprint 5.2.8) */
         int pw = (int)(pagePtW > 50.0 ? pagePtW : 595.0);
         int ph = (int)(pagePtH > 50.0 ? pagePtH : 842.0);
         if (p_stp_get_media_size) {
@@ -341,12 +345,27 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
         if (p_stp_set_width) p_stp_set_width(v, right - left);
         if (p_stp_set_height) p_stp_set_height(v, bottom - top);
 
-        /* Safely apply optional modes: auto-revert if Canon iP2700 doesn't accept a value */
-        try_set_param(v, "PrintingMode", pm);
-        try_set_param(v, "MediaType", mtype);
-        try_set_param(v, "Quality", qual);
+        /* Verify baseline first; only override optional user modes if baseline passes */
+        int base_ok = p_stp_verify ? p_stp_verify(v) : 1;
+        if (!base_ok) {
+            /* Fallback InputSlot/Resolution candidates for Canon iP2700 */
+            eo.len = 0; eo.buf[0] = '\0';
+            if (p_stp_set_string_parameter) {
+                p_stp_set_string_parameter(v, "InputSlot", "Switch");
+                p_stp_set_string_parameter(v, "Resolution", "600x600dpi_draft");
+                p_stp_set_string_parameter(v, "InkType", "CMYK");
+            }
+            base_ok = p_stp_verify ? p_stp_verify(v) : 1;
+        }
+        if (base_ok) {
+            eo.len = 0; eo.buf[0] = '\0';
+            try_override_param(v, "PrintingMode", pm);
+            try_override_param(v, "MediaType", mtype);
+            try_override_param(v, "Quality", qual);
+        }
         (void)slot;
 
+        eo.len = 0; eo.buf[0] = '\0';
         int verified = p_stp_verify ? p_stp_verify(v) : 1;
 
         file_out_t fo = { fp, 0L };

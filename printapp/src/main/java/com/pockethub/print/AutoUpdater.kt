@@ -2,12 +2,16 @@ package com.pockethub.print
 
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class RemotePrintUpdate(
     val versionCode: Int,
@@ -19,14 +23,176 @@ object AutoUpdater {
     private const val VERSION_URL =
         "https://github.com/cc1106065-ops/pocket-hub/releases/latest/download/version.json"
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val loopStarted = AtomicBoolean(false)
+    private val checkBusy = AtomicBoolean(false)
+    private val manualExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "DirectPrint-ManualUpdate").apply { isDaemon = true }
+    }
+
+    @Volatile
+    var isPrintingActive: Boolean = false
+
+    @Volatile
+    var isCheckingOrUpdating: Boolean = false
+        private set
+
+    @Volatile
+    var bannerMessage: String = ""
+        private set
+
+    @Volatile
+    var onStateChanged: (() -> Unit)? = null
+
+    private var clearBannerRunnable: Runnable? = null
+
+    private fun updateUi(msg: String, busy: Boolean, autoClearMs: Long = 0L) {
+        bannerMessage = msg
+        isCheckingOrUpdating = busy
+        mainHandler.post {
+            clearBannerRunnable?.let { mainHandler.removeCallbacks(it) }
+            clearBannerRunnable = null
+            onStateChanged?.invoke()
+            if (autoClearMs > 0L && msg.isNotEmpty()) {
+                val r = Runnable {
+                    if (bannerMessage == msg && !isCheckingOrUpdating) {
+                        bannerMessage = ""
+                        onStateChanged?.invoke()
+                    }
+                }
+                clearBannerRunnable = r
+                mainHandler.postDelayed(r, autoClearMs)
+            }
+        }
+    }
+
+    /**
+     * 启动进程级常驻后台更新线程：不依赖界面生命周期，切页面或切后台也持续每 5 秒检测一次。
+     */
+    fun startBackgroundLoop(context: Context) {
+        val appCtx = context.applicationContext
+        if (!loopStarted.compareAndSet(false, true)) return
+        Thread({
+            while (true) {
+                try {
+                    if (!isPrintingActive) {
+                        runCheckAndInstall(appCtx, isManual = false)
+                    }
+                } catch (_: Throwable) {
+                }
+                try {
+                    Thread.sleep(5000L)
+                } catch (_: InterruptedException) {
+                }
+            }
+        }, "DirectPrint-AutoUpdater").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /**
+     * 手动点击「手动更新」或回到前台时立刻触发一次检测。
+     */
+    fun triggerCheckNow(context: Context, isManual: Boolean) {
+        val appCtx = context.applicationContext
+        if (isManual) {
+            if (checkBusy.get()) {
+                // 已有检测/下载在进行中，刷新界面提示即可
+                if (bannerMessage.isBlank()) {
+                    updateUi("🔄 正在检测更新中...", busy = true)
+                }
+                return
+            }
+            updateUi("🔄 正在手动检测更新...", busy = true)
+        }
+        manualExecutor.execute {
+            runCheckAndInstall(appCtx, isManual = isManual)
+        }
+    }
+
+    private fun runCheckAndInstall(appCtx: Context, isManual: Boolean) {
+        if (!checkBusy.compareAndSet(false, true)) return
+        try {
+            if (isManual) {
+                updateUi("🔄 正在手动检测更新...", busy = true)
+            }
+            val remote = checkLatest()
+            if (remote == null) {
+                if (isManual) {
+                    updateUi("⚠️ 检测更新失败（请检查网络），后台将继续每5秒自动重试", busy = false, autoClearMs = 4000L)
+                }
+                return
+            }
+
+            if (remote.versionCode <= BuildConfig.VERSION_CODE) {
+                if (isManual) {
+                    updateUi("✅ 当前已是最新版本 v${BuildConfig.VERSION_NAME}", busy = false, autoClearMs = 3000L)
+                }
+                return
+            }
+
+            // 发现新版本，开始下载并安装
+            updateUi("⬇ 发现新版本 v${remote.versionName}，极速下载中...", busy = true)
+            val apkFile = downloadApk(appCtx, remote.apkUrl) { pct ->
+                updateUi("⬇ 发现新版本 v${remote.versionName}，下载中 $pct%...", busy = true)
+            }
+
+            if (apkFile == null) {
+                if (isManual) {
+                    updateUi("⚠️ 新版本 v${remote.versionName} 下载失败，5秒后自动重试", busy = false, autoClearMs = 4000L)
+                } else {
+                    updateUi("", busy = false)
+                }
+                return
+            }
+
+            updateUi("⚡ 正在获取 su 权限静默安装 v${remote.versionName}...", busy = true)
+            val rooted = tryRootSilentInstall(apkFile)
+            if (rooted) {
+                updateUi("✅ 正在静默更新 v${remote.versionName} 并自动重启...", busy = true)
+                // 正常情况下 pm install -r 会在几秒内覆盖安装并重启本进程；
+                // 若 25 秒后本进程仍未重启，释放锁以便下次 5 秒轮询或手动点击自动重试
+                try {
+                    Thread.sleep(25_000L)
+                } catch (_: InterruptedException) {
+                }
+                updateUi("⚠️ 静默安装超时，即将自动重试（可点手动更新）", busy = false, autoClearMs = 4000L)
+            } else {
+                updateUi("📦 未获取到 su 权限，正在打开系统安装界面...", busy = false, autoClearMs = 5000L)
+                runCatching { launchNormalInstaller(appCtx, apkFile) }
+                    .onFailure { updateUi("❌ 无法打开安装界面：${it.message}", busy = false, autoClearMs = 5000L) }
+                try {
+                    Thread.sleep(15_000L)
+                } catch (_: InterruptedException) {
+                }
+            }
+        } catch (t: Throwable) {
+            if (isManual) {
+                updateUi("⚠️ 更新检测异常：${t.message ?: "未知错误"}", busy = false, autoClearMs = 4000L)
+            } else {
+                updateUi("", busy = false)
+            }
+        } finally {
+            checkBusy.set(false)
+            if (isCheckingOrUpdating) {
+                isCheckingOrUpdating = false
+                mainHandler.post { onStateChanged?.invoke() }
+            }
+        }
+    }
+
     fun checkLatest(): RemotePrintUpdate? {
         return runCatching {
             val url = URL("$VERSION_URL?t=${System.currentTimeMillis()}")
             val conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 3000
-                readTimeout = 4000
+                connectTimeout = 6000
+                readTimeout = 8000
                 instanceFollowRedirects = true
+                useCaches = false
                 setRequestProperty("Cache-Control", "no-cache")
+                setRequestProperty("Pragma", "no-cache")
+                setRequestProperty("User-Agent", "DirectPrint-Updater/${BuildConfig.VERSION_NAME}")
             }
             try {
                 if (conn.responseCode !in 200..299) return null
@@ -49,9 +215,11 @@ object AutoUpdater {
             val outFile = File(context.cacheDir, "DirectPrint_update.apk")
             val tmpFile = File(context.cacheDir, "DirectPrint_update.apk.tmp")
             val conn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 8000
-                readTimeout = 20000
+                connectTimeout = 10000
+                readTimeout = 25000
                 instanceFollowRedirects = true
+                useCaches = false
+                setRequestProperty("User-Agent", "DirectPrint-Updater/${BuildConfig.VERSION_NAME}")
             }
             try {
                 if (conn.responseCode !in 200..299) return null

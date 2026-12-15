@@ -158,6 +158,7 @@ private fun paletteFor(isDark: Boolean): AppPalette = if (isDark) {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AutoUpdater.startBackgroundLoop(applicationContext)
         val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             runCatching {
@@ -191,6 +192,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AutoUpdater.startBackgroundLoop(applicationContext)
+        AutoUpdater.triggerCheckNow(applicationContext, isManual = false)
     }
 }
 
@@ -273,7 +280,8 @@ private fun DirectPrintRoot(
     var requestedUsbForCurrent by remember { mutableStateOf(false) }
     var printStatusMsg by remember { mutableStateOf("") }
     var driverProbeMsg by remember { mutableStateOf("") }
-    var updateBannerMsg by remember { mutableStateOf("") }
+    var updateBannerMsg by remember { mutableStateOf(AutoUpdater.bannerMessage) }
+    var updateChecking by remember { mutableStateOf(AutoUpdater.isCheckingOrUpdating) }
 
     val legacyPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasStoragePerm = granted || checkStoragePermission(context)
@@ -368,39 +376,24 @@ private fun DirectPrintRoot(
         }
     }
 
-    // 启动瞬间立刻检测一次更新，之后每 5 秒自动检测一次；有 su 静默秒装重启，无 su 自动开安装页
-    LaunchedEffect(Unit) {
-        var handledCode = BuildConfig.VERSION_CODE
-        while (true) {
-            if (!printingNow) {
-                val remote = withContext(Dispatchers.IO) { AutoUpdater.checkLatest() }
-                if (remote != null && remote.versionCode > handledCode) {
-                    handledCode = remote.versionCode
-                    updateBannerMsg = "⬇ 发现新版本 v${remote.versionName}，极速下载中..."
-                    val apkFile = withContext(Dispatchers.IO) {
-                        AutoUpdater.downloadApk(context, remote.apkUrl) { pct ->
-                            mainHandler.post {
-                                updateBannerMsg = "⬇ 发现新版本 v${remote.versionName}，下载中 $pct%..."
-                            }
-                        }
-                    }
-                    if (apkFile != null) {
-                        updateBannerMsg = "⚡ 正在获取 su 权限静默安装 v${remote.versionName}..."
-                        val rooted = withContext(Dispatchers.IO) { AutoUpdater.tryRootSilentInstall(apkFile) }
-                        if (rooted) {
-                            updateBannerMsg = "✅ 正在静默更新 v${remote.versionName} 并自动重启..."
-                        } else {
-                            updateBannerMsg = "📦 未获取到 su 权限，正在打开系统安装界面..."
-                            runCatching { AutoUpdater.launchNormalInstaller(context, apkFile) }
-                                .onFailure { updateBannerMsg = "❌ 无法打开安装界面：${it.message}" }
-                        }
-                    } else {
-                        handledCode = BuildConfig.VERSION_CODE
-                        updateBannerMsg = ""
-                    }
-                }
+    // 同步打印状态到后台更新器，避免正在发打印指令时中断
+    LaunchedEffect(printingNow) {
+        AutoUpdater.isPrintingActive = printingNow
+    }
+
+    // 绑定进程级常驻后台更新器（每 5 秒无限后台检测，切页/切后台不停止）
+    DisposableEffect(Unit) {
+        AutoUpdater.startBackgroundLoop(context.applicationContext)
+        val syncState = {
+            updateBannerMsg = AutoUpdater.bannerMessage
+            updateChecking = AutoUpdater.isCheckingOrUpdating
+        }
+        AutoUpdater.onStateChanged = syncState
+        syncState()
+        onDispose {
+            if (AutoUpdater.onStateChanged === syncState) {
+                AutoUpdater.onStateChanged = null
             }
-            delay(5000L)
         }
     }
 
@@ -541,8 +534,38 @@ private fun DirectPrintRoot(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text("极速直打 v${BuildConfig.VERSION_NAME}", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = pal.textMain)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            "极速直打 v${BuildConfig.VERSION_NAME}",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = pal.textMain,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (updateChecking) pal.amber.copy(alpha = 0.2f) else pal.accent.copy(alpha = 0.16f))
+                                .border(1.dp, if (updateChecking) pal.amber else pal.accent, RoundedCornerShape(12.dp))
+                                .clickable {
+                                    AutoUpdater.triggerCheckNow(context.applicationContext, isManual = true)
+                                }
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                if (updateChecking) "检测中..." else "手动更新",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (updateChecking) pal.amber else pal.accent,
+                                maxLines = 1
+                            )
+                        }
+                    }
                     Text(
                         if (usbDevice != null) "🟢 ${UsbPrinterManager.describeDevice(usbDevice)}"
                         else "⚪ 未插打印机（可先选文档与模式再插线）",
@@ -559,7 +582,7 @@ private fun DirectPrintRoot(
                             .background(pal.card)
                             .border(1.dp, pal.border, RoundedCornerShape(16.dp))
                             .clickable { onToggleTheme() }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
                     ) {
                         Text(
                             if (pal.isDark) "☀ 白天" else "🌙 夜间",
@@ -569,7 +592,7 @@ private fun DirectPrintRoot(
                         )
                     }
                     OutlinedButton(
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                         onClick = { filePickerLauncher.launch(arrayOf("application/pdf", "text/plain")) }
                     ) { Text("📂 选文档", fontSize = 12.sp, color = pal.accent) }
                 }
