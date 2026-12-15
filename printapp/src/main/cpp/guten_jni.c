@@ -87,7 +87,10 @@ static int ensure_loaded(const char *so_path) {
     }
 
     p_stp_init = (fn_stp_init)dlsym(g_lib, "stp_init");
-    p_stp_get_printer_count = (fn_stp_get_printer_count)dlsym(g_lib, "stp_get_printer_count");
+    p_stp_get_printer_count = (fn_stp_get_printer_count)dlsym(g_lib, "stp_printer_model_count");
+    if (!p_stp_get_printer_count) {
+        p_stp_get_printer_count = (fn_stp_get_printer_count)dlsym(g_lib, "stp_get_printer_count");
+    }
     p_stp_get_printer_by_driver = (fn_stp_get_printer_by_driver)dlsym(g_lib, "stp_get_printer_by_driver");
     p_stp_get_printer_by_index = (fn_stp_get_printer_by_index)dlsym(g_lib, "stp_get_printer_by_index");
     p_stp_printer_get_driver = (fn_stp_printer_get_driver)dlsym(g_lib, "stp_printer_get_driver");
@@ -174,7 +177,13 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
     jbyteArray rgbData,
     jint width,
     jint height,
-    jboolean grayMode,
+    jstring pageSize,
+    jdouble pagePtW,
+    jdouble pagePtH,
+    jstring printingMode,
+    jstring quality,
+    jstring inputSlot,
+    jstring mediaType,
     jstring outFilePath
 ) {
     (void)clazz;
@@ -184,6 +193,11 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
     if (!ok) return -1L;
 
     const char *drv = (*env)->GetStringUTFChars(env, driverName, NULL);
+    const char *ps = (*env)->GetStringUTFChars(env, pageSize, NULL);
+    const char *pm = (*env)->GetStringUTFChars(env, printingMode, NULL);
+    const char *qual = (*env)->GetStringUTFChars(env, quality, NULL);
+    const char *slot = (*env)->GetStringUTFChars(env, inputSlot, NULL);
+    const char *mtype = (*env)->GetStringUTFChars(env, mediaType, NULL);
     const char *out_p = (*env)->GetStringUTFChars(env, outFilePath, NULL);
     jbyte *rgb = (*env)->GetByteArrayElements(env, rgbData, NULL);
 
@@ -199,20 +213,23 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
         }
 
         if (p_stp_set_string_parameter) {
-            p_stp_set_string_parameter(v, "PageSize", "A4");
-            p_stp_set_string_parameter(v, "InputSlot", "Standard");
+            p_stp_set_string_parameter(v, "PageSize", ps && ps[0] ? ps : "A4");
+            p_stp_set_string_parameter(v, "InputSlot", slot && slot[0] ? slot : "Standard");
+            p_stp_set_string_parameter(v, "MediaType", mtype && mtype[0] ? mtype : "Plain");
+            p_stp_set_string_parameter(v, "Quality", qual && qual[0] ? qual : "Standard");
             p_stp_set_string_parameter(v, "ColorCorrection", "Default");
             p_stp_set_string_parameter(v, "ChannelBitDepth", "8");
             p_stp_set_string_parameter(v, "InputImageType", "RGB");
-            p_stp_set_string_parameter(v, "PrintingMode", grayMode ? "BW" : "Color");
+            p_stp_set_string_parameter(v, "PrintingMode", pm && pm[0] ? pm : "BW");
         }
-        // A4 in points: 595 x 842; printable margins ~10pt
-        if (p_stp_set_page_width) p_stp_set_page_width(v, 595.0);
-        if (p_stp_set_page_height) p_stp_set_page_height(v, 842.0);
+        double pw = pagePtW > 50.0 ? pagePtW : 595.0;
+        double ph = pagePtH > 50.0 ? pagePtH : 842.0;
+        if (p_stp_set_page_width) p_stp_set_page_width(v, pw);
+        if (p_stp_set_page_height) p_stp_set_page_height(v, ph);
         if (p_stp_set_left) p_stp_set_left(v, 10.0);
         if (p_stp_set_top) p_stp_set_top(v, 10.0);
-        if (p_stp_set_width) p_stp_set_width(v, 575.0);
-        if (p_stp_set_height) p_stp_set_height(v, 822.0);
+        if (p_stp_set_width) p_stp_set_width(v, pw - 20.0);
+        if (p_stp_set_height) p_stp_set_height(v, ph - 20.0);
 
         file_out_t fo = { fp, 0L };
         p_stp_set_outfunc(v, file_outfunc);
@@ -242,6 +259,11 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
     if (fp) fclose(fp);
     if (rgb) (*env)->ReleaseByteArrayElements(env, rgbData, rgb, JNI_ABORT);
     (*env)->ReleaseStringUTFChars(env, driverName, drv);
+    (*env)->ReleaseStringUTFChars(env, pageSize, ps);
+    (*env)->ReleaseStringUTFChars(env, printingMode, pm);
+    (*env)->ReleaseStringUTFChars(env, quality, qual);
+    (*env)->ReleaseStringUTFChars(env, inputSlot, slot);
+    (*env)->ReleaseStringUTFChars(env, mediaType, mtype);
     (*env)->ReleaseStringUTFChars(env, outFilePath, out_p);
     return result;
 }

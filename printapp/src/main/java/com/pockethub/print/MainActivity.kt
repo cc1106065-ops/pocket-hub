@@ -5,10 +5,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
+import android.graphics.Paint
 import android.graphics.pdf.PdfRenderer
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
@@ -33,15 +35,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -50,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -63,6 +68,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -76,7 +83,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -87,55 +93,149 @@ data class RecentDocItem(
     val uri: Uri,
     val sizeBytes: Long,
     val modifiedMs: Long,
-    val isPdf: Boolean
+    val ext: String
+) {
+    val isPdf: Boolean get() = ext == "pdf"
+}
+
+private data class AppPalette(
+    val isDark: Boolean,
+    val bg: Color,
+    val card: Color,
+    val cardInner: Color,
+    val previewBg: Color,
+    val border: Color,
+    val accent: Color,
+    val green: Color,
+    val amber: Color,
+    val red: Color,
+    val textMain: Color,
+    val textSub: Color,
+    val onAccent: Color
 )
+
+private fun paletteFor(isDark: Boolean): AppPalette = if (isDark) {
+    AppPalette(
+        isDark = true,
+        bg = Color(0xFF0A0F1A),
+        card = Color(0xFF111B2E),
+        cardInner = Color(0xFF18253D),
+        previewBg = Color(0xFF1E293B),
+        border = Color(0xFF26354F),
+        accent = Color(0xFF38BDF8),
+        green = Color(0xFF10B981),
+        amber = Color(0xFFF59E0B),
+        red = Color(0xFFEF4444),
+        textMain = Color(0xFFF1F5F9),
+        textSub = Color(0xFF94A3B8),
+        onAccent = Color.Black
+    )
+} else {
+    AppPalette(
+        isDark = false,
+        bg = Color(0xFFF1F5F9),
+        card = Color(0xFFFFFFFF),
+        cardInner = Color(0xFFE2E8F0),
+        previewBg = Color(0xFFCBD5E1),
+        border = Color(0xFFCBD5E1),
+        accent = Color(0xFF0284C7),
+        green = Color(0xFF059669),
+        amber = Color(0xFFD97706),
+        red = Color(0xFFDC2626),
+        textMain = Color(0xFF0F172A),
+        textSub = Color(0xFF475569),
+        onAccent = Color.White
+    )
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
+            val prefs = remember { getSharedPreferences("direct_print_prefs", Context.MODE_PRIVATE) }
+            var isDarkMode by remember { mutableStateOf(prefs.getBoolean("dark_mode", false)) }
+            val pal = paletteFor(isDarkMode)
+
             MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = Color(0xFF38BDF8),
-                    background = Color(0xFF0A0F1A),
-                    surface = Color(0xFF111B2E)
-                )
+                colorScheme = if (isDarkMode) {
+                    darkColorScheme(primary = pal.accent, background = pal.bg, surface = pal.card)
+                } else {
+                    lightColorScheme(primary = pal.accent, background = pal.bg, surface = pal.card)
+                }
             ) {
-                Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF0A0F1A)) {
-                    DirectPrintRoot()
+                Surface(modifier = Modifier.fillMaxSize(), color = pal.bg) {
+                    DirectPrintRoot(
+                        prefs = prefs,
+                        pal = pal,
+                        onToggleTheme = {
+                            isDarkMode = !isDarkMode
+                            prefs.edit().putBoolean("dark_mode", isDarkMode).apply()
+                        }
+                    )
                 }
             }
         }
     }
 }
 
+private fun loadSavedOptions(prefs: SharedPreferences): PrintOptions {
+    fun <T : Enum<T>> readEnum(key: String, values: Array<T>, def: T): T {
+        val name = prefs.getString(key, null) ?: return def
+        return values.firstOrNull { it.name == name } ?: def
+    }
+    return PrintOptions(
+        paperSize = readEnum("opt_paper", PaperSizeOption.entries.toTypedArray(), PaperSizeOption.A4),
+        colorMode = readEnum("opt_color", ColorModeOption.entries.toTypedArray(), ColorModeOption.BW),
+        quality = readEnum("opt_quality", QualityOption.entries.toTypedArray(), QualityOption.NORMAL),
+        tray = readEnum("opt_tray", TrayOption.entries.toTypedArray(), TrayOption.DEFAULT_TRAY),
+        mediaType = readEnum("opt_media", MediaTypeOption.entries.toTypedArray(), MediaTypeOption.PLAIN),
+        scaleMode = readEnum("opt_scale", ScaleModeOption.entries.toTypedArray(), ScaleModeOption.FIT),
+        orientation = readEnum("opt_orient", OrientationOption.entries.toTypedArray(), OrientationOption.AUTO),
+        copies = prefs.getInt("opt_copies", 1).coerceIn(1, 20)
+    )
+}
+
+private fun saveOptions(prefs: SharedPreferences, opt: PrintOptions) {
+    prefs.edit()
+        .putString("opt_paper", opt.paperSize.name)
+        .putString("opt_color", opt.colorMode.name)
+        .putString("opt_quality", opt.quality.name)
+        .putString("opt_tray", opt.tray.name)
+        .putString("opt_media", opt.mediaType.name)
+        .putString("opt_scale", opt.scaleMode.name)
+        .putString("opt_orient", opt.orientation.name)
+        .putInt("opt_copies", opt.copies)
+        .apply()
+}
+
 @Composable
-private fun DirectPrintRoot() {
+private fun DirectPrintRoot(
+    prefs: SharedPreferences,
+    pal: AppPalette,
+    onToggleTheme: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-
-    val bg = Color(0xFF0A0F1A)
-    val card = Color(0xFF111B2E)
-    val cardInner = Color(0xFF18253D)
-    val border = Color(0xFF26354F)
-    val cyan = Color(0xFF38BDF8)
-    val green = Color(0xFF10B981)
-    val amber = Color(0xFFF59E0B)
-    val red = Color(0xFFEF4444)
-    val textMain = Color(0xFFF1F5F9)
-    val textSub = Color(0xFF94A3B8)
 
     var hasStoragePerm by remember { mutableStateOf(checkStoragePermission(context)) }
     var recentDocs by remember { mutableStateOf<List<RecentDocItem>>(emptyList()) }
     var scanning by remember { mutableStateOf(false) }
 
-    // 选中的文档 & 预览状态（null = 在最近文档列表；非null = 直接在打印预览界面）
+    // 选中的文档 & 预览状态（null = 最近文档列表；非null = 直接进打印预览）
     var selectedDoc by remember { mutableStateOf<RecentDocItem?>(null) }
     var totalPages by remember { mutableIntStateOf(1) }
     var previewPageIdx by remember { mutableIntStateOf(0) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var selectedPages by remember { mutableStateOf<Set<Int>>(setOf(0)) }
-    var grayMode by remember { mutableStateOf(true) } // 默认高质量黑白省墨
+
+    // 完整打印模式/选项（自动持久化）
+    var printOptions by remember { mutableStateOf(loadSavedOptions(prefs)) }
+    var showOptionsPanel by remember { mutableStateOf(false) }
+
+    fun updateOptions(newOpt: PrintOptions) {
+        printOptions = newOpt
+        saveOptions(prefs, newOpt)
+    }
 
     // 打印队列 & USB 自动检测打印状态
     var queuedWaitPrint by remember { mutableStateOf(false) }
@@ -155,10 +255,10 @@ private fun DirectPrintRoot() {
             runCatching {
                 context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            val doc = buildDocFromUri(context, uri)
-            selectedDoc = doc
+            selectedDoc = buildDocFromUri(context, uri)
             queuedWaitPrint = false
             printStatusMsg = ""
+            showOptionsPanel = false
         }
     }
 
@@ -198,12 +298,12 @@ private fun DirectPrintRoot() {
         driverProbeMsg = withContext(Dispatchers.IO) { GutenBridge.probe(context) }
         if (hasStoragePerm) {
             scanning = true
-            recentDocs = withContext(Dispatchers.IO) { scanRecentDocuments() }
+            recentDocs = withContext(Dispatchers.IO) { scanRecentDocumentsOnly() }
             scanning = false
         }
     }
 
-    // 定时轮询 USB 状态，防止个别系统漏发广播
+    // 定时轮询 USB 状态
     LaunchedEffect(Unit) {
         while (true) {
             val dev = UsbPrinterManager.findPrinter(context)
@@ -220,7 +320,7 @@ private fun DirectPrintRoot() {
         previewPageIdx = 0
         val count = withContext(Dispatchers.IO) { countDocPages(context, doc) }
         totalPages = count.coerceAtLeast(1)
-        selectedPages = setOf(0) // 默认先选中第 1 面
+        selectedPages = setOf(0)
         previewBitmap = withContext(Dispatchers.IO) { renderDocBitmap(context, doc, 0, forPrint = false) }
     }
 
@@ -229,7 +329,7 @@ private fun DirectPrintRoot() {
         previewBitmap = withContext(Dispatchers.IO) { renderDocBitmap(context, doc, previewPageIdx, forPrint = false) }
     }
 
-    // 核心：只要任务在排队等待，一旦检测到佳能 iP2780 插入，立刻申请权限并自动开打！
+    // 核心：排队后插上佳能 iP2780 自动申请权限并开打
     LaunchedEffect(queuedWaitPrint, usbDevice, usbPermGranted, printingNow) {
         if (!queuedWaitPrint || printingNow) return@LaunchedEffect
         val dev = usbDevice ?: return@LaunchedEffect
@@ -251,32 +351,36 @@ private fun DirectPrintRoot() {
 
         printingNow = true
         queuedWaitPrint = false
+        val activeOpt = printOptions
         scope.launch {
             try {
-                for ((idx, pageIdx) in pagesToPrint.withIndex()) {
-                    printStatusMsg = "正在渲染第 ${pageIdx + 1} 面 (${idx + 1}/${pagesToPrint.size})..."
-                    val bmp = withContext(Dispatchers.IO) {
-                        renderDocBitmap(context, doc, pageIdx, forPrint = true)
-                    } ?: throw IllegalStateException("无法读取第 ${pageIdx + 1} 页画面")
+                for (copyNum in 1..activeOpt.copies) {
+                    val copyTag = if (activeOpt.copies > 1) " [第${copyNum}/${activeOpt.copies}份]" else ""
+                    for ((idx, pageIdx) in pagesToPrint.withIndex()) {
+                        printStatusMsg = "正在渲染第 ${pageIdx + 1} 面 (${idx + 1}/${pagesToPrint.size})$copyTag..."
+                        val bmp = withContext(Dispatchers.IO) {
+                            renderDocBitmap(context, doc, pageIdx, forPrint = true)
+                        } ?: throw IllegalStateException("无法读取第 ${pageIdx + 1} 页画面")
 
-                    val outPrn = File(context.cacheDir, "print_page_${pageIdx}.prn")
-                    val bytesLen = withContext(Dispatchers.IO) {
-                        GutenBridge.renderBitmapToCanonFile(context, bmp, grayMode, outPrn)
-                    }
-                    bmp.recycle()
-                    if (bytesLen <= 0L) {
-                        throw IllegalStateException("驱动生成打印指令失败 (ret=$bytesLen, $driverProbeMsg)")
-                    }
-
-                    printStatusMsg = "正在发送到佳能 iP2780（第 ${pageIdx + 1} 面 · ${bytesLen / 1024} KB）..."
-                    val sendRes = withContext(Dispatchers.IO) {
-                        UsbPrinterManager.sendFileToPrinter(context, dev, outPrn) { pct ->
-                            printStatusMsg = "发送第 ${pageIdx + 1} 面... $pct%"
+                        val outPrn = File(context.cacheDir, "print_page_${pageIdx}.prn")
+                        val bytesLen = withContext(Dispatchers.IO) {
+                            GutenBridge.renderBitmapToCanonFile(context, bmp, activeOpt, outPrn)
                         }
+                        bmp.recycle()
+                        if (bytesLen <= 0L) {
+                            throw IllegalStateException("驱动生成打印指令失败 (ret=$bytesLen, $driverProbeMsg)")
+                        }
+
+                        printStatusMsg = "正在发送到佳能 iP2780（第 ${pageIdx + 1} 面 · ${bytesLen / 1024} KB）$copyTag..."
+                        val sendRes = withContext(Dispatchers.IO) {
+                            UsbPrinterManager.sendFileToPrinter(context, dev, outPrn) { pct ->
+                                printStatusMsg = "发送第 ${pageIdx + 1} 面$copyTag... $pct%"
+                            }
+                        }
+                        sendRes.getOrThrow()
                     }
-                    sendRes.getOrThrow()
                 }
-                printStatusMsg = "✅ 打印指令已全部发送完成（共 ${pagesToPrint.size} 面）！"
+                printStatusMsg = "✅ 打印指令已全部发送完成（共 ${pagesToPrint.size} 面 × ${activeOpt.copies} 份）！"
                 Toast.makeText(context, "打印已发送到佳能 iP2780", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
                 printStatusMsg = "❌ 打印失败：${e.message}"
@@ -287,13 +391,13 @@ private fun DirectPrintRoot() {
     }
 
     // ========================================================================
-    // 界面 A：打开软件直接进「最近文档」
+    // 界面 A：打开即「最近文档」（仅显示文档，不混入图片/缩略图）
     // ========================================================================
     if (selectedDoc == null) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(bg)
+                .background(pal.bg)
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -302,19 +406,38 @@ private fun DirectPrintRoot() {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text("极速直打 · 最近文档", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = textMain)
+                Column(Modifier.weight(1f)) {
+                    Text("极速直打 · 最近文档", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = pal.textMain)
                     Text(
                         if (usbDevice != null) "🟢 ${UsbPrinterManager.describeDevice(usbDevice)}"
-                        else "⚪ 未插打印机（可先选好页面再插线）",
+                        else "⚪ 未插打印机（可先选文档与模式再插线）",
                         fontSize = 11.sp,
-                        color = if (usbDevice != null) green else textSub
+                        color = if (usbDevice != null) pal.green else pal.textSub,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-                OutlinedButton(
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    onClick = { filePickerLauncher.launch(arrayOf("application/pdf", "image/*")) }
-                ) { Text("📂 选文件", fontSize = 12.sp, color = cyan) }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(pal.card)
+                            .border(1.dp, pal.border, RoundedCornerShape(16.dp))
+                            .clickable { onToggleTheme() }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            if (pal.isDark) "☀ 白天" else "🌙 夜间",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = pal.textMain
+                        )
+                    }
+                    OutlinedButton(
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        onClick = { filePickerLauncher.launch(arrayOf("application/pdf", "text/plain")) }
+                    ) { Text("📂 选文档", fontSize = 12.sp, color = pal.accent) }
+                }
             }
 
             if (!hasStoragePerm) {
@@ -322,12 +445,12 @@ private fun DirectPrintRoot() {
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
-                        .background(card)
-                        .border(1.dp, amber, RoundedCornerShape(12.dp))
+                        .background(pal.card)
+                        .border(1.dp, pal.amber, RoundedCornerShape(12.dp))
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("需要文件读取权限才能自动列出最近下载/微信的 PDF 和图片", fontSize = 12.sp, color = textMain)
+                    Text("需要文件读取权限才能自动列出最近保存的 PDF / TXT 文档", fontSize = 12.sp, color = pal.textMain)
                     Button(
                         onClick = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -337,7 +460,7 @@ private fun DirectPrintRoot() {
                                 legacyPermLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
                             }
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = amber, contentColor = Color.Black)
+                        colors = ButtonDefaults.buttonColors(containerColor = pal.amber, contentColor = Color.Black)
                     ) { Text("一键授权读取最近文档", fontWeight = FontWeight.Bold) }
                 }
             }
@@ -347,17 +470,17 @@ private fun DirectPrintRoot() {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("驱动：$driverProbeMsg", fontSize = 10.sp, color = textSub)
+                Text("仅文档（共 ${recentDocs.size} 份）· 驱动：$driverProbeMsg", fontSize = 10.sp, color = pal.textSub, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 TextButton(onClick = {
                     hasStoragePerm = checkStoragePermission(context)
                     if (hasStoragePerm) {
                         scope.launch {
                             scanning = true
-                            recentDocs = withContext(Dispatchers.IO) { scanRecentDocuments() }
+                            recentDocs = withContext(Dispatchers.IO) { scanRecentDocumentsOnly() }
                             scanning = false
                         }
                     }
-                }) { Text("刷新", fontSize = 12.sp, color = cyan) }
+                }) { Text("刷新", fontSize = 12.sp, color = pal.accent) }
             }
 
             LazyColumn(
@@ -365,45 +488,65 @@ private fun DirectPrintRoot() {
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 if (scanning) {
-                    item { Text("正在扫描最近文档...", fontSize = 13.sp, color = textSub) }
+                    item { Text("正在扫描最近保存的文档...", fontSize = 13.sp, color = pal.textSub) }
                 } else if (recentDocs.isEmpty()) {
-                    item { Text("未找到最近 PDF/图片，可点击右上角「选文件」直接打开。", fontSize = 13.sp, color = textSub) }
+                    item { Text("未扫描到最近 PDF/TXT 文档，可点击右上角「选文档」直接打开。", fontSize = 13.sp, color = pal.textSub) }
                 } else {
                     items(recentDocs) { doc ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(card)
-                                .border(1.dp, border, RoundedCornerShape(12.dp))
+                                .background(pal.card)
+                                .border(1.dp, pal.border, RoundedCornerShape(12.dp))
                                 .clickable {
                                     selectedDoc = doc
                                     queuedWaitPrint = false
                                     printStatusMsg = ""
+                                    showOptionsPanel = false
                                 }
                                 .padding(12.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text(
-                                    text = (if (doc.isPdf) "📄 " else "🖼 ") + doc.name,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = textMain,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                val tStr = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(doc.modifiedMs))
-                                Text(
-                                    "$tStr · ${formatSize(doc.sizeBytes)} · ${doc.path}",
-                                    fontSize = 10.sp,
-                                    color = textSub,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (doc.isPdf) Color(0xFFDC2626) else pal.accent)
+                                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        doc.ext.uppercase(Locale.US),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = Color.White
+                                    )
+                                }
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = doc.name,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = pal.textMain,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val tStr = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(doc.modifiedMs))
+                                    Text(
+                                        "$tStr · ${formatSize(doc.sizeBytes)} · ${doc.path}",
+                                        fontSize = 10.sp,
+                                        color = pal.textSub,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
-                            Text("预览 →", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = cyan)
+                            Text("预览 →", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = pal.accent)
                         }
                     }
                 }
@@ -413,14 +556,14 @@ private fun DirectPrintRoot() {
     }
 
     // ========================================================================
-    // 界面 B：点开文档直接进「打印预览 & 选第几面 & 先排队插线自动打」
+    // 界面 B：点开文档直接进「打印预览 + 全套打印模式选项 + 先排队插线自动打」
     // ========================================================================
     val doc = selectedDoc!!
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(bg)
-            .padding(12.dp),
+            .background(pal.bg)
+            .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(
@@ -428,55 +571,79 @@ private fun DirectPrintRoot() {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            TextButton(onClick = {
-                queuedWaitPrint = false
-                selectedDoc = null
-            }) { Text("← 最近文档", color = cyan, fontSize = 13.sp) }
+            TextButton(
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                onClick = {
+                    queuedWaitPrint = false
+                    selectedDoc = null
+                }
+            ) { Text("← 文档", color = pal.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+
             Text(
                 doc.name,
-                fontSize = 14.sp,
+                fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
-                color = textMain,
+                color = pal.textMain,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f).padding(horizontal = 6.dp)
+                modifier = Modifier.weight(1f).padding(horizontal = 4.dp)
             )
-            Text("${previewPageIdx + 1}/$totalPages", fontSize = 12.sp, color = cyan, fontWeight = FontWeight.Bold)
+
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("${previewPageIdx + 1}/$totalPages", fontSize = 12.sp, color = pal.accent, fontWeight = FontWeight.Bold)
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(pal.card)
+                        .border(1.dp, pal.border, RoundedCornerShape(14.dp))
+                        .clickable { onToggleTheme() }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(if (pal.isDark) "☀" else "🌙", fontSize = 12.sp)
+                }
+            }
         }
 
-        // 预览画面区
+        // 预览画面区（黑白模式实时预览灰度效果）
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
                 .clip(RoundedCornerShape(12.dp))
-                .background(Color(0xFF1E293B))
-                .border(1.dp, border, RoundedCornerShape(12.dp)),
+                .background(pal.previewBg)
+                .border(1.dp, pal.border, RoundedCornerShape(12.dp)),
             contentAlignment = Alignment.Center
         ) {
             val bmp = previewBitmap
             if (bmp != null) {
+                val previewFilter = remember(printOptions.colorMode) {
+                    if (printOptions.colorMode.forceGray) {
+                        ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
+                    } else null
+                }
                 Image(
                     bitmap = bmp.asImageBitmap(),
                     contentDescription = "打印预览",
                     modifier = Modifier.fillMaxSize().padding(6.dp),
-                    contentScale = ContentScale.Fit
+                    contentScale = ContentScale.Fit,
+                    colorFilter = previewFilter
                 )
             } else {
-                Text("加载预览中...", color = textSub, fontSize = 13.sp)
+                Text("加载预览中...", color = pal.textSub, fontSize = 13.sp)
             }
         }
 
-        // 快捷选面栏（第1面 / 第2面 / 全部 + 单页点选）
+        // 底部控制卡片：选面 + 完整打印模式选项 + 打印按钮
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
-                .background(card)
-                .border(1.dp, border, RoundedCornerShape(12.dp))
+                .background(pal.card)
+                .border(1.dp, pal.border, RoundedCornerShape(12.dp))
                 .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // 1. 快捷选面栏
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 val quickPresets = buildList {
                     add("第 1 面" to setOf(0))
@@ -489,15 +656,15 @@ private fun DirectPrintRoot() {
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(if (sel) cyan else cardInner)
+                            .background(if (sel) pal.accent else pal.cardInner)
                             .clickable {
                                 selectedPages = pagesSet
                                 previewPageIdx = pagesSet.firstOrNull() ?: 0
                             }
-                            .padding(vertical = 8.dp),
+                            .padding(vertical = 7.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (sel) Color.Black else textMain)
+                        Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (sel) pal.onAccent else pal.textMain)
                     }
                 }
             }
@@ -509,7 +676,7 @@ private fun DirectPrintRoot() {
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(if (picked) green else cardInner)
+                                .background(if (picked) pal.green else pal.cardInner)
                                 .clickable {
                                     previewPageIdx = idx
                                     selectedPages = if (picked && selectedPages.size > 1) {
@@ -518,39 +685,145 @@ private fun DirectPrintRoot() {
                                         selectedPages + idx
                                     }
                                 }
-                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
                         ) {
-                            Text("P${idx + 1}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (picked) Color.Black else textSub)
+                            Text("P${idx + 1}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (picked) Color.White else pal.textSub)
                         }
                     }
                 }
             }
 
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (grayMode) amber else cardInner)
-                            .clickable { grayMode = true }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                    ) { Text("A4 · 黑白", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (grayMode) Color.Black else textMain) }
-
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (!grayMode) amber else cardInner)
-                            .clickable { grayMode = false }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                    ) { Text("A4 · 彩色", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (!grayMode) Color.Black else textMain) }
+            // 2. 当前模式摘要栏 + 一键展开所有打印选项
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(pal.cardInner)
+                    .clickable { showOptionsPanel = !showOptionsPanel }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        printOptions.shortSummary(),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = pal.textMain,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "${printOptions.mediaType.label} · ${printOptions.scaleMode.label} · ${printOptions.orientation.label} · " +
+                            if (usbDevice != null) "🟢 iP2780 已连" else "⚪ 待插 USB",
+                        fontSize = 10.sp,
+                        color = pal.textSub,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
-
                 Text(
-                    if (usbDevice != null) "🟢 iP2780 已连接" else "⚪ 待插 USB",
-                    fontSize = 11.sp,
-                    color = if (usbDevice != null) green else textSub,
-                    fontWeight = FontWeight.SemiBold
+                    if (showOptionsPanel) "收起选项 ▲" else "⚙ 全部选项 ▼",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = pal.accent
                 )
+            }
+
+            // 3. 完整打印模式与选项面板（色彩 / 质量Normal / 纸张 / Default Tray / 纸型 / 缩放 / 方向 / 份数）
+            if (showOptionsPanel) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 240.dp)
+                        .verticalScroll(rememberScrollState())
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(pal.bg)
+                        .border(1.dp, pal.border, RoundedCornerShape(8.dp))
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OptionChipRow(
+                        title = "色彩模式",
+                        items = ColorModeOption.entries,
+                        selected = printOptions.colorMode,
+                        labelOf = { it.label },
+                        pal = pal,
+                        onSelect = { updateOptions(printOptions.copy(colorMode = it)) }
+                    )
+                    OptionChipRow(
+                        title = "打印质量",
+                        items = QualityOption.entries,
+                        selected = printOptions.quality,
+                        labelOf = { it.label },
+                        pal = pal,
+                        onSelect = { updateOptions(printOptions.copy(quality = it)) }
+                    )
+                    OptionChipRow(
+                        title = "纸张尺寸",
+                        items = PaperSizeOption.entries,
+                        selected = printOptions.paperSize,
+                        labelOf = { it.label },
+                        pal = pal,
+                        onSelect = { updateOptions(printOptions.copy(paperSize = it)) }
+                    )
+                    OptionChipRow(
+                        title = "进纸盘 (Tray)",
+                        items = TrayOption.entries,
+                        selected = printOptions.tray,
+                        labelOf = { it.label },
+                        pal = pal,
+                        onSelect = { updateOptions(printOptions.copy(tray = it)) }
+                    )
+                    OptionChipRow(
+                        title = "纸张类型",
+                        items = MediaTypeOption.entries,
+                        selected = printOptions.mediaType,
+                        labelOf = { it.label },
+                        pal = pal,
+                        onSelect = { updateOptions(printOptions.copy(mediaType = it)) }
+                    )
+                    OptionChipRow(
+                        title = "缩放模式",
+                        items = ScaleModeOption.entries,
+                        selected = printOptions.scaleMode,
+                        labelOf = { it.label },
+                        pal = pal,
+                        onSelect = { updateOptions(printOptions.copy(scaleMode = it)) }
+                    )
+                    OptionChipRow(
+                        title = "页面方向",
+                        items = OrientationOption.entries,
+                        selected = printOptions.orientation,
+                        labelOf = { it.label },
+                        pal = pal,
+                        onSelect = { updateOptions(printOptions.copy(orientation = it)) }
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("打印份数", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textSub)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(pal.cardInner)
+                                    .clickable { if (printOptions.copies > 1) updateOptions(printOptions.copy(copies = printOptions.copies - 1)) }
+                                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                            ) { Text("-", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = pal.textMain) }
+                            Text("${printOptions.copies} 份", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = pal.textMain)
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(pal.cardInner)
+                                    .clickable { if (printOptions.copies < 20) updateOptions(printOptions.copy(copies = printOptions.copies + 1)) }
+                                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                            ) { Text("+", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = pal.textMain) }
+                        }
+                    }
+                }
             }
 
             if (printStatusMsg.isNotBlank()) {
@@ -558,11 +831,12 @@ private fun DirectPrintRoot() {
                     printStatusMsg,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (printStatusMsg.startsWith("❌")) red else if (printStatusMsg.startsWith("✅")) green else amber
+                    color = if (printStatusMsg.startsWith("❌")) pal.red else if (printStatusMsg.startsWith("✅")) pal.green else pal.amber
                 )
             }
 
             val selectedDesc = selectedPages.sorted().joinToString(",") { "${it + 1}" }
+            val copyDesc = if (printOptions.copies > 1) " · ${printOptions.copies}份" else ""
             Button(
                 onClick = {
                     if (printingNow) return@Button
@@ -570,30 +844,64 @@ private fun DirectPrintRoot() {
                         queuedWaitPrint = false
                         printStatusMsg = "已取消等待"
                     } else {
+                        showOptionsPanel = false
                         queuedWaitPrint = true
                         printStatusMsg = if (usbDevice == null) {
-                            "⏳ 已排队（第 $selectedDesc 面），现在插上佳能 iP2780 就自动开始打印..."
+                            "⏳ 已排队（第 $selectedDesc 面$copyDesc），现在插上佳能 iP2780 就自动开始打印..."
                         } else {
-                            "准备打印第 $selectedDesc 面..."
+                            "准备打印第 $selectedDesc 面$copyDesc..."
                         }
                     }
                 },
-                modifier = Modifier.fillMaxWidth().height(48.dp),
+                modifier = Modifier.fillMaxWidth().height(46.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (queuedWaitPrint) amber else green,
-                    contentColor = Color.Black
+                    containerColor = if (queuedWaitPrint) pal.amber else pal.green,
+                    contentColor = Color.White
                 )
             ) {
                 Text(
                     text = when {
                         printingNow -> "正在打印中..."
                         queuedWaitPrint -> "⏳ 等待插线自动打（点此取消）"
-                        usbDevice != null -> "🖨 立即打印（第 $selectedDesc 面）"
-                        else -> "🖨 打印并等待插线（第 $selectedDesc 面）"
+                        usbDevice != null -> "🖨 立即打印（第 $selectedDesc 面$copyDesc）"
+                        else -> "🖨 打印并等待插线（第 $selectedDesc 面$copyDesc）"
                     },
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun <T> OptionChipRow(
+    title: String,
+    items: List<T>,
+    selected: T,
+    labelOf: (T) -> String,
+    pal: AppPalette,
+    onSelect: (T) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(title, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textSub)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(items) { item ->
+                val active = item == selected
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (active) pal.accent else pal.cardInner)
+                        .clickable { onSelect(item) }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        labelOf(item),
+                        fontSize = 11.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                        color = if (active) pal.onAccent else pal.textMain
+                    )
+                }
             }
         }
     }
@@ -607,39 +915,58 @@ private fun checkStoragePermission(context: Context): Boolean {
     }
 }
 
-private fun scanRecentDocuments(): List<RecentDocItem> {
+/**
+ * 仅扫描最近保存的文档（PDF / TXT / MD），严格排除图片、.thumbnails 和任何隐藏目录。
+ */
+private fun scanRecentDocumentsOnly(): List<RecentDocItem> {
     val root = Environment.getExternalStorageDirectory()
     val dirs = listOf(
         File(root, "Download"),
         File(root, "Documents"),
+        File(root, "Download/WeiXin"),
         File(root, "Tencent/QQfile_recv"),
         File(root, "Android/data/com.tencent.mm/MicroMsg/Download"),
         File(root, "MT2"),
-        File(root, "Pictures")
+        File(root, "QQBrowser"),
+        File(root, "Browser")
     )
-    val exts = setOf("pdf", "jpg", "jpeg", "png", "webp")
+    val docExts = setOf("pdf", "txt", "md")
+    val seen = HashSet<String>()
     val results = mutableListOf<RecentDocItem>()
+
+    fun addIfDoc(f: File) {
+        if (!f.isFile || f.length() <= 0L || f.name.startsWith(".")) return
+        val ext = f.extension.lowercase(Locale.US)
+        if (ext !in docExts) return
+        val canon = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+        if (!seen.add(canon)) return
+        results.add(
+            RecentDocItem(
+                name = f.name,
+                path = f.parentFile?.name ?: "",
+                uri = Uri.fromFile(f),
+                sizeBytes = f.length(),
+                modifiedMs = f.lastModified(),
+                ext = ext
+            )
+        )
+    }
+
+    // 扫描根目录一层直放的文档
+    root.listFiles()?.forEach { f ->
+        if (f.isFile) addIfDoc(f)
+    }
+
+    // 扫描常见文档目录（自动跳过所有以 . 开头的隐藏文件夹）
     for (d in dirs) {
         if (!d.exists() || !d.isDirectory) continue
-        d.walkTopDown().maxDepth(3).forEach { f ->
-            if (f.isFile && f.length() > 0L) {
-                val ext = f.extension.lowercase(Locale.US)
-                if (ext in exts) {
-                    results.add(
-                        RecentDocItem(
-                            name = f.name,
-                            path = f.parentFile?.name ?: "",
-                            uri = Uri.fromFile(f),
-                            sizeBytes = f.length(),
-                            modifiedMs = f.lastModified(),
-                            isPdf = (ext == "pdf")
-                        )
-                    )
-                }
-            }
-        }
+        d.walkTopDown()
+            .maxDepth(4)
+            .onEnter { dir -> !dir.name.startsWith(".") }
+            .forEach { f -> addIfDoc(f) }
     }
-    return results.sortedByDescending { it.modifiedMs }.take(60)
+
+    return results.sortedByDescending { it.modifiedMs }.take(80)
 }
 
 private fun buildDocFromUri(context: Context, uri: Uri): RecentDocItem {
@@ -653,15 +980,16 @@ private fun buildDocFromUri(context: Context, uri: Uri): RecentDocItem {
             if (sizeIdx >= 0) size = c.getLong(sizeIdx)
         }
     }
-    val isPdf = name.lowercase(Locale.US).endsWith(".pdf") ||
-        (context.contentResolver.getType(uri)?.contains("pdf") == true)
+    val ext = name.substringAfterLast('.', "").lowercase(Locale.US).ifBlank {
+        if (context.contentResolver.getType(uri)?.contains("pdf") == true) "pdf" else "txt"
+    }
     return RecentDocItem(
         name = name,
-        path = "系统选择",
+        path = "系统文档",
         uri = uri,
         sizeBytes = size,
         modifiedMs = System.currentTimeMillis(),
-        isPdf = isPdf
+        ext = ext
     )
 }
 
@@ -674,13 +1002,42 @@ private fun openPfd(context: Context, doc: RecentDocItem): ParcelFileDescriptor?
     }
 }
 
+private fun readTextLines(context: Context, doc: RecentDocItem): List<String> {
+    val raw = runCatching {
+        val stream = if (doc.uri.scheme == "file") {
+            File(doc.uri.path ?: return emptyList()).inputStream()
+        } else {
+            context.contentResolver.openInputStream(doc.uri)
+        }
+        stream?.bufferedReader()?.use { it.readText() } ?: ""
+    }.getOrDefault("")
+    val out = mutableListOf<String>()
+    for (line in raw.split("\n")) {
+        if (line.length <= 42) {
+            out.add(line)
+        } else {
+            var i = 0
+            while (i < line.length) {
+                out.add(line.substring(i, minOf(i + 42, line.length)))
+                i += 42
+            }
+        }
+    }
+    return if (out.isEmpty()) listOf("(空白文档)") else out
+}
+
+private const val TXT_LINES_PER_PAGE = 46
+
 private fun countDocPages(context: Context, doc: RecentDocItem): Int {
-    if (!doc.isPdf) return 1
-    return runCatching {
-        openPfd(context, doc)?.use { pfd ->
-            PdfRenderer(pfd).use { it.pageCount }
-        } ?: 1
-    }.getOrDefault(1)
+    if (doc.isPdf) {
+        return runCatching {
+            openPfd(context, doc)?.use { pfd ->
+                PdfRenderer(pfd).use { it.pageCount }
+            } ?: 1
+        }.getOrDefault(1)
+    }
+    val lines = readTextLines(context, doc)
+    return ((lines.size + TXT_LINES_PER_PAGE - 1) / TXT_LINES_PER_PAGE).coerceAtLeast(1)
 }
 
 private fun renderDocBitmap(context: Context, doc: RecentDocItem, pageIdx: Int, forPrint: Boolean): Bitmap? {
@@ -700,12 +1057,26 @@ private fun renderDocBitmap(context: Context, doc: RecentDocItem, pageIdx: Int, 
                 }
             }
         } else {
-            val stream = if (doc.uri.scheme == "file") {
-                File(doc.uri.path ?: return null).inputStream()
-            } else {
-                context.contentResolver.openInputStream(doc.uri)
+            val w = if (forPrint) 1240 else 720
+            val h = if (forPrint) 1754 else 1018
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            canvas.drawColor(AndroidColor.WHITE)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = AndroidColor.BLACK
+                textSize = if (forPrint) 26f else 15f
             }
-            stream?.use { BitmapFactory.decodeStream(it) }
+            val lines = readTextLines(context, doc)
+            val start = pageIdx * TXT_LINES_PER_PAGE
+            val end = minOf(start + TXT_LINES_PER_PAGE, lines.size)
+            val marginX = if (forPrint) 70f else 40f
+            var y = if (forPrint) 90f else 52f
+            val lineStep = if (forPrint) 34f else 20f
+            for (i in start until end) {
+                canvas.drawText(lines[i], marginX, y, paint)
+                y += lineStep
+            }
+            bmp
         }
     }.getOrNull()
 }
