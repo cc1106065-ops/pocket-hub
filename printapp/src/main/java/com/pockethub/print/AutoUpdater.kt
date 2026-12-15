@@ -97,15 +97,18 @@ object AutoUpdater {
     }
 
     /**
-     * 通过 su 静默覆盖安装并自动重新拉起应用；成功触发返回 true，无权限或失败返回 false。
+     * 通过 su 在独立后台会话中静默覆盖安装并自动重新拉起应用（防止 pm install 杀进程时中断 am start）。
      */
     fun tryRootSilentInstall(apkFile: File): Boolean {
         if (!hasSuPermission()) return false
         return runCatching {
             val src = apkFile.absolutePath.replace("'", "'\\''")
+            val inner = "pm install -r /data/local/tmp/dp_upd.apk >/dev/null 2>&1 && " +
+                "rm -f /data/local/tmp/dp_upd.apk && " +
+                "am start -n com.pockethub.print/.MainActivity >/dev/null 2>&1"
             val cmd = "cp '$src' /data/local/tmp/dp_upd.apk && chmod 644 /data/local/tmp/dp_upd.apk && " +
-                "nohup sh -c 'pm install -r /data/local/tmp/dp_upd.apk && rm -f /data/local/tmp/dp_upd.apk && " +
-                "am start -n com.pockethub.print/.MainActivity' >/dev/null 2>&1 &"
+                "(setsid sh -c \"$inner\" </dev/null >/dev/null 2>&1 & || " +
+                "sh -c \"trap '' HUP; $inner\" </dev/null >/dev/null 2>&1 &)"
             val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
             proc.waitFor() == 0
         }.getOrDefault(false)

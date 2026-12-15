@@ -17,36 +17,43 @@ object UsbPrinterManager {
     private const val CANON_VENDOR_ID = 0x04A9 // 1193
 
     fun findPrinter(context: Context): UsbDevice? {
-        val um = context.getSystemService(Context.USB_SERVICE) as UsbManager
-        val list = um.deviceList.values
-        // Prefer Canon device first, then any USB Printer Class (7)
-        return list.firstOrNull { it.vendorId == CANON_VENDOR_ID }
-            ?: list.firstOrNull { dev ->
-                (0 until dev.interfaceCount).any { idx ->
-                    dev.getInterface(idx).interfaceClass == UsbConstants.USB_CLASS_PRINTER
+        return runCatching {
+            val um = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return null
+            val list = um.deviceList?.values ?: return null
+            list.firstOrNull { it.vendorId == CANON_VENDOR_ID }
+                ?: list.firstOrNull { dev ->
+                    (0 until dev.interfaceCount).any { idx ->
+                        dev.getInterface(idx).interfaceClass == UsbConstants.USB_CLASS_PRINTER
+                    }
                 }
-            }
+        }.getOrNull()
     }
 
     fun hasPermission(context: Context, device: UsbDevice): Boolean {
-        val um = context.getSystemService(Context.USB_SERVICE) as UsbManager
-        return um.hasPermission(device)
+        return runCatching {
+            val um = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return false
+            um.hasPermission(device)
+        }.getOrDefault(false)
     }
 
     fun requestPermission(context: Context, device: UsbDevice) {
-        val um = context.getSystemService(Context.USB_SERVICE) as UsbManager
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            PendingIntent.FLAG_MUTABLE
-        } else {
-            0
+        runCatching {
+            val um = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            // Android 14+ requires explicit package on FLAG_MUTABLE PendingIntent
+            val intent = Intent(ACTION_USB_PERMISSION).setPackage(context.packageName)
+            val pi = PendingIntent.getBroadcast(context, 0, intent, flags)
+            um.requestPermission(device, pi)
         }
-        val pi = PendingIntent.getBroadcast(context, 0, Intent(ACTION_USB_PERMISSION), flags)
-        um.requestPermission(device, pi)
     }
 
     fun describeDevice(device: UsbDevice?): String {
         if (device == null) return "未检测到 USB 打印机"
-        val name = device.productName ?: "Canon USB 打印机"
+        val name = runCatching { device.productName }.getOrNull() ?: "Canon USB 打印机"
         return "$name (VID:${device.vendorId} PID:${device.productId})"
     }
 
@@ -56,8 +63,9 @@ object UsbPrinterManager {
         prnFile: File,
         onProgress: (Int) -> Unit
     ): Result<Long> {
-        val um = context.getSystemService(Context.USB_SERVICE) as UsbManager
-        if (!um.hasPermission(device)) {
+        val um = context.getSystemService(Context.USB_SERVICE) as? UsbManager
+            ?: return Result.failure(IllegalStateException("USB 服务不可用"))
+        if (!hasPermission(context, device)) {
             return Result.failure(IllegalStateException("尚未获得 USB 权限"))
         }
 
@@ -79,7 +87,7 @@ object UsbPrinterManager {
         val intf = targetIntf ?: return Result.failure(IllegalStateException("未找到打印机 BULK OUT 端点"))
         val epOut = bulkOut ?: return Result.failure(IllegalStateException("未找到输出端点"))
 
-        val conn = um.openDevice(device)
+        val conn = runCatching { um.openDevice(device) }.getOrNull()
             ?: return Result.failure(IllegalStateException("无法打开 USB 打印机连接"))
 
         return try {
@@ -106,6 +114,8 @@ object UsbPrinterManager {
                 }
             }
             Result.success(sent)
+        } catch (e: Throwable) {
+            Result.failure(e)
         } finally {
             runCatching { conn.releaseInterface(intf) }
             runCatching { conn.close() }

@@ -23,6 +23,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -267,6 +268,8 @@ private fun DirectPrintRoot(
     // 打印队列 & USB 自动检测打印状态
     var queuedWaitPrint by remember { mutableStateOf(false) }
     var printingNow by remember { mutableStateOf(false) }
+    var retryTick by remember { mutableIntStateOf(0) }
+    var retryCount by remember { mutableIntStateOf(0) }
     var usbDevice by remember { mutableStateOf<UsbDevice?>(UsbPrinterManager.findPrinter(context)) }
     var usbPermGranted by remember { mutableStateOf(usbDevice?.let { UsbPrinterManager.hasPermission(context, it) } ?: false) }
     var requestedUsbForCurrent by remember { mutableStateOf(false) }
@@ -423,8 +426,21 @@ private fun DirectPrintRoot(
         previewBitmap = withContext(Dispatchers.IO) { renderDocBitmap(context, doc, previewPageIdx, forPrint = false) }
     }
 
-    // 核心：排队后插上佳能 iP2780 自动申请权限并开打
-    LaunchedEffect(queuedWaitPrint, usbDevice, usbPermGranted, printingNow) {
+    // 打印或断线自动重试期间保持屏幕常亮，防止息屏断 USB
+    DisposableEffect(queuedWaitPrint, printingNow) {
+        val act = context as? ComponentActivity
+        if (queuedWaitPrint || printingNow) {
+            act?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    // 核心：排队后插上佳能 iP2780 自动申请权限并开打；断线/驱动异常自动保留全部页码并无限重连重打
+    LaunchedEffect(queuedWaitPrint, usbDevice, usbPermGranted, printingNow, retryTick) {
         if (!queuedWaitPrint || printingNow) return@LaunchedEffect
         val dev = usbDevice ?: return@LaunchedEffect
         if (!usbPermGranted) {
@@ -444,13 +460,15 @@ private fun DirectPrintRoot(
         }
 
         printingNow = true
-        queuedWaitPrint = false
         val activeOpt = printOptions
+        val pagesDesc = pagesToPrint.joinToString(",") { "${it + 1}" }
         scope.launch {
+            var succeeded = false
             try {
                 for (copyNum in 1..activeOpt.copies) {
                     val copyTag = if (activeOpt.copies > 1) " [第${copyNum}/${activeOpt.copies}份]" else ""
                     for ((idx, pageIdx) in pagesToPrint.withIndex()) {
+                        if (!queuedWaitPrint) throw IllegalStateException("用户已手动取消")
                         printStatusMsg = "正在渲染第 ${pageIdx + 1} 面 (${idx + 1}/${pagesToPrint.size})$copyTag..."
                         val bmp = withContext(Dispatchers.IO) {
                             renderDocBitmap(context, doc, pageIdx, forPrint = true)
@@ -465,9 +483,12 @@ private fun DirectPrintRoot(
                             throw IllegalStateException("驱动生成打印指令失败 (ret=$bytesLen, ${GutenBridge.lastError()}, $driverProbeMsg)")
                         }
 
+                        // 发送前再确认一次打印机仍在线
+                        val liveDev = UsbPrinterManager.findPrinter(context)
+                            ?: throw IllegalStateException("USB 线已松动断开")
                         printStatusMsg = "正在发送到佳能 iP2780（第 ${pageIdx + 1} 面 · ${bytesLen / 1024} KB）$copyTag..."
                         val sendRes = withContext(Dispatchers.IO) {
-                            UsbPrinterManager.sendFileToPrinter(context, dev, outPrn) { pct ->
+                            UsbPrinterManager.sendFileToPrinter(context, liveDev, outPrn) { pct ->
                                 mainHandler.post {
                                     printStatusMsg = "发送第 ${pageIdx + 1} 面$copyTag... $pct%"
                                 }
@@ -476,12 +497,32 @@ private fun DirectPrintRoot(
                         sendRes.getOrThrow()
                     }
                 }
-                printStatusMsg = "✅ 打印指令已全部发送完成（共 ${pagesToPrint.size} 面 × ${activeOpt.copies} 份）！"
-                Toast.makeText(context, "打印已发送到佳能 iP2780", Toast.LENGTH_SHORT).show()
+                succeeded = true
+                queuedWaitPrint = false
+                retryCount = 0
+                printStatusMsg = "✅ 打印已全部完成（第 $pagesDesc 面 × ${activeOpt.copies} 份）！"
+                Toast.makeText(context, "打印已全部发送到佳能 iP2780", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
-                printStatusMsg = "❌ 打印失败：${e.message}"
+                if (!queuedWaitPrint) {
+                    printStatusMsg = "已取消打印"
+                } else {
+                    // 断线或任何异常都不放弃：保留全部页码，2秒后自动重连重打！
+                    retryCount += 1
+                    requestedUsbForCurrent = false
+                    printStatusMsg = "⚠️ 连接中断/异常(${e.message})，已保留第 $pagesDesc 面，正在等线接稳自动重打（第 ${retryCount} 次）..."
+                    delay(2000L)
+                    if (queuedWaitPrint) {
+                        val freshDev = UsbPrinterManager.findPrinter(context)
+                        usbDevice = freshDev
+                        usbPermGranted = freshDev?.let { UsbPrinterManager.hasPermission(context, it) } ?: false
+                        retryTick += 1
+                    }
+                }
             } finally {
                 printingNow = false
+                if (!succeeded && !queuedWaitPrint) {
+                    retryCount = 0
+                }
             }
         }
     }
@@ -1075,17 +1116,19 @@ private fun DirectPrintRoot(
             val copyDesc = if (printOptions.copies > 1) " · ${printOptions.copies}份" else ""
             Button(
                 onClick = {
-                    if (printingNow) return@Button
-                    if (queuedWaitPrint) {
+                    if (queuedWaitPrint || printingNow) {
                         queuedWaitPrint = false
-                        printStatusMsg = "已取消等待"
+                        retryCount = 0
+                        printStatusMsg = "已取消打印与自动重试"
                     } else if (selectedPages.isEmpty()) {
                         printStatusMsg = "请先勾选要打印的页码"
                     } else {
                         showOptionsPanel = false
+                        customPickerOpen = false
+                        retryCount = 0
                         queuedWaitPrint = true
                         printStatusMsg = if (usbDevice == null) {
-                            "⏳ 已排队（第 $selectedDesc 面$copyDesc），现在插上佳能 iP2780 就自动开始打印..."
+                            "⏳ 已排队（第 $selectedDesc 面$copyDesc），插上佳能 iP2780 自动开打（断线自动重打）..."
                         } else {
                             "准备打印第 $selectedDesc 面$copyDesc..."
                         }

@@ -26,49 +26,67 @@ typedef struct stp_image {
 
 typedef void (*stp_outfunc_t)(void *data, const char *buffer, size_t bytes);
 
+/* Gutenprint 5.2.8 C API (int page/dimension args on ARM64!) */
 typedef void (*fn_stp_init)(void);
 typedef int (*fn_stp_get_printer_count)(void);
 typedef const void *(*fn_stp_get_printer_by_driver)(const char *driver);
-typedef const void *(*fn_stp_get_printer_by_index)(int idx);
-typedef const char *(*fn_stp_printer_get_driver)(const void *printer);
+typedef const void *(*fn_stp_printer_get_defaults)(const void *printer);
 typedef void *(*fn_stp_vars_create)(void);
+typedef void *(*fn_stp_vars_create_copy)(const void *v);
 typedef void (*fn_stp_vars_destroy)(void *v);
 typedef void (*fn_stp_set_printer_defaults)(void *v, const void *printer, const char *ppd_file);
+typedef void (*fn_stp_merge_printvars)(void *user, const void *print);
 typedef void (*fn_stp_set_driver)(void *v, const char *driver);
 typedef void (*fn_stp_set_string_parameter)(void *v, const char *parameter, const char *value);
-typedef void (*fn_stp_set_page_width)(void *v, double value);
-typedef void (*fn_stp_set_page_height)(void *v, double value);
-typedef void (*fn_stp_set_left)(void *v, double value);
-typedef void (*fn_stp_set_top)(void *v, double value);
-typedef void (*fn_stp_set_width)(void *v, double value);
-typedef void (*fn_stp_set_height)(void *v, double value);
+typedef void (*fn_stp_clear_string_parameter)(void *v, const char *parameter);
+typedef const char *(*fn_stp_get_string_parameter)(const void *v, const char *parameter);
+typedef void (*fn_stp_set_page_width)(void *v, int value);
+typedef void (*fn_stp_set_page_height)(void *v, int value);
+typedef void (*fn_stp_set_left)(void *v, int value);
+typedef void (*fn_stp_set_top)(void *v, int value);
+typedef void (*fn_stp_set_width)(void *v, int value);
+typedef void (*fn_stp_set_height)(void *v, int value);
+typedef void (*fn_stp_get_media_size)(const void *v, int *width, int *height);
+typedef void (*fn_stp_get_imageable_area)(const void *v, int *left, int *right, int *bottom, int *top);
 typedef void (*fn_stp_set_outfunc)(void *v, stp_outfunc_t outfunc);
 typedef void (*fn_stp_set_outdata)(void *v, void *outdata);
+typedef void (*fn_stp_set_errfunc)(void *v, stp_outfunc_t errfunc);
+typedef void (*fn_stp_set_errdata)(void *v, void *errdata);
+typedef int (*fn_stp_verify)(void *v);
 typedef int (*fn_stp_start_job)(const void *v, stp_image_t *image);
 typedef int (*fn_stp_print)(const void *v, stp_image_t *image);
 typedef int (*fn_stp_end_job)(const void *v, stp_image_t *image);
 
 static void *g_lib = NULL;
 static int g_inited = 0;
+static char g_last_err[512] = "";
 
 static fn_stp_init p_stp_init = NULL;
 static fn_stp_get_printer_count p_stp_get_printer_count = NULL;
 static fn_stp_get_printer_by_driver p_stp_get_printer_by_driver = NULL;
-static fn_stp_get_printer_by_index p_stp_get_printer_by_index = NULL;
-static fn_stp_printer_get_driver p_stp_printer_get_driver = NULL;
+static fn_stp_printer_get_defaults p_stp_printer_get_defaults = NULL;
 static fn_stp_vars_create p_stp_vars_create = NULL;
+static fn_stp_vars_create_copy p_stp_vars_create_copy = NULL;
 static fn_stp_vars_destroy p_stp_vars_destroy = NULL;
 static fn_stp_set_printer_defaults p_stp_set_printer_defaults = NULL;
+static fn_stp_merge_printvars p_stp_merge_printvars = NULL;
 static fn_stp_set_driver p_stp_set_driver = NULL;
 static fn_stp_set_string_parameter p_stp_set_string_parameter = NULL;
+static fn_stp_clear_string_parameter p_stp_clear_string_parameter = NULL;
+static fn_stp_get_string_parameter p_stp_get_string_parameter = NULL;
 static fn_stp_set_page_width p_stp_set_page_width = NULL;
 static fn_stp_set_page_height p_stp_set_page_height = NULL;
 static fn_stp_set_left p_stp_set_left = NULL;
 static fn_stp_set_top p_stp_set_top = NULL;
 static fn_stp_set_width p_stp_set_width = NULL;
 static fn_stp_set_height p_stp_set_height = NULL;
+static fn_stp_get_media_size p_stp_get_media_size = NULL;
+static fn_stp_get_imageable_area p_stp_get_imageable_area = NULL;
 static fn_stp_set_outfunc p_stp_set_outfunc = NULL;
 static fn_stp_set_outdata p_stp_set_outdata = NULL;
+static fn_stp_set_errfunc p_stp_set_errfunc = NULL;
+static fn_stp_set_errdata p_stp_set_errdata = NULL;
+static fn_stp_verify p_stp_verify = NULL;
 static fn_stp_start_job p_stp_start_job = NULL;
 static fn_stp_print p_stp_print = NULL;
 static fn_stp_end_job p_stp_end_job = NULL;
@@ -78,7 +96,6 @@ static int ensure_loaded(const char *so_path, const char *data_path) {
     if (data_path && data_path[0]) {
         setenv("STP_DATA_PATH", data_path, 1);
         setenv("STP_MODULE_PATH", data_path, 1);
-        LOGI("Set STP_DATA_PATH=%s", data_path);
     }
     if (!g_lib && so_path && so_path[0]) {
         g_lib = dlopen(so_path, RTLD_NOW);
@@ -87,7 +104,7 @@ static int ensure_loaded(const char *so_path, const char *data_path) {
         g_lib = dlopen("libgutenprint.so", RTLD_NOW);
     }
     if (!g_lib) {
-        LOGE("dlopen failed: %s", dlerror());
+        snprintf(g_last_err, sizeof(g_last_err), "dlopen failed: %s", dlerror());
         return 0;
     }
 
@@ -97,27 +114,35 @@ static int ensure_loaded(const char *so_path, const char *data_path) {
         p_stp_get_printer_count = (fn_stp_get_printer_count)dlsym(g_lib, "stp_get_printer_count");
     }
     p_stp_get_printer_by_driver = (fn_stp_get_printer_by_driver)dlsym(g_lib, "stp_get_printer_by_driver");
-    p_stp_get_printer_by_index = (fn_stp_get_printer_by_index)dlsym(g_lib, "stp_get_printer_by_index");
-    p_stp_printer_get_driver = (fn_stp_printer_get_driver)dlsym(g_lib, "stp_printer_get_driver");
+    p_stp_printer_get_defaults = (fn_stp_printer_get_defaults)dlsym(g_lib, "stp_printer_get_defaults");
     p_stp_vars_create = (fn_stp_vars_create)dlsym(g_lib, "stp_vars_create");
+    p_stp_vars_create_copy = (fn_stp_vars_create_copy)dlsym(g_lib, "stp_vars_create_copy");
     p_stp_vars_destroy = (fn_stp_vars_destroy)dlsym(g_lib, "stp_vars_destroy");
     p_stp_set_printer_defaults = (fn_stp_set_printer_defaults)dlsym(g_lib, "stp_set_printer_defaults");
+    p_stp_merge_printvars = (fn_stp_merge_printvars)dlsym(g_lib, "stp_merge_printvars");
     p_stp_set_driver = (fn_stp_set_driver)dlsym(g_lib, "stp_set_driver");
     p_stp_set_string_parameter = (fn_stp_set_string_parameter)dlsym(g_lib, "stp_set_string_parameter");
+    p_stp_clear_string_parameter = (fn_stp_clear_string_parameter)dlsym(g_lib, "stp_clear_string_parameter");
+    p_stp_get_string_parameter = (fn_stp_get_string_parameter)dlsym(g_lib, "stp_get_string_parameter");
     p_stp_set_page_width = (fn_stp_set_page_width)dlsym(g_lib, "stp_set_page_width");
     p_stp_set_page_height = (fn_stp_set_page_height)dlsym(g_lib, "stp_set_page_height");
     p_stp_set_left = (fn_stp_set_left)dlsym(g_lib, "stp_set_left");
     p_stp_set_top = (fn_stp_set_top)dlsym(g_lib, "stp_set_top");
     p_stp_set_width = (fn_stp_set_width)dlsym(g_lib, "stp_set_width");
     p_stp_set_height = (fn_stp_set_height)dlsym(g_lib, "stp_set_height");
+    p_stp_get_media_size = (fn_stp_get_media_size)dlsym(g_lib, "stp_get_media_size");
+    p_stp_get_imageable_area = (fn_stp_get_imageable_area)dlsym(g_lib, "stp_get_imageable_area");
     p_stp_set_outfunc = (fn_stp_set_outfunc)dlsym(g_lib, "stp_set_outfunc");
     p_stp_set_outdata = (fn_stp_set_outdata)dlsym(g_lib, "stp_set_outdata");
+    p_stp_set_errfunc = (fn_stp_set_errfunc)dlsym(g_lib, "stp_set_errfunc");
+    p_stp_set_errdata = (fn_stp_set_errdata)dlsym(g_lib, "stp_set_errdata");
+    p_stp_verify = (fn_stp_verify)dlsym(g_lib, "stp_verify");
     p_stp_start_job = (fn_stp_start_job)dlsym(g_lib, "stp_start_job");
     p_stp_print = (fn_stp_print)dlsym(g_lib, "stp_print");
     p_stp_end_job = (fn_stp_end_job)dlsym(g_lib, "stp_end_job");
 
     if (!p_stp_init || !p_stp_vars_create || !p_stp_print || !p_stp_set_outfunc) {
-        LOGE("Missing core stp_* symbols");
+        snprintf(g_last_err, sizeof(g_last_err), "Missing core stp_* symbols");
         return 0;
     }
     p_stp_init();
@@ -157,6 +182,45 @@ static void file_outfunc(void *data, const char *buffer, size_t bytes) {
     }
 }
 
+typedef struct {
+    char buf[512];
+    size_t len;
+} err_out_t;
+
+static void err_outfunc(void *data, const char *buffer, size_t bytes) {
+    err_out_t *eo = (err_out_t *)data;
+    if (!eo || !buffer || bytes == 0) return;
+    size_t avail = sizeof(eo->buf) - 1 - eo->len;
+    size_t n = bytes < avail ? bytes : avail;
+    if (n > 0) {
+        memcpy(eo->buf + eo->len, buffer, n);
+        eo->len += n;
+        eo->buf[eo->len] = '\0';
+    }
+}
+
+/* Safely set an optional Gutenprint string parameter: revert if stp_verify rejects it */
+static void try_set_param(void *v, const char *key, const char *val) {
+    if (!p_stp_set_string_parameter || !val || !val[0]) return;
+    char prev[128] = "";
+    int had_prev = 0;
+    if (p_stp_get_string_parameter) {
+        const char *old = p_stp_get_string_parameter(v, key);
+        if (old && old[0]) {
+            snprintf(prev, sizeof(prev), "%s", old);
+            had_prev = 1;
+        }
+    }
+    p_stp_set_string_parameter(v, key, val);
+    if (p_stp_verify && !p_stp_verify(v)) {
+        if (had_prev) {
+            p_stp_set_string_parameter(v, key, prev);
+        } else if (p_stp_clear_string_parameter) {
+            p_stp_clear_string_parameter(v, key);
+        }
+    }
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_pockethub_print_GutenBridge_nativeProbe(JNIEnv *env, jclass clazz, jstring soPath, jstring dataPath) {
     (void)clazz;
@@ -173,6 +237,12 @@ Java_com_pockethub_print_GutenBridge_nativeProbe(JNIEnv *env, jclass clazz, jstr
     char buf[256];
     snprintf(buf, sizeof(buf), "OK|printers=%d|ip2700=%s", count, ip2700 ? "FOUND" : "NONE");
     return (*env)->NewStringUTF(env, buf);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_pockethub_print_GutenBridge_nativeGetLastError(JNIEnv *env, jclass clazz) {
+    (void)clazz;
+    return (*env)->NewStringUTF(env, g_last_err);
 }
 
 JNIEXPORT jlong JNICALL
@@ -195,6 +265,7 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
     jstring outFilePath
 ) {
     (void)clazz;
+    g_last_err[0] = '\0';
     const char *so_p = soPath ? (*env)->GetStringUTFChars(env, soPath, NULL) : NULL;
     const char *data_p = dataPath ? (*env)->GetStringUTFChars(env, dataPath, NULL) : NULL;
     int ok = ensure_loaded(so_p, data_p);
@@ -214,32 +285,69 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
     long result = -2L;
     FILE *fp = fopen(out_p, "wb");
     if (fp && rgb) {
-        void *v = p_stp_vars_create();
         const void *printer = p_stp_get_printer_by_driver ? p_stp_get_printer_by_driver(drv) : NULL;
-        if (printer && p_stp_set_printer_defaults) {
-            p_stp_set_printer_defaults(v, printer, NULL);
-        } else if (p_stp_set_driver) {
-            p_stp_set_driver(v, drv);
+        void *v = NULL;
+        if (printer && p_stp_printer_get_defaults && p_stp_vars_create_copy) {
+            const void *defs = p_stp_printer_get_defaults(printer);
+            if (defs) v = p_stp_vars_create_copy(defs);
+        }
+        if (!v) {
+            v = p_stp_vars_create();
+            if (printer && p_stp_set_printer_defaults) {
+                p_stp_set_printer_defaults(v, printer, NULL);
+            } else if (p_stp_set_driver) {
+                p_stp_set_driver(v, drv);
+            }
         }
 
+        err_out_t eo;
+        memset(&eo, 0, sizeof(eo));
+        if (p_stp_set_errfunc) p_stp_set_errfunc(v, err_outfunc);
+        if (p_stp_set_errdata) p_stp_set_errdata(v, &eo);
+
+        /* Set guaranteed core image parameters */
         if (p_stp_set_string_parameter) {
-            p_stp_set_string_parameter(v, "PageSize", ps && ps[0] ? ps : "A4");
-            p_stp_set_string_parameter(v, "InputSlot", slot && slot[0] ? slot : "Standard");
-            p_stp_set_string_parameter(v, "MediaType", mtype && mtype[0] ? mtype : "Plain");
-            p_stp_set_string_parameter(v, "Quality", qual && qual[0] ? qual : "Standard");
-            p_stp_set_string_parameter(v, "ColorCorrection", "Default");
             p_stp_set_string_parameter(v, "ChannelBitDepth", "8");
             p_stp_set_string_parameter(v, "InputImageType", "RGB");
-            p_stp_set_string_parameter(v, "PrintingMode", pm && pm[0] ? pm : "BW");
+            p_stp_set_string_parameter(v, "PageSize", ps && ps[0] ? ps : "A4");
         }
-        double pw = pagePtW > 50.0 ? pagePtW : 595.0;
-        double ph = pagePtH > 50.0 ? pagePtH : 842.0;
+
+        /* Query exact media size & imageable area from Gutenprint 5.2.8 (int points!) */
+        int pw = (int)(pagePtW > 50.0 ? pagePtW : 595.0);
+        int ph = (int)(pagePtH > 50.0 ? pagePtH : 842.0);
+        if (p_stp_get_media_size) {
+            int mw = 0, mh = 0;
+            p_stp_get_media_size(v, &mw, &mh);
+            if (mw > 50 && mh > 50) {
+                pw = mw;
+                ph = mh;
+            }
+        }
+        int left = 10, right = pw - 10, bottom = ph - 10, top = 10;
+        if (p_stp_get_imageable_area) {
+            int il = 0, ir = 0, ib = 0, it = 0;
+            p_stp_get_imageable_area(v, &il, &ir, &ib, &it);
+            if (ir > il && ib > it) {
+                left = il;
+                right = ir;
+                bottom = ib;
+                top = it;
+            }
+        }
         if (p_stp_set_page_width) p_stp_set_page_width(v, pw);
         if (p_stp_set_page_height) p_stp_set_page_height(v, ph);
-        if (p_stp_set_left) p_stp_set_left(v, 10.0);
-        if (p_stp_set_top) p_stp_set_top(v, 10.0);
-        if (p_stp_set_width) p_stp_set_width(v, pw - 20.0);
-        if (p_stp_set_height) p_stp_set_height(v, ph - 20.0);
+        if (p_stp_set_left) p_stp_set_left(v, left);
+        if (p_stp_set_top) p_stp_set_top(v, top);
+        if (p_stp_set_width) p_stp_set_width(v, right - left);
+        if (p_stp_set_height) p_stp_set_height(v, bottom - top);
+
+        /* Safely apply optional modes: auto-revert if Canon iP2700 doesn't accept a value */
+        try_set_param(v, "PrintingMode", pm);
+        try_set_param(v, "MediaType", mtype);
+        try_set_param(v, "Quality", qual);
+        (void)slot;
+
+        int verified = p_stp_verify ? p_stp_verify(v) : 1;
 
         file_out_t fo = { fp, 0L };
         p_stp_set_outfunc(v, file_outfunc);
@@ -260,7 +368,14 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
         int st1 = p_stp_start_job ? p_stp_start_job(v, &img) : 1;
         int st2 = p_stp_print(v, &img);
         int st3 = p_stp_end_job ? p_stp_end_job(v, &img) : 1;
-        LOGI("Gutenprint job: start=%d print=%d end=%d bytes=%ld", st1, st2, st3, fo.total_bytes);
+        LOGI("Gutenprint job: verify=%d start=%d print=%d end=%d pw=%d ph=%d bytes=%ld err=%s",
+             verified, st1, st2, st3, pw, ph, fo.total_bytes, eo.buf);
+
+        if (fo.total_bytes <= 0) {
+            snprintf(g_last_err, sizeof(g_last_err),
+                     "v=%d s=%d p=%d e=%d %dx%d %s",
+                     verified, st1, st2, st3, pw, ph, eo.buf);
+        }
 
         result = fo.total_bytes;
         if (p_stp_vars_destroy) p_stp_vars_destroy(v);
