@@ -483,32 +483,6 @@ private fun HomeSelectorScreen(
             }
         }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(p.card)
-                .border(1.dp, p.cyan.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
-                .clickable {
-                    context.startActivity(Intent(context, GeminiGeckoActivity::class.java))
-                }
-                .padding(14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Gemini 官方版 (内置火狐内核)", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.cyan)
-                Text(
-                    text = "纯精简内核无广告 · 登录谷歌 Pro 账号直用 Neon",
-                    fontSize = 12.sp,
-                    color = p.textSub,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Text("进入 →", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.cyan)
-        }
-
         ModeCard(
             p = p,
             badge = "模式一",
