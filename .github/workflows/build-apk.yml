@@ -1,4 +1,4 @@
-name: Build PocketHub & MonitorApp APKs
+name: Build PocketHub, MonitorApp & DirectPrint APKs
 
 on:
   push:
@@ -26,8 +26,8 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build Both APKs (PocketHub + MonitorApp)
-        run: gradle :app:assembleDebug :camapp:assembleDebug --stacktrace
+      - name: Build All APKs (PocketHub + MonitorApp + DirectPrint)
+        run: gradle :app:assembleDebug :camapp:assembleDebug :printapp:assembleDebug --stacktrace
 
       - name: Prepare Release Assets & version.json
         run: |
@@ -35,8 +35,11 @@ jobs:
           VER_NAME=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           CAM_CODE=$(grep -E 'versionCode\s*=' camapp/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
           CAM_NAME=$(grep -E 'versionName\s*=' camapp/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          PRINT_CODE=$(grep -E 'versionCode\s*=' printapp/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
+          PRINT_NAME=$(grep -E 'versionName\s*=' printapp/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           cp app/build/outputs/apk/debug/app-debug.apk PocketHub.apk
           cp camapp/build/outputs/apk/debug/camapp-debug.apk MonitorApp.apk
+          cp printapp/build/outputs/apk/debug/printapp-debug.apk DirectPrint.apk
           cat <<EOF > version.json
           {
             "versionCode": ${VER_CODE},
@@ -45,7 +48,10 @@ jobs:
             "camVersionCode": ${CAM_CODE},
             "camVersionName": "${CAM_NAME}",
             "camApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/MonitorApp.apk",
-            "notes": "极客中枢 v${VER_NAME} + 监控软件 v${CAM_NAME} (全屏广角行车记录仪)"
+            "printVersionCode": ${PRINT_CODE},
+            "printVersionName": "${PRINT_NAME}",
+            "printApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/DirectPrint.apk",
+            "notes": "极客中枢 v${VER_NAME} + 监控软件 v${CAM_NAME} + 极速直打 v${PRINT_NAME}"
           }
           EOF
           cat version.json
@@ -53,19 +59,21 @@ jobs:
       - name: Upload APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: PocketHub-And-MonitorApp-APKs
+          name: PocketHub-MonitorApp-DirectPrint-APKs
           path: |
             PocketHub.apk
             MonitorApp.apk
+            DirectPrint.apk
 
       - name: Publish Latest Release for In-App OTA
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: PocketHub Latest
-          body: "极客中枢 PocketHub + 独立监控软件（行车记录仪 & 24h 监控）自动构建最新版本。"
+          body: "极客中枢 PocketHub + 独立监控软件 + 极速直打（Canon iP2780 USB 直打）自动构建最新版本。"
           make_latest: true
           files: |
             PocketHub.apk
             MonitorApp.apk
+            DirectPrint.apk
             version.json
