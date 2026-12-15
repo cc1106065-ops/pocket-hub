@@ -193,7 +193,7 @@ private fun loadSavedOptions(prefs: SharedPreferences): PrintOptions {
         mediaType = readEnum("opt_media", MediaTypeOption.entries.toTypedArray(), MediaTypeOption.PLAIN),
         scaleMode = readEnum("opt_scale", ScaleModeOption.entries.toTypedArray(), ScaleModeOption.FIT),
         orientation = readEnum("opt_orient", OrientationOption.entries.toTypedArray(), OrientationOption.AUTO),
-        copies = prefs.getInt("opt_copies", 1).coerceIn(1, 20)
+        copies = 1
     )
 }
 
@@ -202,12 +202,10 @@ private fun saveOptions(prefs: SharedPreferences, opt: PrintOptions) {
         .putString("opt_paper", opt.paperSize.name)
         .putString("opt_color", opt.colorMode.name)
         .putString("opt_quality", opt.quality.name)
-        .putString("opt_tray", opt.tray.name)
         .putString("opt_media", opt.mediaType.name)
         .putString("opt_scale", opt.scaleMode.name)
         .putString("opt_orient", opt.orientation.name)
-        .putInt("opt_copies", opt.copies)
-        .apply()
+        .commit()
 }
 
 @Composable
@@ -383,6 +381,9 @@ private fun DirectPrintRoot(
         totalPages = count.coerceAtLeast(1)
         pagePickMode = "ALL"
         selectedPages = (0 until totalPages).toSet()
+        if (printOptions.copies != 1) {
+            printOptions = printOptions.copy(copies = 1)
+        }
         previewBitmap = withContext(Dispatchers.IO) { renderDocBitmap(context, doc, 0, forPrint = false) }
     }
 
@@ -913,6 +914,12 @@ private fun DirectPrintRoot(
                         .padding(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    Text(
+                        "以下 6 项更改后自动保存为下次默认（份数与单/双页每次重置）",
+                        fontSize = 10.sp,
+                        color = pal.green,
+                        fontWeight = FontWeight.SemiBold
+                    )
                     OptionChipRow(
                         title = "色彩模式",
                         items = ColorModeOption.entries,
