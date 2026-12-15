@@ -33,6 +33,8 @@ jobs:
         run: |
           VER_CODE=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
           VER_NAME=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          CAM_CODE=$(grep -E 'versionCode\s*=' camapp/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
+          CAM_NAME=$(grep -E 'versionName\s*=' camapp/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           cp app/build/outputs/apk/debug/app-debug.apk PocketHub.apk
           cp camapp/build/outputs/apk/debug/camapp-debug.apk MonitorApp.apk
           cat <<EOF > version.json
@@ -40,8 +42,10 @@ jobs:
             "versionCode": ${VER_CODE},
             "versionName": "${VER_NAME}",
             "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/PocketHub.apk",
+            "camVersionCode": ${CAM_CODE},
+            "camVersionName": "${CAM_NAME}",
             "camApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/MonitorApp.apk",
-            "notes": "极客中枢 PocketHub v${VER_NAME} (Build ${VER_CODE}) + 独立监控软件 MonitorApp v1.0.0"
+            "notes": "极客中枢 v${VER_NAME} + 监控软件 v${CAM_NAME} (全屏广角行车记录仪)"
           }
           EOF
           cat version.json

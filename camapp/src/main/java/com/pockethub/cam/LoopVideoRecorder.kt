@@ -15,18 +15,44 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+enum class CamResolution(val label: String, val targetW: Int, val targetH: Int, val base30FpsBitrateBps: Int) {
+    P360("360P", 480, 360, 260_000),
+    P480("480P", 640, 480, 500_000),
+    P720("720P", 960, 720, 1_100_000),
+    P1080("1080P", 1440, 1080, 2_000_000);
+
+    fun bitrateForFps(fps: Int): Int {
+        val mult = when (fps) {
+            15 -> 0.58
+            30 -> 1.00
+            45 -> 1.35
+            60 -> 1.65
+            else -> (fps.coerceIn(8, 60) / 30.0)
+        }
+        return (base30FpsBitrateBps * mult).toInt().coerceAtLeast(140_000)
+    }
+
+    fun estimatedMbPerHour(fps: Int, withAudio: Boolean): Int {
+        val totalBps = bitrateForFps(fps) + if (withAudio) 32_000 else 0
+        return ((totalBps / 8.0) * 3600.0 / (1024.0 * 1024.0)).toInt().coerceAtLeast(10)
+    }
+}
+
 data class CamRecordPreset(
     val id: Int,
     val label: String,
-    val shortDesc: String,
-    val bitrateBps: Int,
-    val targetFps: Int
+    val res: CamResolution,
+    val fps: Int
 ) {
+    val bitrateBps: Int get() = res.bitrateForFps(fps)
+    val targetFps: Int get() = fps
+    val shortDesc: String get() = "${res.label}·${fps}帧 · 约${res.estimatedMbPerHour(fps, true)}MB/时"
+
     companion object {
         val ALL = listOf(
-            CamRecordPreset(0, "超省空间(一周)", "约75MB/时 · 7天约12GB", 160_000, 8),
-            CamRecordPreset(1, "省空间(默认)", "约150MB/时 · 1天约3.6GB", 350_000, 12),
-            CamRecordPreset(2, "高清 720P", "约350MB/时 · 1天约8.4GB", 800_000, 15)
+            CamRecordPreset(0, "超省空间(360P·15帧)", CamResolution.P360, 15),
+            CamRecordPreset(1, "省空间(480P·30帧)", CamResolution.P480, 30),
+            CamRecordPreset(2, "高清(720P·30帧)", CamResolution.P720, 30)
         )
         fun byId(id: Int): CamRecordPreset = ALL.firstOrNull { it.id == id } ?: ALL[1]
     }
@@ -80,6 +106,9 @@ class LoopVideoRecorder(private val context: Context) {
     @Volatile private var segmentMinutes = 60
     @Volatile private var retentionDays = 1
     @Volatile private var preset = CamRecordPreset.ALL[1]
+    @Volatile private var customBitrateBps = 500_000
+    @Volatile private var customTargetFps = 30
+    @Volatile private var customQualityLabel = "480P · 30帧"
     @Volatile private var recordAudio = false
     @Volatile private var dashcamMode = false
     @Volatile private var currentSegmentLocked = false
@@ -123,10 +152,12 @@ class LoopVideoRecorder(private val context: Context) {
         }
     }
 
-    fun updateConfig(segmentMin: Int, retainDays: Int, presetId: Int) {
+    fun updateConfig(segmentMin: Int, retainDays: Int, res: CamResolution, fps: Int) {
         segmentMinutes = segmentMin.coerceIn(1, 180)
         retentionDays = retainDays.coerceIn(1, 30)
-        preset = CamRecordPreset.byId(presetId)
+        customTargetFps = fps.coerceIn(8, 60)
+        customBitrateBps = res.bitrateForFps(customTargetFps)
+        customQualityLabel = "${res.label} · ${customTargetFps}帧"
     }
 
     fun start(
@@ -135,11 +166,12 @@ class LoopVideoRecorder(private val context: Context) {
         orientationDeg: Int,
         segmentMin: Int,
         retainDays: Int,
-        presetId: Int,
+        res: CamResolution,
+        fps: Int,
         withAudio: Boolean,
         isDashcam: Boolean
     ) {
-        updateConfig(segmentMin, retainDays, presetId)
+        updateConfig(segmentMin, retainDays, res, fps)
         width = frameWidth
         height = frameHeight
         orientationHint = orientationDeg
@@ -179,7 +211,7 @@ class LoopVideoRecorder(private val context: Context) {
 
     fun feedNv21(nv21: ByteArray, nowMs: Long) {
         if (!active.get()) return
-        val minIntervalMs = (1000L / preset.targetFps.coerceAtLeast(1)).coerceAtLeast(33L)
+        val minIntervalMs = (1000L / customTargetFps.coerceAtLeast(1)).coerceAtLeast(33L)
         val prev = lastFrameAcceptedMs.get()
         if (nowMs - prev < minIntervalMs) return
         if (!frameBusy.compareAndSet(false, true)) return
@@ -342,7 +374,7 @@ class LoopVideoRecorder(private val context: Context) {
             elapsedSec = elapsed,
             segmentMinutes = segmentMinutes,
             retentionDays = retentionDays,
-            presetLabel = preset.label,
+            presetLabel = customQualityLabel,
             totalCount = recs.size,
             lockedCount = lockedCount,
             totalBytes = totalBytes,
@@ -392,8 +424,8 @@ class LoopVideoRecorder(private val context: Context) {
 
                 val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
                 fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
-                fmt.setInteger(MediaFormat.KEY_BIT_RATE, preset.bitrateBps)
-                fmt.setInteger(MediaFormat.KEY_FRAME_RATE, preset.targetFps)
+                fmt.setInteger(MediaFormat.KEY_BIT_RATE, customBitrateBps)
+                fmt.setInteger(MediaFormat.KEY_FRAME_RATE, customTargetFps)
                 fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
 
                 val vEnc = if (codecName != null) {
