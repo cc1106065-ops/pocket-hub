@@ -1,9 +1,12 @@
 package com.pockethub.print
 
+import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
@@ -14,32 +17,49 @@ import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -54,24 +74,121 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+data class RecentDocItem(
+    val name: String,
+    val path: String,
+    val uri: Uri,
+    val sizeBytes: Long,
+    val modifiedMs: Long,
+    val ext: String
+) {
+    val isPdf: Boolean get() = ext == "pdf"
+}
+
+private data class AppPalette(
+    val isDark: Boolean,
+    val bg: Color,
+    val card: Color,
+    val cardInner: Color,
+    val previewBg: Color,
+    val border: Color,
+    val accent: Color,
+    val green: Color,
+    val amber: Color,
+    val red: Color,
+    val textMain: Color,
+    val textSub: Color,
+    val onAccent: Color
+)
+
+private fun paletteFor(isDark: Boolean): AppPalette = if (isDark) {
+    AppPalette(
+        isDark = true,
+        bg = Color(0xFF0A0F1A),
+        card = Color(0xFF111B2E),
+        cardInner = Color(0xFF18253D),
+        previewBg = Color(0xFF1E293B),
+        border = Color(0xFF26354F),
+        accent = Color(0xFF38BDF8),
+        green = Color(0xFF10B981),
+        amber = Color(0xFFF59E0B),
+        red = Color(0xFFEF4444),
+        textMain = Color(0xFFF1F5F9),
+        textSub = Color(0xFF94A3B8),
+        onAccent = Color.Black
+    )
+} else {
+    AppPalette(
+        isDark = false,
+        bg = Color(0xFFF1F5F9),
+        card = Color(0xFFFFFFFF),
+        cardInner = Color(0xFFE2E8F0),
+        previewBg = Color(0xFFCBD5E1),
+        border = Color(0xFFCBD5E1),
+        accent = Color(0xFF0284C7),
+        green = Color(0xFF059669),
+        amber = Color(0xFFD97706),
+        red = Color(0xFFDC2626),
+        textMain = Color(0xFF0F172A),
+        textSub = Color(0xFF475569),
+        onAccent = Color.White
+    )
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AutoUpdater.startBackgroundLoop(applicationContext)
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val f = File(filesDir, "last_crash.txt")
+                f.writeText("${throwable::class.java.simpleName}: ${throwable.message}\n" +
+                    throwable.stackTrace.take(8).joinToString("\n"))
+            }
+            prevHandler?.uncaughtException(thread, throwable)
+        }
         setContent {
-            MaterialTheme(colorScheme = lightColorScheme()) {
-                Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFFF1F5F9)) {
-                    PrintAppHome()
+            val prefs = remember { getSharedPreferences("direct_print_prefs", Context.MODE_PRIVATE) }
+            var isDarkMode by remember { mutableStateOf(prefs.getBoolean("dark_mode", false)) }
+            val pal = paletteFor(isDarkMode)
+
+            MaterialTheme(
+                colorScheme = if (isDarkMode) {
+                    darkColorScheme(primary = pal.accent, background = pal.bg, surface = pal.card)
+                } else {
+                    lightColorScheme(primary = pal.accent, background = pal.bg, surface = pal.card)
+                }
+            ) {
+                Surface(modifier = Modifier.fillMaxSize(), color = pal.bg) {
+                    DirectPrintRoot(
+                        prefs = prefs,
+                        pal = pal,
+                        onToggleTheme = {
+                            isDarkMode = !isDarkMode
+                            prefs.edit().putBoolean("dark_mode", isDarkMode).apply()
+                        }
+                    )
                 }
             }
         }
@@ -84,51 +201,120 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun loadSavedOptions(prefs: SharedPreferences): PrintOptions {
+    fun <T : Enum<T>> readEnum(key: String, values: Array<T>, def: T): T {
+        val name = prefs.getString(key, null) ?: return def
+        return values.firstOrNull { it.name == name } ?: def
+    }
+    return PrintOptions(
+        paperSize = readEnum("opt_paper", PaperSizeOption.entries.toTypedArray(), PaperSizeOption.A4),
+        colorMode = readEnum("opt_color", ColorModeOption.entries.toTypedArray(), ColorModeOption.BW),
+        quality = readEnum("opt_quality", QualityOption.entries.toTypedArray(), QualityOption.NORMAL),
+        tray = readEnum("opt_tray", TrayOption.entries.toTypedArray(), TrayOption.DEFAULT_TRAY),
+        mediaType = readEnum("opt_media", MediaTypeOption.entries.toTypedArray(), MediaTypeOption.PLAIN),
+        scaleMode = readEnum("opt_scale", ScaleModeOption.entries.toTypedArray(), ScaleModeOption.FIT),
+        orientation = readEnum("opt_orient", OrientationOption.entries.toTypedArray(), OrientationOption.AUTO),
+        copies = 1
+    )
+}
+
+private fun saveOptions(prefs: SharedPreferences, opt: PrintOptions) {
+    prefs.edit()
+        .putString("opt_paper", opt.paperSize.name)
+        .putString("opt_color", opt.colorMode.name)
+        .putString("opt_quality", opt.quality.name)
+        .putString("opt_media", opt.mediaType.name)
+        .putString("opt_scale", opt.scaleMode.name)
+        .putString("opt_orient", opt.orientation.name)
+        .commit()
+}
+
 @Composable
-private fun PrintAppHome() {
+private fun DirectPrintRoot(
+    prefs: SharedPreferences,
+    pal: AppPalette,
+    onToggleTheme: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    var lastCrashLog by remember {
+        mutableStateOf(
+            runCatching {
+                val f = File(context.filesDir, "last_crash.txt")
+                if (f.exists()) f.readText().take(360) else ""
+            }.getOrDefault("")
+        )
+    }
 
+    var hasStoragePerm by remember { mutableStateOf(checkStoragePermission(context)) }
+    var recentDocs by remember { mutableStateOf<List<RecentDocItem>>(emptyList()) }
+    var scanning by remember { mutableStateOf(false) }
+
+    // 选中的文档 & 预览状态（null = 最近文档列表；非null = 直接进打印预览）
+    var selectedDoc by remember { mutableStateOf<RecentDocItem?>(null) }
+    var totalPages by remember { mutableIntStateOf(1) }
+    var previewPageIdx by remember { mutableIntStateOf(0) }
+    var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var selectedPages by remember { mutableStateOf<Set<Int>>(setOf(0)) }
+
+    // 完整打印模式/选项（自动持久化）
+    var printOptions by remember { mutableStateOf(loadSavedOptions(prefs)) }
+    var showOptionsPanel by remember { mutableStateOf(false) }
+    var pagePickMode by remember { mutableStateOf("ALL") }
+    var customPickerOpen by remember { mutableStateOf(false) }
+    var customPageInput by remember { mutableStateOf("") }
+
+    fun updateOptions(newOpt: PrintOptions) {
+        printOptions = newOpt
+        saveOptions(prefs, newOpt)
+    }
+
+    // 打印队列 & USB 自动检测打印状态
+    var queuedWaitPrint by remember { mutableStateOf(false) }
+    var printingNow by remember { mutableStateOf(false) }
+    var retryTick by remember { mutableIntStateOf(0) }
+    var retryCount by remember { mutableIntStateOf(0) }
     var usbDevice by remember { mutableStateOf<UsbDevice?>(UsbPrinterManager.findPrinter(context)) }
-    var usbPerm by remember { mutableStateOf(usbDevice?.let { UsbPrinterManager.hasPermission(context, it) } ?: false) }
-    var driverInfo by remember { mutableStateOf("正在初始化驱动...") }
-    var selectedMode by remember { mutableIntStateOf(0) }
-    var printing by remember { mutableStateOf(false) }
-    var statusLog by remember { mutableStateOf("准备就绪：插上佳能 iP2780 后直接点「打印测试页」") }
+    var usbPermGranted by remember { mutableStateOf(usbDevice?.let { UsbPrinterManager.hasPermission(context, it) } ?: false) }
+    var requestedUsbForCurrent by remember { mutableStateOf(false) }
+    var printStatusMsg by remember { mutableStateOf("") }
+    var driverProbeMsg by remember { mutableStateOf("") }
+    var updateBannerMsg by remember { mutableStateOf(AutoUpdater.bannerMessage) }
+    var updateChecking by remember { mutableStateOf(AutoUpdater.isCheckingOrUpdating) }
 
-    var updateMsg by remember { mutableStateOf(AutoUpdater.bannerMessage) }
-    var updateBusy by remember { mutableStateOf(AutoUpdater.isCheckingOrUpdating) }
-
-    LaunchedEffect(printing) {
-        AutoUpdater.isPrintingActive = printing
+    val legacyPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        hasStoragePerm = granted || checkStoragePermission(context)
     }
 
-    DisposableEffect(Unit) {
-        val sync = {
-            updateMsg = AutoUpdater.bannerMessage
-            updateBusy = AutoUpdater.isCheckingOrUpdating
-        }
-        AutoUpdater.onStateChanged = sync
-        sync()
-        onDispose {
-            if (AutoUpdater.onStateChanged === sync) AutoUpdater.onStateChanged = null
+    val filePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            selectedDoc = buildDocFromUri(context, uri)
+            queuedWaitPrint = false
+            printStatusMsg = ""
+            showOptionsPanel = false
         }
     }
 
-    DisposableEffect(printing) {
-        val act = context as? ComponentActivity
-        if (printing) act?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        else act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        onDispose { act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
-    }
-
+    // 监听 USB 插拔与授权广播
     DisposableEffect(Unit) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context, intent: Intent) {
-                val dev = UsbPrinterManager.findPrinter(ctx)
-                usbDevice = dev
-                usbPerm = dev?.let { UsbPrinterManager.hasPermission(ctx, it) } ?: false
+                when (intent.action) {
+                    UsbManager.ACTION_USB_DEVICE_ATTACHED,
+                    UsbManager.ACTION_USB_DEVICE_DETACHED,
+                    UsbPrinterManager.ACTION_USB_PERMISSION -> {
+                        val dev = UsbPrinterManager.findPrinter(ctx)
+                        usbDevice = dev
+                        usbPermGranted = dev?.let { UsbPrinterManager.hasPermission(ctx, it) } ?: false
+                        if (intent.action == UsbManager.ACTION_USB_DEVICE_DETACHED) {
+                            requestedUsbForCurrent = false
+                        }
+                    }
+                }
             }
         }
         val filter = IntentFilter().apply {
@@ -144,264 +330,1117 @@ private fun PrintAppHome() {
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
 
+    // 系统返回手势逐级返回：先收起选项面板 -> 再退回最近文档列表
+    BackHandler(enabled = showOptionsPanel || customPickerOpen || selectedDoc != null) {
+        if (showOptionsPanel) {
+            showOptionsPanel = false
+        } else if (customPickerOpen) {
+            customPickerOpen = false
+        } else if (selectedDoc != null) {
+            queuedWaitPrint = false
+            selectedDoc = null
+        }
+    }
+
+    // 启动即扫描最近文档 & 检测驱动
+    LaunchedEffect(hasStoragePerm) {
+        driverProbeMsg = withContext(Dispatchers.IO) { GutenBridge.probe(context) }
+        if (hasStoragePerm) {
+            if (recentDocs.isEmpty()) scanning = true
+            val firstList = withContext(Dispatchers.IO) { scanRecentDocumentsOnly() }
+            if (firstList != recentDocs) recentDocs = firstList
+            scanning = false
+        }
+    }
+
+    // 每 2 秒静默实时刷新最近文档（不闪烁、不清空列表）
+    LaunchedEffect(hasStoragePerm, selectedDoc) {
+        if (!hasStoragePerm || selectedDoc != null) return@LaunchedEffect
+        while (true) {
+            delay(2000L)
+            val latest = withContext(Dispatchers.IO) { scanRecentDocumentsOnly() }
+            if (latest != recentDocs) {
+                recentDocs = latest
+            }
+        }
+    }
+
+    // 定时轮询 USB 状态
     LaunchedEffect(Unit) {
-        driverInfo = withContext(Dispatchers.IO) { GutenBridge.probe(context) }
         while (true) {
             val dev = UsbPrinterManager.findPrinter(context)
             usbDevice = dev
-            usbPerm = dev?.let { UsbPrinterManager.hasPermission(context, it) } ?: false
+            usbPermGranted = dev?.let { UsbPrinterManager.hasPermission(context, it) } ?: false
+            if (dev == null) requestedUsbForCurrent = false
             delay(1000L)
         }
     }
 
-    fun printBitmapNow(label: String, bmpProvider: suspend () -> Bitmap?) {
-        if (printing) return
-        val dev = UsbPrinterManager.findPrinter(context)
-        if (dev == null) {
-            statusLog = "未检测到 USB 打印机，请检查数据线是否插紧"
-            return
+    // 同步打印状态到后台更新器，避免正在发打印指令时中断
+    LaunchedEffect(printingNow) {
+        AutoUpdater.isPrintingActive = printingNow
+    }
+
+    // 绑定进程级常驻后台更新器（每 5 秒无限后台检测，切页/切后台不停止）
+    DisposableEffect(Unit) {
+        AutoUpdater.startBackgroundLoop(context.applicationContext)
+        val syncState = {
+            updateBannerMsg = AutoUpdater.bannerMessage
+            updateChecking = AutoUpdater.isCheckingOrUpdating
         }
-        if (!UsbPrinterManager.hasPermission(context, dev)) {
-            statusLog = "正在申请 USB 权限，请在弹窗点击「确定」后重新点打印"
-            UsbPrinterManager.requestPermission(context, dev)
-            return
+        AutoUpdater.onStateChanged = syncState
+        syncState()
+        onDispose {
+            if (AutoUpdater.onStateChanged === syncState) {
+                AutoUpdater.onStateChanged = null
+            }
         }
-        printing = true
-        val modeNow = selectedMode
+    }
+
+    // 打开文档后自动加载页数和第1页预览
+    LaunchedEffect(selectedDoc) {
+        val doc = selectedDoc ?: return@LaunchedEffect
+        previewPageIdx = 0
+        val count = withContext(Dispatchers.IO) { countDocPages(context, doc) }
+        totalPages = count.coerceAtLeast(1)
+        pagePickMode = "ALL"
+        customPickerOpen = false
+        customPageInput = ""
+        selectedPages = (0 until totalPages).toSet()
+        if (printOptions.copies != 1) {
+            printOptions = printOptions.copy(copies = 1)
+        }
+    }
+
+    LaunchedEffect(selectedDoc, previewPageIdx) {
+        val doc = selectedDoc ?: return@LaunchedEffect
+        previewBitmap = withContext(Dispatchers.IO) { renderDocBitmap(context, doc, previewPageIdx, forPrint = false) }
+    }
+
+    // 打印或断线自动重试期间保持屏幕常亮，防止息屏断 USB
+    DisposableEffect(queuedWaitPrint, printingNow) {
+        val act = context as? ComponentActivity
+        if (queuedWaitPrint || printingNow) {
+            act?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    // 核心：排队后插上佳能 iP2780 自动申请权限并开打；断线/驱动异常自动保留全部页码并无限重连重打
+    LaunchedEffect(queuedWaitPrint, usbDevice, usbPermGranted, printingNow, retryTick) {
+        if (!queuedWaitPrint || printingNow) return@LaunchedEffect
+        val dev = usbDevice ?: return@LaunchedEffect
+        if (!usbPermGranted) {
+            if (!requestedUsbForCurrent) {
+                requestedUsbForCurrent = true
+                printStatusMsg = "检测到打印机，正在请求 USB 权限..."
+                UsbPrinterManager.requestPermission(context, dev)
+            }
+            return@LaunchedEffect
+        }
+        val doc = selectedDoc ?: return@LaunchedEffect
+        val pagesToPrint = selectedPages.sorted().filter { it in 0 until totalPages }
+        if (pagesToPrint.isEmpty()) {
+            queuedWaitPrint = false
+            printStatusMsg = "请至少选择 1 页"
+            return@LaunchedEffect
+        }
+
+        printingNow = true
+        val activeOpt = printOptions
+        val pagesDesc = pagesToPrint.joinToString(",") { "${it + 1}" }
         scope.launch {
+            var succeeded = false
+            var totalSentBytes = 0L
+            var lastDiag = ""
             try {
-                statusLog = "1/3 正在生成画面（$label）..."
-                val bmp = withContext(Dispatchers.IO) { bmpProvider() }
-                    ?: throw IllegalStateException("无法读取画面")
+                for (copyNum in 1..activeOpt.copies) {
+                    val copyTag = if (activeOpt.copies > 1) " [第${copyNum}/${activeOpt.copies}份]" else ""
+                    for ((idx, pageIdx) in pagesToPrint.withIndex()) {
+                        if (!queuedWaitPrint) throw IllegalStateException("用户已手动取消")
+                        printStatusMsg = "正在渲染第 ${pageIdx + 1} 面 (${idx + 1}/${pagesToPrint.size})$copyTag..."
+                        val bmp = withContext(Dispatchers.IO) {
+                            renderDocBitmap(context, doc, pageIdx, forPrint = true)
+                        } ?: throw IllegalStateException("无法读取第 ${pageIdx + 1} 页画面")
 
-                statusLog = "2/3 正在渲染佳能打印指令（模式 ${modeNow + 1}）..."
-                val outFile = File(context.cacheDir, "print_job.prn")
-                val bytes = withContext(Dispatchers.IO) {
-                    GutenBridge.renderBitmapToCanonFile(context, bmp, modeNow, outFile)
-                }
-                bmp.recycle()
-                if (bytes <= 0L) {
-                    throw IllegalStateException("渲染失败(ret=$bytes): ${GutenBridge.lastInfo()}")
-                }
+                        val outPrn = File(context.cacheDir, "print_page_${pageIdx}.prn")
+                        val bytesLen = withContext(Dispatchers.IO) {
+                            GutenBridge.renderBitmapToCanonFile(context, bmp, activeOpt, outPrn)
+                        }
+                        bmp.recycle()
+                        if (bytesLen <= 0L) {
+                            throw IllegalStateException("驱动生成打印指令失败 (ret=$bytesLen, ${GutenBridge.lastError()}, $driverProbeMsg)")
+                        }
 
-                statusLog = "3/3 正在发送 ${bytes / 1024} KB 到佳能 iP2780..."
-                val sendRes = withContext(Dispatchers.IO) {
-                    UsbPrinterManager.sendFileToPrinter(context, dev, outFile) { pct ->
-                        mainHandler.post {
-                            statusLog = "3/3 发送中 $pct%（${bytes / 1024} KB）..."
+                        // 发送前再确认一次打印机仍在线
+                        val liveDev = UsbPrinterManager.findPrinter(context)
+                            ?: throw IllegalStateException("USB 线已松动断开")
+                        printStatusMsg = "正在发送到佳能 iP2780（第 ${pageIdx + 1} 面 · ${bytesLen / 1024} KB）$copyTag..."
+                        val sendRes = withContext(Dispatchers.IO) {
+                            UsbPrinterManager.sendFileToPrinter(context, liveDev, outPrn) { pct ->
+                                mainHandler.post {
+                                    printStatusMsg = "发送第 ${pageIdx + 1} 面$copyTag... $pct%"
+                                }
+                            }
+                        }
+                        val sr = sendRes.getOrThrow()
+                        totalSentBytes += sr.bytesSent
+                        val stHex = if (sr.portStatus >= 0) "st=0x${sr.portStatus.toString(16)}" else "st=na"
+                        val inTag = "in=${sr.backChannelBytes}B"
+                        lastDiag = "${GutenBridge.lastError()} $stHex $inTag"
+                    }
+                }
+                succeeded = true
+                queuedWaitPrint = false
+                retryCount = 0
+                printStatusMsg = "✅ 已发送到佳能 iP2780（第 $pagesDesc 面 × ${activeOpt.copies} 份 · ${totalSentBytes / 1024} KB · $lastDiag）"
+                Toast.makeText(context, "打印已全部发送到佳能 iP2780", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                if (!queuedWaitPrint) {
+                    printStatusMsg = "已取消打印"
+                } else {
+                    // 断线或任何异常都不放弃：保留全部页码，2秒后自动重连重打！
+                    retryCount += 1
+                    requestedUsbForCurrent = false
+                    printStatusMsg = "⚠️ 连接中断/异常(${e.message})，已保留第 $pagesDesc 面，正在等线接稳自动重打（第 ${retryCount} 次）..."
+                    delay(2000L)
+                    if (queuedWaitPrint) {
+                        val freshDev = UsbPrinterManager.findPrinter(context)
+                        usbDevice = freshDev
+                        usbPermGranted = freshDev?.let { UsbPrinterManager.hasPermission(context, it) } ?: false
+                        retryTick += 1
+                    }
+                }
+            } finally {
+                printingNow = false
+                if (!succeeded && !queuedWaitPrint) {
+                    retryCount = 0
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // 界面 A：打开即「最近文档」（仅显示文档，不混入图片/缩略图）
+    // ========================================================================
+    if (selectedDoc == null) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(pal.bg)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            "极速直打 v${BuildConfig.VERSION_NAME}",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = pal.textMain,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (updateChecking) pal.amber.copy(alpha = 0.2f) else pal.accent.copy(alpha = 0.16f))
+                                .border(1.dp, if (updateChecking) pal.amber else pal.accent, RoundedCornerShape(12.dp))
+                                .clickable {
+                                    AutoUpdater.triggerCheckNow(context.applicationContext, isManual = true)
+                                }
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                if (updateChecking) "检测中..." else "手动更新",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (updateChecking) pal.amber else pal.accent,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Text(
+                        if (usbDevice != null) "🟢 ${UsbPrinterManager.describeDevice(usbDevice)}"
+                        else "⚪ 未插打印机（可先选文档与模式再插线）",
+                        fontSize = 11.sp,
+                        color = if (usbDevice != null) pal.green else pal.textSub,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(pal.card)
+                            .border(1.dp, pal.border, RoundedCornerShape(16.dp))
+                            .clickable { onToggleTheme() }
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            if (pal.isDark) "☀ 白天" else "🌙 夜间",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = pal.textMain
+                        )
+                    }
+                    OutlinedButton(
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        onClick = { filePickerLauncher.launch(arrayOf("application/pdf", "text/plain")) }
+                    ) { Text("📂 选文档", fontSize = 12.sp, color = pal.accent) }
+                }
+            }
+
+            if (lastCrashLog.isNotBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(pal.red.copy(alpha = 0.14f))
+                        .border(1.dp, pal.red, RoundedCornerShape(10.dp))
+                        .clickable {
+                            lastCrashLog = ""
+                            runCatching { File(context.filesDir, "last_crash.txt").delete() }
+                        }
+                        .padding(10.dp)
+                ) {
+                    Text("上次异常记录（点此关闭，可截图发我）：", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.red)
+                    Text(lastCrashLog, fontSize = 10.sp, color = pal.textMain, maxLines = 5, overflow = TextOverflow.Ellipsis)
+                }
+            }
+
+            if (updateBannerMsg.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(pal.accent.copy(alpha = 0.15f))
+                        .border(1.dp, pal.accent, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                ) {
+                    Text(updateBannerMsg, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = pal.textMain)
+                }
+            }
+
+            if (!hasStoragePerm) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(pal.card)
+                        .border(1.dp, pal.amber, RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("需要文件读取权限才能自动列出最近保存的 PDF / TXT 文档", fontSize = 12.sp, color = pal.textMain)
+                    Button(
+                        onClick = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                val i = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${context.packageName}"))
+                                runCatching { context.startActivity(i) }
+                            } else {
+                                legacyPermLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = pal.amber, contentColor = Color.Black)
+                    ) { Text("一键授权读取最近文档", fontWeight = FontWeight.Bold) }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("仅文档（共 ${recentDocs.size} 份）· 驱动：$driverProbeMsg", fontSize = 10.sp, color = pal.textSub, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                TextButton(onClick = {
+                    hasStoragePerm = checkStoragePermission(context)
+                    if (hasStoragePerm) {
+                        scope.launch {
+                            val latest = withContext(Dispatchers.IO) { scanRecentDocumentsOnly() }
+                            if (latest != recentDocs) recentDocs = latest
+                        }
+                    }
+                }) { Text("刷新", fontSize = 12.sp, color = pal.accent) }
+            }
+
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (scanning && recentDocs.isEmpty()) {
+                    item { Text("正在扫描最近保存的文档...", fontSize = 15.sp, color = pal.textSub) }
+                } else if (recentDocs.isEmpty()) {
+                    item { Text("未扫描到最近 PDF/TXT 文档，可点击右上角「选文档」直接打开。", fontSize = 15.sp, color = pal.textSub) }
+                } else {
+                    items(recentDocs, key = { it.uri.toString() }) { doc ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 98.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(pal.card)
+                                .border(1.dp, pal.border, RoundedCornerShape(14.dp))
+                                .clickable {
+                                    selectedDoc = doc
+                                    queuedWaitPrint = false
+                                    printStatusMsg = ""
+                                    showOptionsPanel = false
+                                }
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (doc.isPdf) Color(0xFFDC2626) else pal.accent)
+                                        .padding(horizontal = 9.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        doc.ext.uppercase(Locale.US),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = Color.White
+                                    )
+                                }
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = doc.name,
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = pal.textMain,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val tStr = formatDocTime(doc.modifiedMs)
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            tStr,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = pal.accent
+                                        )
+                                        Text(
+                                            "· ${formatSize(doc.sizeBytes)} · ${doc.path}",
+                                            fontSize = 12.sp,
+                                            color = pal.textSub,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                            Text("预览 →", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = pal.accent)
                         }
                     }
                 }
-                val sr = sendRes.getOrThrow()
-                val stHex = if (sr.portStatus >= 0) "0x${sr.portStatus.toString(16)}" else "na"
-                statusLog = "✅ 发送完成！\n" +
-                    "发送字节：${sr.bytesSent / 1024} KB\n" +
-                    "驱动信息：${GutenBridge.lastInfo()}\n" +
-                    "USB状态：port=$stHex  回传=${sr.backChannelBytes}B\n" +
-                    (if (sr.replySummary.isNotBlank()) "打印机回复：${sr.replySummary}" else "打印机回复：无")
-            } catch (e: Throwable) {
-                statusLog = "❌ 打印失败：${e.message}"
-            } finally {
-                printing = false
             }
         }
+        return
     }
 
-    val docPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) {
-            printBitmapNow("文档第 1 页") {
-                renderFirstPageFromUri(context, uri)
-            }
-        }
-    }
-
+    // ========================================================================
+    // 界面 B：点开文档直接进「打印预览 + 全套打印模式选项 + 先排队插线自动打」
+    // ========================================================================
+    val doc = selectedDoc ?: return
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .background(pal.bg)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // 顶部栏：打印APP v1.0.0 + 手动更新按钮
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    "打印APP v${BuildConfig.VERSION_NAME}",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color(0xFF0F172A)
-                )
+            TextButton(
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                onClick = {
+                    queuedWaitPrint = false
+                    selectedDoc = null
+                }
+            ) { Text("← 文档", color = pal.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+
+            Text(
+                doc.name,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = pal.textMain,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(horizontal = 4.dp)
+            )
+
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("${previewPageIdx + 1}/$totalPages", fontSize = 12.sp, color = pal.accent, fontWeight = FontWeight.Bold)
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (updateBusy) Color(0xFFFEF3C7) else Color(0xFFE0F2FE))
-                        .border(1.dp, if (updateBusy) Color(0xFFD97706) else Color(0xFF0284C7), RoundedCornerShape(12.dp))
-                        .clickable { AutoUpdater.triggerCheckNow(context.applicationContext, isManual = true) }
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(pal.card)
+                        .border(1.dp, pal.border, RoundedCornerShape(14.dp))
+                        .clickable { onToggleTheme() }
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
-                    Text(
-                        if (updateBusy) "检测中..." else "手动更新",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (updateBusy) Color(0xFFD97706) else Color(0xFF0284C7)
-                    )
+                    Text(if (pal.isDark) "☀" else "🌙", fontSize = 12.sp)
                 }
             }
         }
 
-        if (updateMsg.isNotBlank()) {
+        if (updateBannerMsg.isNotBlank()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color(0xFFE0F2FE))
-                    .border(1.dp, Color(0xFF0284C7), RoundedCornerShape(10.dp))
-                    .padding(10.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(pal.accent.copy(alpha = 0.15f))
+                    .border(1.dp, pal.accent, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
-                Text(updateMsg, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0F172A))
+                Text(updateBannerMsg, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = pal.textMain)
             }
         }
 
-        // 打印机连接状态卡
+        // 预览画面区（黑白模式实时预览灰度效果）
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clip(RoundedCornerShape(12.dp))
+                .background(pal.previewBg)
+                .border(1.dp, pal.border, RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            val bmp = previewBitmap
+            if (bmp != null) {
+                val previewFilter = remember(printOptions.colorMode) {
+                    if (printOptions.colorMode.forceGray) {
+                        ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
+                    } else null
+                }
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = "打印预览",
+                    modifier = Modifier.fillMaxSize().padding(6.dp),
+                    contentScale = ContentScale.Fit,
+                    colorFilter = previewFilter
+                )
+            } else {
+                Text("加载预览中...", color = pal.textSub, fontSize = 13.sp)
+            }
+        }
+
+        // 底部控制卡片：选面 + 完整打印模式选项 + 打印按钮
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
-                .background(Color.White)
-                .border(1.dp, Color(0xFFCBD5E1), RoundedCornerShape(12.dp))
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+                .background(pal.card)
+                .border(1.dp, pal.border, RoundedCornerShape(12.dp))
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                if (usbDevice != null) "🟢 已连接：${UsbPrinterManager.describeDevice(usbDevice)}"
-                else "⚪ 未检测到 USB 打印机（请插紧 OTG 线）",
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                color = if (usbDevice != null) Color(0xFF059669) else Color(0xFF64748B)
-            )
-            Text("USB 权限：${if (usbPerm) "已授权" else "未授权"} · 驱动：$driverInfo", fontSize = 12.sp, color = Color(0xFF475569))
-            if (usbDevice != null && !usbPerm) {
-                Button(
-                    onClick = { usbDevice?.let { UsbPrinterManager.requestPermission(context, it) } },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD97706))
-                ) { Text("点击授权 USB 打印机", fontWeight = FontWeight.Bold) }
-            }
-        }
-
-        // 3 种佳能协议模式（一键切换测试进纸）
-        Text("选择佳能协议模式（先试模式1，不行换模式2或3）：", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color(0xFF334155))
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val modes = listOf("模式1\niP2700标准", "模式2\n纯BJL无XML", "模式3\n兼容300dpi")
-            modes.forEachIndexed { idx, title ->
-                val active = selectedMode == idx
+            // 1. 打印份数（挪到最上面，按钮高度与选面按钮一致）
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "打印份数",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = pal.textMain,
+                    modifier = Modifier.padding(end = 2.dp)
+                )
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (active) Color(0xFF0284C7) else Color.White)
-                        .border(1.dp, if (active) Color(0xFF0284C7) else Color(0xFFCBD5E1), RoundedCornerShape(10.dp))
-                        .clickable { selectedMode = idx }
-                        .padding(vertical = 10.dp, horizontal = 6.dp),
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(pal.cardInner)
+                        .clickable {
+                            if (printOptions.copies > 1) updateOptions(printOptions.copy(copies = printOptions.copies - 1))
+                        }
+                        .padding(vertical = 9.dp),
                     contentAlignment = Alignment.Center
                 ) {
+                    Text("－", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = pal.textMain)
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(pal.accent)
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("${printOptions.copies} 份", fontSize = 14.sp, fontWeight = FontWeight.ExtraBold, color = pal.onAccent)
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(pal.cardInner)
+                        .clickable {
+                            if (printOptions.copies < 20) updateOptions(printOptions.copy(copies = printOptions.copies + 1))
+                        }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("＋", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = pal.textMain)
+                }
+            }
+
+            // 2. 选页模式：单页 / 双页 / 全部 / 自由选择
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val oddPages = (0 until totalPages).filter { it % 2 == 0 }.toSet()
+                val evenPages = (0 until totalPages).filter { it % 2 == 1 }.toSet()
+                val allPages = (0 until totalPages).toSet()
+
+                val modeButtons = buildList {
+                    add(Triple("ODD", "单页", oddPages))
+                    if (totalPages >= 2) add(Triple("EVEN", "双页", evenPages))
+                    add(Triple("ALL", "全部(${totalPages}页)", allPages))
+                    add(Triple("CUSTOM", "自由选择", selectedPages))
+                }
+                modeButtons.forEach { (modeKey, label, targetSet) ->
+                    val active = pagePickMode == modeKey
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (active) pal.accent else pal.cardInner)
+                            .clickable {
+                                if (modeKey == "CUSTOM") {
+                                    if (pagePickMode == "CUSTOM") {
+                                        customPickerOpen = !customPickerOpen
+                                    } else {
+                                        pagePickMode = "CUSTOM"
+                                        customPickerOpen = true
+                                        selectedPages = emptySet()
+                                        customPageInput = ""
+                                    }
+                                } else {
+                                    pagePickMode = modeKey
+                                    customPickerOpen = false
+                                    selectedPages = targetSet
+                                    previewPageIdx = targetSet.firstOrNull() ?: 0
+                                }
+                            }
+                            .padding(vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val displayLabel = if (modeKey == "CUSTOM" && active) {
+                            if (customPickerOpen) "自由选择 ▲" else "自由选择 ▼"
+                        } else label
+                        Text(
+                            displayLabel,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (active) pal.onAccent else pal.textMain,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            // 点选「自由选择」展开，再点一次自动收起；超过 10 页支持逗号输入（如 1,20 或 1-3,20）
+            if (pagePickMode == "CUSTOM" && customPickerOpen) {
+                if (totalPages > 10) {
+                    OutlinedTextField(
+                        value = customPageInput,
+                        onValueChange = { txt ->
+                            customPageInput = txt
+                            val parsed = parseCommaPages(txt, totalPages)
+                            selectedPages = parsed
+                            parsed.lastOrNull()?.let { previewPageIdx = it }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        placeholder = {
+                            Text(
+                                "逗号输入页码，如 1,20 或 1-3,20（共${totalPages}页）",
+                                fontSize = 12.sp,
+                                color = pal.textSub
+                            )
+                        },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = pal.textMain,
+                            unfocusedTextColor = pal.textMain,
+                            focusedBorderColor = pal.accent,
+                            unfocusedBorderColor = pal.border
+                        )
+                    )
+                } else {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items((0 until totalPages).toList()) { idx ->
+                            val picked = selectedPages.contains(idx)
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (picked) pal.green else pal.cardInner)
+                                    .clickable {
+                                        previewPageIdx = idx
+                                        selectedPages = if (picked) {
+                                            selectedPages - idx
+                                        } else {
+                                            selectedPages + idx
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                            ) {
+                                Text(
+                                    "P${idx + 1}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (picked) Color.White else pal.textSub
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. 当前模式摘要栏 + 一键展开打印选项
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(pal.cardInner)
+                    .clickable { showOptionsPanel = !showOptionsPanel }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
                     Text(
-                        title,
+                        printOptions.shortSummary(),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (active) Color.White else Color(0xFF0F172A)
+                        color = pal.textMain,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "${printOptions.scaleMode.label} · ${printOptions.orientation.label} · " +
+                            if (usbDevice != null) "🟢 iP2780 已连" else "⚪ 待插 USB",
+                        fontSize = 10.sp,
+                        color = pal.textSub,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    if (showOptionsPanel) "收起选项 ▲" else "⚙ 全部选项 ▼",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = pal.accent
+                )
+            }
+
+            // 4. 打印选项面板（已移除进纸盘，保留色彩/质量/纸张/纸型/缩放/方向）
+            if (showOptionsPanel) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                        .verticalScroll(rememberScrollState())
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(pal.bg)
+                        .border(1.dp, pal.border, RoundedCornerShape(8.dp))
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "以下 6 项更改后自动保存为下次默认（份数与单/双页每次重置）",
+                        fontSize = 10.sp,
+                        color = pal.green,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    OptionChipRow(
+                        title = "色彩模式",
+                        items = ColorModeOption.entries,
+                        selected = printOptions.colorMode,
+                        labelOf = { it.label },
+                        pal = pal,
+                        onSelect = { updateOptions(printOptions.copy(colorMode = it)) }
+                    )
+                    OptionChipRow(
+                        title = "打印质量",
+                        items = QualityOption.entries,
+                        selected = printOptions.quality,
+                        labelOf = { it.label },
+                        pal = pal,
+                        onSelect = { updateOptions(printOptions.copy(quality = it)) }
+                    )
+                    OptionChipRow(
+                        title = "纸张尺寸",
+                        items = PaperSizeOption.entries,
+                        selected = printOptions.paperSize,
+                        labelOf = { it.label },
+                        pal = pal,
+                        onSelect = { updateOptions(printOptions.copy(paperSize = it)) }
+                    )
+                    OptionChipRow(
+                        title = "纸张类型",
+                        items = MediaTypeOption.entries,
+                        selected = printOptions.mediaType,
+                        labelOf = { it.label },
+                        pal = pal,
+                        onSelect = { updateOptions(printOptions.copy(mediaType = it)) }
+                    )
+                    OptionChipRow(
+                        title = "缩放模式",
+                        items = ScaleModeOption.entries,
+                        selected = printOptions.scaleMode,
+                        labelOf = { it.label },
+                        pal = pal,
+                        onSelect = { updateOptions(printOptions.copy(scaleMode = it)) }
+                    )
+                    OptionChipRow(
+                        title = "页面方向",
+                        items = OrientationOption.entries,
+                        selected = printOptions.orientation,
+                        labelOf = { it.label },
+                        pal = pal,
+                        onSelect = { updateOptions(printOptions.copy(orientation = it)) }
                     )
                 }
             }
-        }
 
-        // 核心大按钮 1：一键打印测试页
-        Button(
-            onClick = { printBitmapNow("A4 测试页") { GutenBridge.generateTestPageBitmap() } },
-            enabled = !printing,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(60.dp),
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669))
-        ) {
-            Text(
-                if (printing) "正在发送打印中..." else "🖨 立即打印测试页（先测进纸出字）",
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.White
-            )
-        }
+            if (printStatusMsg.isNotBlank()) {
+                Text(
+                    printStatusMsg,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    color = if (printStatusMsg.startsWith("❌")) pal.red else if (printStatusMsg.startsWith("✅")) pal.green else pal.amber
+                )
+            }
 
-        // 核心大按钮 2：选择 PDF / TXT 打印
-        Button(
-            onClick = { docPicker.launch(arrayOf("application/pdf", "text/plain")) },
-            enabled = !printing,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp),
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))
-        ) {
-            Text("📂 选择 PDF / TXT 文档打印（第 1 页）", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color.White)
-        }
-
-        // 实时状态与诊断回执框
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color.White)
-                .border(1.dp, Color(0xFFCBD5E1), RoundedCornerShape(12.dp))
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Text("运行状态", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF64748B))
-            Text(statusLog, fontSize = 13.sp, color = Color(0xFF0F172A))
+            val selectedDesc = selectedPages.sorted().joinToString(",") { "${it + 1}" }
+            val copyDesc = if (printOptions.copies > 1) " · ${printOptions.copies}份" else ""
+            Button(
+                onClick = {
+                    if (queuedWaitPrint || printingNow) {
+                        queuedWaitPrint = false
+                        retryCount = 0
+                        printStatusMsg = "已取消打印与自动重试"
+                    } else if (selectedPages.isEmpty()) {
+                        printStatusMsg = "请先勾选要打印的页码"
+                    } else {
+                        showOptionsPanel = false
+                        customPickerOpen = false
+                        retryCount = 0
+                        queuedWaitPrint = true
+                        printStatusMsg = if (usbDevice == null) {
+                            "⏳ 已排队（第 $selectedDesc 面$copyDesc），插上佳能 iP2780 自动开打（断线自动重打）..."
+                        } else {
+                            "准备打印第 $selectedDesc 面$copyDesc..."
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth().height(46.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (queuedWaitPrint) pal.amber else pal.green,
+                    contentColor = Color.White
+                )
+            ) {
+                Text(
+                    text = when {
+                        printingNow -> "正在打印中..."
+                        queuedWaitPrint -> "⏳ 等待插线自动打（点此取消）"
+                        selectedPages.isEmpty() -> "请先勾选要打印的页码"
+                        usbDevice != null -> "🖨 立即打印（第 $selectedDesc 面$copyDesc）"
+                        else -> "🖨 打印并等待插线（第 $selectedDesc 面$copyDesc）"
+                    },
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
     }
 }
 
-private fun renderFirstPageFromUri(context: Context, uri: Uri): Bitmap? {
-    val mime = context.contentResolver.getType(uri) ?: ""
-    val isPdf = mime.contains("pdf", ignoreCase = true) || uri.toString().lowercase().endsWith(".pdf")
-    if (isPdf) {
-        val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
-        return pfd.use {
-            PdfRenderer(it).use { renderer ->
-                if (renderer.pageCount <= 0) return null
-                renderer.openPage(0).use { page ->
-                    val w = 1240
-                    val h = (w.toFloat() * page.height / page.width.coerceAtLeast(1)).toInt().coerceIn(400, 2400)
-                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    val c = Canvas(bmp)
-                    c.drawColor(AndroidColor.WHITE)
-                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                    bmp
+@Composable
+private fun <T> OptionChipRow(
+    title: String,
+    items: List<T>,
+    selected: T,
+    labelOf: (T) -> String,
+    pal: AppPalette,
+    onSelect: (T) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(title, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textSub)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(items) { item ->
+                val active = item == selected
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (active) pal.accent else pal.cardInner)
+                        .clickable { onSelect(item) }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        labelOf(item),
+                        fontSize = 11.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                        color = if (active) pal.onAccent else pal.textMain
+                    )
                 }
             }
         }
     }
-    // 纯文本渲染
-    val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: return null
-    val bmp = Bitmap.createBitmap(1240, 1754, Bitmap.Config.ARGB_8888)
-    val c = Canvas(bmp)
-    c.drawColor(AndroidColor.WHITE)
-    val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = AndroidColor.BLACK
-        textSize = 32f
+}
+
+private fun checkStoragePermission(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        Environment.isExternalStorageManager()
+    } else {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
     }
-    var y = 90f
-    for (line in text.lines()) {
-        if (y > 1680f) break
-        c.drawText(line.take(45), 70f, y, p)
-        y += 44f
+}
+
+/**
+ * 仅扫描最近保存的文档（PDF / TXT / MD），严格排除图片、.thumbnails 和任何隐藏目录。
+ */
+private fun scanRecentDocumentsOnly(): List<RecentDocItem> {
+    val root = Environment.getExternalStorageDirectory()
+    val dirs = listOf(
+        File(root, "Download"),
+        File(root, "Documents"),
+        File(root, "Download/WeiXin"),
+        File(root, "Tencent/QQfile_recv"),
+        File(root, "Android/data/com.tencent.mm/MicroMsg/Download"),
+        File(root, "MT2"),
+        File(root, "QQBrowser"),
+        File(root, "Browser")
+    )
+    val docExts = setOf("pdf", "txt", "md")
+    val seen = HashSet<String>()
+    val results = mutableListOf<RecentDocItem>()
+
+    fun addIfDoc(f: File) {
+        if (!f.isFile || f.length() <= 0L || f.name.startsWith(".")) return
+        val ext = f.extension.lowercase(Locale.US)
+        if (ext !in docExts) return
+        val canon = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+        if (!seen.add(canon)) return
+        results.add(
+            RecentDocItem(
+                name = f.name,
+                path = f.parentFile?.name ?: "",
+                uri = Uri.fromFile(f),
+                sizeBytes = f.length(),
+                modifiedMs = f.lastModified(),
+                ext = ext
+            )
+        )
     }
-    return bmp
+
+    // 扫描根目录一层直放的文档
+    root.listFiles()?.forEach { f ->
+        if (f.isFile) addIfDoc(f)
+    }
+
+    // 扫描常见文档目录（自动跳过所有以 . 开头的隐藏文件夹，容错防权限异常）
+    for (d in dirs) {
+        runCatching {
+            if (!d.exists() || !d.isDirectory) return@runCatching
+            d.walkTopDown()
+                .maxDepth(4)
+                .onEnter { dir -> !dir.name.startsWith(".") && dir.canRead() }
+                .onFail { _, _ -> }
+                .forEach { f -> runCatching { addIfDoc(f) } }
+        }
+    }
+
+    return results.sortedByDescending { it.modifiedMs }.take(80)
+}
+
+private fun buildDocFromUri(context: Context, uri: Uri): RecentDocItem {
+    var name = "文档.pdf"
+    var size = 0L
+    context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+        val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+        val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+        if (c.moveToFirst()) {
+            if (nameIdx >= 0) name = c.getString(nameIdx) ?: name
+            if (sizeIdx >= 0) size = c.getLong(sizeIdx)
+        }
+    }
+    val ext = name.substringAfterLast('.', "").lowercase(Locale.US).ifBlank {
+        if (context.contentResolver.getType(uri)?.contains("pdf") == true) "pdf" else "txt"
+    }
+    return RecentDocItem(
+        name = name,
+        path = "系统文档",
+        uri = uri,
+        sizeBytes = size,
+        modifiedMs = System.currentTimeMillis(),
+        ext = ext
+    )
+}
+
+private fun openPfd(context: Context, doc: RecentDocItem): ParcelFileDescriptor? {
+    return if (doc.uri.scheme == "file") {
+        val f = File(doc.uri.path ?: return null)
+        if (!f.exists()) null else ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
+    } else {
+        context.contentResolver.openFileDescriptor(doc.uri, "r")
+    }
+}
+
+private fun readTextLines(context: Context, doc: RecentDocItem): List<String> {
+    val raw = runCatching {
+        val stream = if (doc.uri.scheme == "file") {
+            File(doc.uri.path ?: return emptyList()).inputStream()
+        } else {
+            context.contentResolver.openInputStream(doc.uri)
+        }
+        stream?.bufferedReader()?.use { it.readText() } ?: ""
+    }.getOrDefault("")
+    val out = mutableListOf<String>()
+    for (line in raw.split("\n")) {
+        if (line.length <= 42) {
+            out.add(line)
+        } else {
+            var i = 0
+            while (i < line.length) {
+                out.add(line.substring(i, minOf(i + 42, line.length)))
+                i += 42
+            }
+        }
+    }
+    return if (out.isEmpty()) listOf("(空白文档)") else out
+}
+
+private const val TXT_LINES_PER_PAGE = 46
+
+private fun countDocPages(context: Context, doc: RecentDocItem): Int {
+    if (doc.isPdf) {
+        return runCatching {
+            openPfd(context, doc)?.use { pfd ->
+                PdfRenderer(pfd).use { it.pageCount }
+            } ?: 1
+        }.getOrDefault(1)
+    }
+    val lines = readTextLines(context, doc)
+    return ((lines.size + TXT_LINES_PER_PAGE - 1) / TXT_LINES_PER_PAGE).coerceAtLeast(1)
+}
+
+private fun renderDocBitmap(context: Context, doc: RecentDocItem, pageIdx: Int, forPrint: Boolean): Bitmap? {
+    return runCatching {
+        if (doc.isPdf) {
+            openPfd(context, doc)?.use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    val safeIdx = pageIdx.coerceIn(0, (renderer.pageCount - 1).coerceAtLeast(0))
+                    renderer.openPage(safeIdx).use { page ->
+                        val targetW = if (forPrint) 1240 else 720
+                        val targetH = ((targetW.toFloat() / page.width.coerceAtLeast(1)) * page.height).toInt().coerceIn(1, 4096)
+                        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(AndroidColor.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                        bmp
+                    }
+                }
+            }
+        } else {
+            val w = if (forPrint) 1240 else 720
+            val h = if (forPrint) 1754 else 1018
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            canvas.drawColor(AndroidColor.WHITE)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = AndroidColor.BLACK
+                textSize = if (forPrint) 26f else 15f
+            }
+            val lines = readTextLines(context, doc)
+            val start = pageIdx * TXT_LINES_PER_PAGE
+            val end = minOf(start + TXT_LINES_PER_PAGE, lines.size)
+            val marginX = if (forPrint) 70f else 40f
+            var y = if (forPrint) 90f else 52f
+            val lineStep = if (forPrint) 34f else 20f
+            for (i in start until end) {
+                canvas.drawText(lines[i], marginX, y, paint)
+                y += lineStep
+            }
+            bmp
+        }
+    }.getOrNull()
+}
+
+/**
+ * 解析逗号分隔的页码（兼容中英文逗号、空格、连字符范围），如 "1,20" 或 "1，3-5，20"
+ */
+private fun parseCommaPages(raw: String, totalPages: Int): Set<Int> {
+    if (raw.isBlank() || totalPages <= 0) return emptySet()
+    val result = LinkedHashSet<Int>()
+    val tokens = raw.replace("，", ",").replace("、", ",").replace(" ", ",").split(",")
+    for (tok in tokens) {
+        val t = tok.trim()
+        if (t.isEmpty()) continue
+        if (t.contains("-")) {
+            val parts = t.split("-")
+            val a = parts.getOrNull(0)?.trim()?.toIntOrNull()
+            val b = parts.getOrNull(1)?.trim()?.toIntOrNull()
+            if (a != null && b != null) {
+                val lo = minOf(a, b).coerceIn(1, totalPages)
+                val hi = maxOf(a, b).coerceIn(1, totalPages)
+                for (p in lo..hi) result.add(p - 1)
+            }
+        } else {
+            val p = t.toIntOrNull()
+            if (p != null && p in 1..totalPages) {
+                result.add(p - 1)
+            }
+        }
+    }
+    return result
+}
+
+private fun formatDocTime(modifiedMs: Long): String {
+    val nowCal = Calendar.getInstance()
+    val docCal = Calendar.getInstance().apply { timeInMillis = modifiedMs }
+    val timePart = SimpleDateFormat("HH:mm", Locale.CHINA).format(Date(modifiedMs))
+    val sameYear = nowCal.get(Calendar.YEAR) == docCal.get(Calendar.YEAR)
+    val dayDiff = nowCal.get(Calendar.DAY_OF_YEAR) - docCal.get(Calendar.DAY_OF_YEAR)
+    return when {
+        sameYear && dayDiff == 0 -> "今天 $timePart"
+        sameYear && dayDiff == 1 -> "昨天 $timePart"
+        else -> SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(modifiedMs))
+    }
+}
+
+private fun formatSize(bytes: Long): String {
+    return when {
+        bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+        else -> "$bytes B"
+    }
 }
