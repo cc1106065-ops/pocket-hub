@@ -604,7 +604,7 @@ private fun HomeSelectorScreen(
                     camDownloading = true
                     camStatusMsg = "正在自动下载监控软件 APK..."
                     camScope.launch {
-                        val repo = cfg.updateRepo.trim().removePrefix("https://github.com/").trim('/')
+                        val repo = cfg.githubRepo.trim().removePrefix("https://github.com/").trim('/')
                         val url = "https://github.com/$repo/releases/latest/download/MonitorApp.apk"
                         val res = AppUpdater.downloadApk(
                             context = context,
