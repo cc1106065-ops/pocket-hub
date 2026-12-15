@@ -69,7 +69,7 @@ data class PrintOptions(
     val copies: Int = 1
 ) {
     fun shortSummary(): String =
-        "${paperSize.label} · ${colorMode.label} · ${quality.label.substringBefore(" ")} · ${tray.label} · ${copies}份"
+        "${paperSize.label} · ${colorMode.label} · ${quality.label.substringBefore(" ")} · ${mediaType.label}"
 }
 
 object GutenBridge {

@@ -231,6 +231,7 @@ private fun DirectPrintRoot(
     // 完整打印模式/选项（自动持久化）
     var printOptions by remember { mutableStateOf(loadSavedOptions(prefs)) }
     var showOptionsPanel by remember { mutableStateOf(false) }
+    var pagePickMode by remember { mutableStateOf("ALL") }
 
     fun updateOptions(newOpt: PrintOptions) {
         printOptions = newOpt
@@ -354,7 +355,8 @@ private fun DirectPrintRoot(
         previewPageIdx = 0
         val count = withContext(Dispatchers.IO) { countDocPages(context, doc) }
         totalPages = count.coerceAtLeast(1)
-        selectedPages = setOf(0)
+        pagePickMode = "ALL"
+        selectedPages = (0 until totalPages).toSet()
         previewBitmap = withContext(Dispatchers.IO) { renderDocBitmap(context, doc, 0, forPrint = false) }
     }
 
@@ -703,39 +705,105 @@ private fun DirectPrintRoot(
                 .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // 1. 快捷选面栏
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                val quickPresets = buildList {
-                    add("第 1 面" to setOf(0))
-                    if (totalPages >= 2) add("第 2 面" to setOf(1))
-                    add("全部(${totalPages}页)" to (0 until totalPages).toSet())
+            // 1. 打印份数（挪到最上面，按钮高度与选面按钮一致）
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "打印份数",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = pal.textMain,
+                    modifier = Modifier.padding(end = 2.dp)
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(pal.cardInner)
+                        .clickable {
+                            if (printOptions.copies > 1) updateOptions(printOptions.copy(copies = printOptions.copies - 1))
+                        }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("－", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = pal.textMain)
                 }
-                quickPresets.forEach { (label, pagesSet) ->
-                    val sel = selectedPages == pagesSet
+                Box(
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(pal.accent)
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("${printOptions.copies} 份", fontSize = 14.sp, fontWeight = FontWeight.ExtraBold, color = pal.onAccent)
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(pal.cardInner)
+                        .clickable {
+                            if (printOptions.copies < 20) updateOptions(printOptions.copy(copies = printOptions.copies + 1))
+                        }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("＋", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = pal.textMain)
+                }
+            }
+
+            // 2. 选页模式：单页 / 双页 / 全部 / 自由选择
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val oddPages = (0 until totalPages).filter { it % 2 == 0 }.toSet()
+                val evenPages = (0 until totalPages).filter { it % 2 == 1 }.toSet()
+                val allPages = (0 until totalPages).toSet()
+
+                val modeButtons = buildList {
+                    add(Triple("ODD", "单页", oddPages))
+                    if (totalPages >= 2) add(Triple("EVEN", "双页", evenPages))
+                    add(Triple("ALL", "全部(${totalPages}页)", allPages))
+                    add(Triple("CUSTOM", "自由选择", selectedPages))
+                }
+                modeButtons.forEach { (modeKey, label, targetSet) ->
+                    val active = pagePickMode == modeKey
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(if (sel) pal.accent else pal.cardInner)
+                            .background(if (active) pal.accent else pal.cardInner)
                             .clickable {
-                                selectedPages = pagesSet
-                                previewPageIdx = pagesSet.firstOrNull() ?: 0
+                                pagePickMode = modeKey
+                                if (modeKey != "CUSTOM") {
+                                    selectedPages = targetSet
+                                    previewPageIdx = targetSet.firstOrNull() ?: 0
+                                }
                             }
-                            .padding(vertical = 7.dp),
+                            .padding(vertical = 9.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (sel) pal.onAccent else pal.textMain)
+                        Text(
+                            label,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (active) pal.onAccent else pal.textMain,
+                            maxLines = 1
+                        )
                     }
                 }
             }
 
-            if (totalPages > 1) {
+            // 仅在点选「自由选择」时展开 P1 P2 P3 P4 P5... 自由勾选
+            if (pagePickMode == "CUSTOM") {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items((0 until totalPages).toList()) { idx ->
                         val picked = selectedPages.contains(idx)
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(RoundedCornerShape(8.dp))
                                 .background(if (picked) pal.green else pal.cardInner)
                                 .clickable {
                                     previewPageIdx = idx
@@ -745,15 +813,20 @@ private fun DirectPrintRoot(
                                         selectedPages + idx
                                     }
                                 }
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
                         ) {
-                            Text("P${idx + 1}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (picked) Color.White else pal.textSub)
+                            Text(
+                                "P${idx + 1}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (picked) Color.White else pal.textSub
+                            )
                         }
                     }
                 }
             }
 
-            // 2. 当前模式摘要栏 + 一键展开所有打印选项
+            // 3. 当前模式摘要栏 + 一键展开打印选项
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -774,7 +847,7 @@ private fun DirectPrintRoot(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        "${printOptions.mediaType.label} · ${printOptions.scaleMode.label} · ${printOptions.orientation.label} · " +
+                        "${printOptions.scaleMode.label} · ${printOptions.orientation.label} · " +
                             if (usbDevice != null) "🟢 iP2780 已连" else "⚪ 待插 USB",
                         fontSize = 10.sp,
                         color = pal.textSub,
@@ -790,12 +863,12 @@ private fun DirectPrintRoot(
                 )
             }
 
-            // 3. 完整打印模式与选项面板（色彩 / 质量Normal / 纸张 / Default Tray / 纸型 / 缩放 / 方向 / 份数）
+            // 4. 打印选项面板（已移除进纸盘，保留色彩/质量/纸张/纸型/缩放/方向）
             if (showOptionsPanel) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 240.dp)
+                        .heightIn(max = 220.dp)
                         .verticalScroll(rememberScrollState())
                         .clip(RoundedCornerShape(8.dp))
                         .background(pal.bg)
@@ -828,14 +901,6 @@ private fun DirectPrintRoot(
                         onSelect = { updateOptions(printOptions.copy(paperSize = it)) }
                     )
                     OptionChipRow(
-                        title = "进纸盘 (Tray)",
-                        items = TrayOption.entries,
-                        selected = printOptions.tray,
-                        labelOf = { it.label },
-                        pal = pal,
-                        onSelect = { updateOptions(printOptions.copy(tray = it)) }
-                    )
-                    OptionChipRow(
                         title = "纸张类型",
                         items = MediaTypeOption.entries,
                         selected = printOptions.mediaType,
@@ -859,30 +924,6 @@ private fun DirectPrintRoot(
                         pal = pal,
                         onSelect = { updateOptions(printOptions.copy(orientation = it)) }
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("打印份数", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textSub)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(pal.cardInner)
-                                    .clickable { if (printOptions.copies > 1) updateOptions(printOptions.copy(copies = printOptions.copies - 1)) }
-                                    .padding(horizontal = 12.dp, vertical = 4.dp)
-                            ) { Text("-", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = pal.textMain) }
-                            Text("${printOptions.copies} 份", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = pal.textMain)
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(pal.cardInner)
-                                    .clickable { if (printOptions.copies < 20) updateOptions(printOptions.copy(copies = printOptions.copies + 1)) }
-                                    .padding(horizontal = 12.dp, vertical = 4.dp)
-                            ) { Text("+", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = pal.textMain) }
-                        }
-                    }
                 }
             }
 
