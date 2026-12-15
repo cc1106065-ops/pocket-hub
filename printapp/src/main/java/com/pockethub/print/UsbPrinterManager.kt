@@ -11,7 +11,6 @@ import android.hardware.usb.UsbManager
 import android.os.Build
 import java.io.File
 import java.io.FileInputStream
-import java.util.concurrent.atomic.AtomicBoolean
 
 data class UsbSendResult(
     val bytesSent: Long,
@@ -91,12 +90,11 @@ object UsbPrinterManager {
     }
 
     /**
-     * 完整双向 USB 打印传输：
-     * 1. 占用标准打印机接口并激活 alt-setting (setInterface)
-     * 2. 读取 USB Printer Class GET_PORT_STATUS
-     * 3. 开启独立 BULK IN 回传读取线程，实时排空佳能 iP2700/iP2780 的 IVEC 握手应答（防止双向管道阻塞）
-     * 4. 以 4 KB 分块稳定发送全部光栅数据
-     * 5. 发送完毕后保持连接 1.5 秒继续排空 EndJob 应答，再释放接口
+     * 单线程顺序双向 USB 传输（彻底避免 Android 多线程并发 bulkTransfer 冲突与 setInterface 触发端点翻转）：
+     * 1. claimInterface(intf, true)
+     * 2. 读取 GET_PORT_STATUS 并先排空 BULK IN 旧缓冲
+     * 3. 4 KB 分块顺序稳定发送全部光栅数据
+     * 4. 发送完毕后顺序排空 BULK IN 应答约 1.2 秒，让佳能打印机完成 EndJob 握手
      */
     fun sendFileToPrinter(
         context: Context,
@@ -116,52 +114,39 @@ object UsbPrinterManager {
         val conn = runCatching { um.openDevice(device) }.getOrNull()
             ?: return Result.failure(IllegalStateException("无法打开 USB 打印机连接"))
 
-        val stopReader = AtomicBoolean(false)
-        val replySb = StringBuilder()
-        var backTotal = 0
-        var readerThread: Thread? = null
-
         return try {
             if (!conn.claimInterface(eps.intf, true)) {
                 return Result.failure(IllegalStateException("占用 USB 接口失败 (if=${eps.intf.id})"))
             }
-            runCatching { conn.setInterface(eps.intf) }
 
-            // USB Printer Class GET_PORT_STATUS (bmRequestType=0xA1, bRequest=0x01)
+            // 读取 USB Printer Class GET_PORT_STATUS
             val statusBuf = ByteArray(1)
             val stRet = runCatching {
-                conn.controlTransfer(0xA1, 0x01, 0, eps.intf.id, statusBuf, 1, 1500)
+                conn.controlTransfer(0xA1, 0x01, 0, eps.intf.id, statusBuf, 1, 1000)
             }.getOrDefault(-1)
             val portStatus = if (stRet == 1) (statusBuf[0].toInt() and 0xFF) else -1
 
-            // 开启并发 BULK IN 读取线程，持续排空佳能打印机的 IVEC 状态与握手应答
             val inEp = eps.epIn
-            if (inEp != null) {
-                readerThread = Thread({
-                    val inBuf = ByteArray(512)
-                    while (!stopReader.get()) {
-                        val n = runCatching { conn.bulkTransfer(inEp, inBuf, inBuf.size, 250) }.getOrDefault(-1)
-                        if (n > 0) {
-                            backTotal += n
-                            if (replySb.length < 256) {
-                                val txt = String(inBuf, 0, n, Charsets.US_ASCII)
-                                    .replace(Regex("[^\\x20-\\x7E]"), " ")
-                                    .trim()
-                                if (txt.isNotEmpty()) {
-                                    synchronized(replySb) {
-                                        if (replySb.length < 256) replySb.append(txt).append(' ')
-                                    }
-                                }
-                            }
-                        } else {
-                            try { Thread.sleep(30L) } catch (_: InterruptedException) { break }
-                        }
+            val inBuf = ByteArray(512)
+            var backTotal = 0
+            val replySb = StringBuilder()
+
+            fun drainOnce(timeoutMs: Int) {
+                if (inEp == null) return
+                val n = runCatching { conn.bulkTransfer(inEp, inBuf, inBuf.size, timeoutMs) }.getOrDefault(-1)
+                if (n > 0) {
+                    backTotal += n
+                    if (replySb.length < 160) {
+                        val txt = String(inBuf, 0, n, Charsets.US_ASCII)
+                            .replace(Regex("[^\x20-\x7E]"), " ")
+                            .trim()
+                        if (txt.isNotEmpty()) replySb.append(txt).append(' ')
                     }
-                }, "CanonUsb-BulkIn").apply {
-                    isDaemon = true
-                    start()
                 }
             }
+
+            // 发送前先快速排空旧的回传缓冲
+            drainOnce(120)
 
             val total = prnFile.length().coerceAtLeast(1L)
             var sent = 0L
@@ -185,20 +170,16 @@ object UsbPrinterManager {
                 }
             }
 
-            // 发送完 EndJob 后留 1.5 秒让打印机完成握手与进纸缓冲，避免立刻 close 打断任务
-            try { Thread.sleep(1500L) } catch (_: InterruptedException) {}
-            stopReader.set()
-            readerThread?.join(500L)
-
-            val snippet = synchronized(replySb) {
-                replySb.toString().replace(Regex("\\s+"), " ").trim().take(80)
+            // 发送完 EndJob 后顺序排空打印机应答，留足缓冲时间再释放接口
+            for (k in 0 until 6) {
+                drainOnce(200)
             }
+
+            val snippet = replySb.toString().replace(Regex("\s+"), " ").trim().take(80)
             Result.success(UsbSendResult(sent, portStatus, backTotal, snippet))
         } catch (e: Throwable) {
             Result.failure(e)
         } finally {
-            stopReader.set()
-            runCatching { readerThread?.join(300L) }
             runCatching { conn.releaseInterface(eps.intf) }
             runCatching { conn.close() }
         }
