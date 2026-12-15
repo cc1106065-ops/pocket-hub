@@ -8,6 +8,7 @@ import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Typeface
 import java.io.File
 import java.io.FileOutputStream
 
@@ -156,6 +157,42 @@ object GutenBridge {
             val dataPath = ensureGutenDataPath(context)
             nativeProbe(getGutenSoPath(context), dataPath)
         }.getOrElse { "ERR: ${it.message}" }
+    }
+
+    fun generateTestPageBitmap(): Bitmap {
+        val w = 1240
+        val h = 1754
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        c.drawColor(Color.WHITE)
+
+        val borderPaint = Paint().apply {
+            color = Color.BLACK
+            style = Paint.Style.STROKE
+            strokeWidth = 8f
+        }
+        c.drawRect(80f, 80f, w - 80f, h - 80f, borderPaint)
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 72f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        c.drawText("极速直打 - 佳能 iP2780 测试页", 130f, 220f, titlePaint)
+
+        val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 44f
+        }
+        c.drawText("USB 直连打印正常，进纸与出字测试通过！", 130f, 340f, bodyPaint)
+        c.drawText("1234567890  ABCDEFGHIJKLMNOPQRSTUVWXYZ", 130f, 440f, bodyPaint)
+
+        val barPaint = Paint().apply {
+            color = Color.BLACK
+            style = Paint.Style.FILL
+        }
+        c.drawRect(130f, 520f, w - 130f, 560f, barPaint)
+        return bmp
     }
 
     fun renderBitmapToCanonFile(

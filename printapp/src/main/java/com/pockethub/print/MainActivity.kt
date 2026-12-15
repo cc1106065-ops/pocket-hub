@@ -282,6 +282,8 @@ private fun DirectPrintRoot(
     var driverProbeMsg by remember { mutableStateOf("") }
     var updateBannerMsg by remember { mutableStateOf(AutoUpdater.bannerMessage) }
     var updateChecking by remember { mutableStateOf(AutoUpdater.isCheckingOrUpdating) }
+    var testPrinting by remember { mutableStateOf(false) }
+    var testPrintMsg by remember { mutableStateOf("") }
 
     val legacyPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasStoragePerm = granted || checkStoragePermission(context)
@@ -377,8 +379,8 @@ private fun DirectPrintRoot(
     }
 
     // 同步打印状态到后台更新器，避免正在发打印指令时中断
-    LaunchedEffect(printingNow) {
-        AutoUpdater.isPrintingActive = printingNow
+    LaunchedEffect(printingNow, testPrinting) {
+        AutoUpdater.isPrintingActive = printingNow || testPrinting
     }
 
     // 绑定进程级常驻后台更新器（每 5 秒无限后台检测，切页/切后台不停止）
@@ -633,6 +635,79 @@ private fun DirectPrintRoot(
                 ) {
                     Text(updateBannerMsg, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = pal.textMain)
                 }
+            }
+
+            // 首页顶部一键「测试打印页」
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = {
+                        if (testPrinting || printingNow) return@Button
+                        val dev = UsbPrinterManager.findPrinter(context)
+                        if (dev == null) {
+                            testPrintMsg = "⚠️ 未检测到佳能 iP2780，请插紧 USB 线"
+                            return@Button
+                        }
+                        if (!UsbPrinterManager.hasPermission(context, dev)) {
+                            testPrintMsg = "正在申请 USB 权限，授权后再点一次即可打印"
+                            UsbPrinterManager.requestPermission(context, dev)
+                            return@Button
+                        }
+                        testPrinting = true
+                        scope.launch {
+                            try {
+                                testPrintMsg = "正在生成测试页..."
+                                val outPrn = File(context.cacheDir, "test_page.prn")
+                                val bytesLen = withContext(Dispatchers.IO) {
+                                    val bmp = GutenBridge.generateTestPageBitmap()
+                                    val n = GutenBridge.renderBitmapToCanonFile(context, bmp, PrintOptions(), outPrn)
+                                    bmp.recycle()
+                                    n
+                                }
+                                if (bytesLen <= 0L) {
+                                    throw IllegalStateException("渲染失败(${GutenBridge.lastError()})")
+                                }
+                                testPrintMsg = "正在发送测试页 (${bytesLen / 1024} KB)..."
+                                val res = withContext(Dispatchers.IO) {
+                                    UsbPrinterManager.sendFileToPrinter(context, dev, outPrn) { pct ->
+                                        mainHandler.post { testPrintMsg = "测试页发送中 $pct%..." }
+                                    }
+                                }
+                                val sr = res.getOrThrow()
+                                testPrintMsg = "✅ 测试页已发送 (${sr.bytesSent / 1024} KB)"
+                                Toast.makeText(context, "测试页已发送到佳能 iP2780", Toast.LENGTH_SHORT).show()
+                            } catch (e: Throwable) {
+                                testPrintMsg = "❌ 测试打印失败：${e.message}"
+                            } finally {
+                                testPrinting = false
+                            }
+                        }
+                    },
+                    enabled = !testPrinting && !printingNow,
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = pal.green, contentColor = Color.White),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        if (testPrinting) "正在发送测试页..." else "🖨 测试打印页（一键测进纸出字）",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            if (testPrintMsg.isNotBlank()) {
+                Text(
+                    testPrintMsg,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (testPrintMsg.startsWith("✅")) pal.green else if (testPrintMsg.startsWith("❌") || testPrintMsg.startsWith("⚠️")) pal.amber else pal.accent,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             if (!hasStoragePerm) {
