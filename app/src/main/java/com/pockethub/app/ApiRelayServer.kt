@@ -103,12 +103,15 @@ class ApiRelayServer(private val context: Context) {
                 }
                 method == "GET" && rawPath == "/api/clip" -> {
                     val arr = JSONArray()
+                    val nowMs = System.currentTimeMillis()
                     HubStore.loadClips(context).forEach {
                         arr.put(JSONObject().apply {
                             put("id", it.id)
                             put("text", it.text)
                             put("source", it.source)
                             put("time", HubStore.formatTime(it.timestamp))
+                            put("ts", it.timestamp)
+                            put("ageSec", ((nowMs - it.timestamp) / 1000L).coerceAtLeast(0L))
                         })
                     }
                     val resp = JSONObject().put("items", arr).toString()
@@ -288,7 +291,8 @@ class ApiRelayServer(private val context: Context) {
 
 <div class="panel" id="panelClip">
   <div class="clip-wrap">
-    <div style="font-size:13px;color:#94a3b8;">电脑/主力机/平板打开此页：粘贴并发送后，1 秒同步到所有设备并自动写入华为手机系统剪贴板！</div>
+    <div id="autoCopyBanner" style="display:none;padding:12px 14px;border-radius:12px;background:#064e3b;border:1px solid #10b981;color:#ecfdf5;font-size:13px;line-height:1.5;cursor:pointer;"></div>
+    <div style="font-size:13px;color:#94a3b8;">1 分钟内扫码自动复制最新剪贴板！在下方粘贴发送也会 1 秒同步到所有设备并写入华为手机剪贴板。</div>
     <div class="clip-box">
       <textarea id="clipInput" placeholder="在这里粘贴文字、链接、代码或验证码..."></textarea>
       <button class="green" onclick="pushClip()">1 秒同步</button>
@@ -385,12 +389,93 @@ async function send() {
   }
 }
 
+let lastAutoCopyId = '';
+let pendingAutoClip = null;
+const autoBannerEl = document.getElementById('autoCopyBanner');
+
+function legacyExecCopy(text) {
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return !!ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function copyTextSafe(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (e) {}
+  }
+  return legacyExecCopy(text);
+}
+
+function showAutoBanner(msg, isPending) {
+  if (!autoBannerEl) return;
+  autoBannerEl.style.display = 'block';
+  autoBannerEl.style.background = isPending ? '#78350f' : '#064e3b';
+  autoBannerEl.style.borderColor = isPending ? '#f59e0b' : '#10b981';
+  autoBannerEl.textContent = msg;
+}
+
+async function flushPendingAutoCopy() {
+  if (!pendingAutoClip) return;
+  const item = pendingAutoClip;
+  const ok = await copyTextSafe(item.text);
+  if (ok) {
+    pendingAutoClip = null;
+    lastAutoCopyId = item.id;
+    const preview = item.text.length > 40 ? item.text.slice(0, 40) + '...' : item.text;
+    showAutoBanner('✅ 已自动复制（1 分钟内新剪贴板）：' + preview, false);
+  }
+}
+
+['click', 'touchstart'].forEach(ev => {
+  document.addEventListener(ev, () => {
+    if (pendingAutoClip) flushPendingAutoCopy();
+  }, { passive: true });
+});
+
+if (autoBannerEl) {
+  autoBannerEl.onclick = () => { if (pendingAutoClip) flushPendingAutoCopy(); };
+}
+
 async function loadClips() {
   try {
     const r = await fetch('/api/clip');
     const j = await r.json();
+    const items = j.items || [];
+    if (items.length > 0) {
+      const latest = items[0];
+      const age = typeof latest.ageSec === 'number' ? latest.ageSec : 999;
+      if (age <= 60 && latest.id && latest.id !== lastAutoCopyId) {
+        const ok = await copyTextSafe(latest.text);
+        const preview = latest.text.length > 40 ? latest.text.slice(0, 40) + '...' : latest.text;
+        if (ok) {
+          lastAutoCopyId = latest.id;
+          pendingAutoClip = null;
+          showAutoBanner('✅ 扫码自动复制成功（' + age + ' 秒前上传）：' + preview, false);
+        } else {
+          pendingAutoClip = latest;
+          showAutoBanner('⚡ 检测到 ' + age + ' 秒前的新剪贴板，轻触屏幕任意位置立刻自动复制：' + preview, true);
+        }
+      }
+    }
     clipListEl.innerHTML = '';
-    (j.items || []).forEach(it => {
+    items.forEach(it => {
       const card = document.createElement('div');
       card.className = 'clip-card';
       const left = document.createElement('div');
@@ -400,14 +485,17 @@ async function loadClips() {
       t.textContent = it.text;
       const meta = document.createElement('div');
       meta.className = 'clip-meta';
-      meta.textContent = it.source + ' · ' + it.time;
+      const freshTag = (typeof it.ageSec === 'number' && it.ageSec <= 60) ? ' · ⚡1分钟内' : '';
+      meta.textContent = it.source + ' · ' + it.time + freshTag;
       left.appendChild(t);
       left.appendChild(meta);
       const btn = document.createElement('button');
       btn.className = 'primary';
       btn.textContent = '复制';
-      btn.onclick = () => {
-        navigator.clipboard.writeText(it.text).then(() => { btn.textContent = '已复制'; setTimeout(() => btn.textContent = '复制', 1200); });
+      btn.onclick = async () => {
+        const ok = await copyTextSafe(it.text);
+        btn.textContent = ok ? '已复制' : '请长按';
+        setTimeout(() => btn.textContent = '复制', 1200);
       };
       card.appendChild(left);
       card.appendChild(btn);

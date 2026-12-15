@@ -84,6 +84,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.Random
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.sin
 
 // ============================================================================
@@ -143,17 +146,17 @@ private class WhiteNoiseEngine {
                     for (i in buf.indices) {
                         val white = rnd.nextDouble() * 2.0 - 1.0
                         val sample = when (m) {
-                            1 -> { // 雨声：低通棕噪
+                            1 -> {
                                 lastOut = (lastOut + 0.06 * white) / 1.06
                                 lastOut * 2.6
                             }
-                            2 -> { // 海浪：慢速正弦包络调制
+                            2 -> {
                                 phase += 0.00018
                                 val env = 0.35 + 0.65 * ((sin(phase) + 1.0) * 0.5)
                                 lastOut = (lastOut + 0.08 * white) / 1.08
                                 lastOut * 2.8 * env
                             }
-                            else -> { // 粉噪：平滑三阶滤波
+                            else -> {
                                 b0 = 0.997 * b0 + white * 0.029
                                 b1 = 0.985 * b1 + white * 0.032
                                 b2 = 0.950 * b2 + white * 0.048
@@ -252,7 +255,6 @@ internal fun FocusClockScreen(
             Spacer(Modifier.padding(horizontal = 16.dp))
         }
 
-        // 大屏翻页风格时钟卡
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -273,7 +275,6 @@ internal fun FocusClockScreen(
             Text(text = dateText, fontSize = 13.sp, color = p.textSub)
         }
 
-        // 番茄倒计时
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -333,7 +334,6 @@ internal fun FocusClockScreen(
             }
         }
 
-        // 本地白噪音
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -491,7 +491,6 @@ internal fun SimpleReaderScreen(
             }
         }
 
-        // 顶部导入与听书控制栏
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             OutlinedButton(
                 modifier = Modifier.weight(1f),
@@ -546,7 +545,6 @@ internal fun SimpleReaderScreen(
             }
         }
 
-        // 护眼阅读正文区
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -611,7 +609,7 @@ internal fun SimpleReaderScreen(
 }
 
 // ============================================================================
-// 模式六：快捷宏键盘（Stream Deck 大按钮控制台）
+// 模式六：快捷短语 & 一键发指令（大白话优化版）
 // ============================================================================
 @Composable
 internal fun MacroPadScreen(
@@ -625,16 +623,16 @@ internal fun MacroPadScreen(
     var macros by remember { mutableStateOf(HubStore.loadMacros(context)) }
     var manageMode by remember { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
-    var statusBanner by remember { mutableStateOf("点任意大按钮即可触发剪贴板秒传或 HTTP 宏指令") }
+    var statusBanner by remember { mutableStateOf("点一下大按钮，自动复制并同步到跨设备剪贴板（另一台手机扫码1分钟内自动复制）") }
 
     fun triggerMacro(btn: MacroButton) {
         if (btn.actionType == "CLIP") {
-            HubStore.addClip(context, btn.payload, "宏键盘:${btn.label}")
+            HubStore.addClip(context, btn.payload, "快捷短语:${btn.label}")
             clipboard.setText(AnnotatedString(btn.payload))
-            statusBanner = "✅ 已同步到剪贴板：${btn.label}"
-            Toast.makeText(context, "已发送：${btn.label}", Toast.LENGTH_SHORT).show()
+            statusBanner = "✅ 已复制并同步「${btn.label}」到剪贴板，其他设备扫码即可秒粘贴！"
+            Toast.makeText(context, "已复制并同步：${btn.label}", Toast.LENGTH_SHORT).show()
         } else {
-            statusBanner = "⏳ 正在发送：${btn.label}..."
+            statusBanner = "⏳ 正在触发网址：${btn.label}..."
             scope.launch {
                 val res = withContext(Dispatchers.IO) {
                     runCatching {
@@ -654,8 +652,8 @@ internal fun MacroPadScreen(
                     }
                 }
                 statusBanner = res.fold(
-                    onSuccess = { "✅ ${btn.label} 执行成功 (HTTP $it)" },
-                    onFailure = { "❌ ${btn.label} 失败：${it.message?.take(40)}" }
+                    onSuccess = { "✅ 「${btn.label}」触发成功 (状态码 $it)" },
+                    onFailure = { "❌ 「${btn.label}」触发失败：${it.message?.take(40)}" }
                 )
             }
         }
@@ -668,25 +666,27 @@ internal fun MacroPadScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             TextButton(onClick = onBack) { Text("← 返回", color = p.cyan) }
-            Text("模式六 · 快捷宏键盘", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+            Text("模式六 · 快捷短语板", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.textMain)
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 TextButton(onClick = { manageMode = !manageMode }) {
-                    Text(if (manageMode) "完成" else "管理", color = if (manageMode) p.green else p.textSub, fontSize = 12.sp)
+                    Text(if (manageMode) "完成" else "删除", color = if (manageMode) p.green else p.textSub, fontSize = 12.sp)
                 }
                 TextButton(onClick = { showAddDialog = true }) {
-                    Text("+ 添加", color = p.cyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("+ 新建", color = p.cyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
 
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
                 .background(p.card)
                 .border(1.dp, p.border, RoundedCornerShape(10.dp))
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
+            Text("把常用话术、收货地址、AI提问模板、常用命令做成大按钮，点一下就发到剪贴板！", fontSize = 11.sp, color = p.cyan)
             Text(statusBanner, fontSize = 12.sp, color = p.textSub, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
 
@@ -694,15 +694,12 @@ internal fun MacroPadScreen(
             items(macros.chunked(2)) { rowItems ->
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     rowItems.forEach { btn ->
-                        val accent = when (btn.actionType) {
-                            "CLIP" -> p.purple
-                            "HTTP_POST" -> p.amber
-                            else -> p.cyan
-                        }
+                        val isClip = btn.actionType == "CLIP"
+                        val accent = if (isClip) p.purple else p.amber
                         Column(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(92.dp)
+                                .height(104.dp)
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(p.card)
                                 .border(1.5.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
@@ -715,25 +712,32 @@ internal fun MacroPadScreen(
                                         triggerMacro(btn)
                                     }
                                 }
-                                .padding(12.dp),
+                                .padding(10.dp),
                             verticalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text(
-                                    text = if (btn.actionType == "CLIP") "剪贴板" else btn.actionType.removePrefix("HTTP_"),
+                                    text = if (isClip) "📋 快捷短语" else "🌐 一键触发",
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = accent
                                 )
                                 if (manageMode) {
-                                    Text("删除 ✕", fontSize = 10.sp, color = p.red, fontWeight = FontWeight.Bold)
+                                    Text("删 ✕", fontSize = 10.sp, color = p.red, fontWeight = FontWeight.Bold)
                                 }
                             }
                             Text(
                                 text = btn.label,
-                                fontSize = 15.sp,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = p.textMain,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = btn.payload,
+                                fontSize = 11.sp,
+                                color = p.textSub,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -754,11 +758,11 @@ internal fun MacroPadScreen(
 
         AlertDialog(
             onDismissRequest = { showAddDialog = false },
-            title = { Text("添加宏按键") },
+            title = { Text("新建快捷按钮") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("CLIP" to "发剪贴板", "HTTP_GET" to "HTTP GET", "HTTP_POST" to "HTTP POST").forEach { (k, t) ->
+                        listOf("CLIP" to "📋 常用文字/短语", "HTTP_GET" to "🌐 触发网址/接口").forEach { (k, t) ->
                             val sel = type == k
                             Box(
                                 modifier = Modifier
@@ -766,19 +770,19 @@ internal fun MacroPadScreen(
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(if (sel) p.cyan else p.cardInner)
                                     .clickable { type = k }
-                                    .padding(vertical = 7.dp),
+                                    .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(t, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.onAccent else p.textMain)
                             }
                         }
                     }
-                    OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text("按键名称") }, singleLine = true)
+                    OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text("按钮名称（如：收货地址）") }, singleLine = true)
                     OutlinedTextField(
                         value = payload,
                         onValueChange = { payload = it },
-                        label = { Text(if (type == "CLIP") "发送的文本/指令" else "目标局域网 URL") },
-                        maxLines = 3
+                        label = { Text(if (type == "CLIP") "点一下要自动复制的内容" else "目标局域网/Webhook 网址") },
+                        maxLines = 4
                     )
                 }
             },
@@ -790,7 +794,7 @@ internal fun MacroPadScreen(
                         macros = next
                         showAddDialog = false
                     }
-                }) { Text("添加") }
+                }) { Text("保存") }
             },
             dismissButton = { TextButton(onClick = { showAddDialog = false }) { Text("取消") } }
         )
@@ -798,7 +802,7 @@ internal fun MacroPadScreen(
 }
 
 // ============================================================================
-// 模式七：局域网实时监控摄像头 + 定时延时抓拍（存文件库）
+// 模式七：局域网高清高帧率实时监控 + 定时延时抓拍
 // ============================================================================
 @Suppress("DEPRECATION")
 @Composable
@@ -820,14 +824,20 @@ internal fun LanCamScreen(
     }
     var camRunning by remember { mutableStateOf(false) }
     var useFront by remember { mutableStateOf(false) }
-    var timelapseSec by remember { mutableIntStateOf(0) } // 0=关, 5/15/30/60
+    var torchOn by remember { mutableStateOf(false) }
+    var qualityLevel by remember { mutableIntStateOf(1) } // 0=省流(640), 1=高清(1280x720), 2=超清(1920x1080)
+    var timelapseSec by remember { mutableIntStateOf(0) }
     var savedShots by remember { mutableIntStateOf(0) }
-    var statusText by remember { mutableStateOf("点击开启监控后，主力机扫码即可看实时画面") }
+    var liveFps by remember { mutableIntStateOf(0) }
+    var statusText by remember { mutableStateOf("已优化高清高帧率推流（默认 720P 异步编码），开启后扫码即看") }
 
     val camServer = remember { LanCameraServer() }
     val cameraHolder = remember { arrayOfNulls<Camera>(1) }
-    var lastFrameMs by remember { mutableStateOf(0L) }
+    val encodeExecutor = remember { Executors.newSingleThreadExecutor() }
+    val encodingBusy = remember { AtomicBoolean(false) }
     var lastShotMs by remember { mutableStateOf(0L) }
+    var fpsWindowStart by remember { mutableStateOf(System.currentTimeMillis()) }
+    var fpsCount by remember { mutableIntStateOf(0) }
 
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasPerm = granted
@@ -845,6 +855,7 @@ internal fun LanCamScreen(
             cameraHolder[0]?.release()
         }
         cameraHolder[0] = null
+        liveFps = 0
     }
 
     fun startCameraOnTexture(surface: SurfaceTexture) {
@@ -857,44 +868,84 @@ internal fun LanCamScreen(
             }
             val cam = Camera.open(camId)
             val params = cam.parameters
+            val targetW = when (qualityLevel) {
+                0 -> 640
+                2 -> 1920
+                else -> 1280
+            }
+            val targetH = when (qualityLevel) {
+                0 -> 480
+                2 -> 1080
+                else -> 720
+            }
+            val jpegQ = when (qualityLevel) {
+                0 -> 68
+                2 -> 82
+                else -> 76
+            }
             val bestSize = params.supportedPreviewSizes
-                ?.minByOrNull { kotlin.math.abs(it.width - 640) + kotlin.math.abs(it.height - 480) }
+                ?.minByOrNull { abs(it.width - targetW) + abs(it.height - targetH) }
             if (bestSize != null) {
                 params.setPreviewSize(bestSize.width, bestSize.height)
             }
             params.previewFormat = ImageFormat.NV21
+            // 优先选高帧率范围（如 24~30fps）
+            val bestFps = params.supportedPreviewFpsRange?.maxByOrNull { it[1] }
+            if (bestFps != null) {
+                runCatching { params.setPreviewFpsRange(bestFps[0], bestFps[1]) }
+            }
+            if (params.supportedFocusModes?.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO) == true) {
+                params.focusMode = Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO
+            }
+            if (!useFront && torchOn && params.supportedFlashModes?.contains(Camera.Parameters.FLASH_MODE_TORCH) == true) {
+                params.flashMode = Camera.Parameters.FLASH_MODE_TORCH
+            }
             cam.parameters = params
             cam.setDisplayOrientation(90)
             cam.setPreviewTexture(surface)
+
             val actualSize = cam.parameters.previewSize
             val w = actualSize.width
             val h = actualSize.height
+
             cam.setPreviewCallback { data, _ ->
                 if (data == null) return@setPreviewCallback
-                val now = System.currentTimeMillis()
-                if (now - lastFrameMs < 200L) return@setPreviewCallback
-                lastFrameMs = now
-                runCatching {
-                    val yuv = YuvImage(data, ImageFormat.NV21, w, h, null)
-                    val baos = ByteArrayOutputStream()
-                    yuv.compressToJpeg(Rect(0, 0, w, h), 60, baos)
-                    val jpg = baos.toByteArray()
-                    camServer.updateFrame(jpg)
+                if (!encodingBusy.compareAndSet(false, true)) return@setPreviewCallback
+                val copy = data.copyOf()
+                encodeExecutor.execute {
+                    try {
+                        val yuv = YuvImage(copy, ImageFormat.NV21, w, h, null)
+                        val baos = ByteArrayOutputStream(64 * 1024)
+                        yuv.compressToJpeg(Rect(0, 0, w, h), jpegQ, baos)
+                        val jpg = baos.toByteArray()
+                        camServer.updateFrame(jpg)
 
-                    val tl = timelapseSec
-                    if (tl > 0 && now - lastShotMs >= tl * 1000L) {
-                        lastShotMs = now
-                        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(now))
-                        val outFile = File(NetworkUtils.getVaultDir(context), "cam_$ts.jpg")
-                        FileOutputStream(outFile).use { it.write(jpg) }
-                        savedShots += 1
+                        val now = System.currentTimeMillis()
+                        fpsCount += 1
+                        if (now - fpsWindowStart >= 1000L) {
+                            liveFps = fpsCount
+                            fpsCount = 0
+                            fpsWindowStart = now
+                        }
+
+                        val tl = timelapseSec
+                        if (tl > 0 && now - lastShotMs >= tl * 1000L) {
+                            lastShotMs = now
+                            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(now))
+                            val outFile = File(NetworkUtils.getVaultDir(context), "cam_$ts.jpg")
+                            FileOutputStream(outFile).use { it.write(jpg) }
+                            savedShots += 1
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        encodingBusy.set(false)
                     }
                 }
             }
             cam.startPreview()
             cameraHolder[0] = cam
             camServer.start(camPort)
-            statusText = "监控运行中 ($w×$h) · 局域网可实时观看"
+            statusText = "高清推流中 ($w×$h · ${liveFps}fps)"
         }.onFailure { err ->
             statusText = "启动相机失败：${err.message}"
             camRunning = false
@@ -905,6 +956,7 @@ internal fun LanCamScreen(
         onDispose {
             releaseCamera()
             camServer.stop()
+            runCatching { encodeExecutor.shutdownNow() }
         }
     }
 
@@ -933,7 +985,7 @@ internal fun LanCamScreen(
                 camServer.stop()
                 onBack()
             }) { Text("← 返回", color = p.green) }
-            Text("模式七 · 局域网监控", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+            Text("模式七 · 高清局域网监控", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.textMain)
             Switch(
                 checked = camRunning,
                 onCheckedChange = { on ->
@@ -956,12 +1008,17 @@ internal fun LanCamScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(statusText, fontSize = 12.sp, color = if (camRunning) p.green else p.textSub)
+            Text(
+                text = if (camRunning) "监控运行中 · 实时约 ${liveFps} FPS（不卡顿）" else statusText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (camRunning) p.green else p.textSub
+            )
             if (camRunning && hasPerm) {
                 AndroidView(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(180.dp)
+                        .height(190.dp)
                         .clip(RoundedCornerShape(10.dp)),
                     factory = { ctx ->
                         TextureView(ctx).apply {
@@ -982,7 +1039,7 @@ internal fun LanCamScreen(
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("主力机浏览器扫码看画面：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.green)
+                    Text("另一台手机扫码看高清画面：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.green)
                     Text(camUrl, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.textMain)
                     OutlinedButton(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -996,7 +1053,6 @@ internal fun LanCamScreen(
             }
         }
 
-        // 摄像头切换 & 延时抓拍
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1006,11 +1062,32 @@ internal fun LanCamScreen(
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            Text("清晰度档位（切换后重开开关生效）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(0 to "流畅 480P", 1 to "高清 720P", 2 to "超清 1080P").forEach { (lv, label) ->
+                    val sel = qualityLevel == lv
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (sel) p.cyan else p.cardInner)
+                            .clickable { qualityLevel = lv }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.onAccent else p.textMain)
+                    }
+                }
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("使用前置摄像头（需重开生效）", fontSize = 12.sp, color = p.textMain)
+                Text("使用前置摄像头（需重开）", fontSize = 12.sp, color = p.textMain)
                 Switch(checked = useFront, onCheckedChange = { useFront = it })
             }
-            Text("定时延时抓拍（自动存入模式三文件库，已拍 $savedShots 张）", fontSize = 12.sp, color = p.textSub)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("后置闪光灯补光（需重开）", fontSize = 12.sp, color = p.textMain)
+                Switch(checked = torchOn, onCheckedChange = { torchOn = it })
+            }
+            Text("定时延时抓拍（存到模式三文件库，已拍 $savedShots 张）", fontSize = 12.sp, color = p.textSub)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf(0 to "关", 5 to "5秒", 15 to "15秒", 30 to "30秒", 60 to "60秒").forEach { (sec, label) ->
                     val sel = timelapseSec == sec
@@ -1063,7 +1140,6 @@ internal fun WebPortalScreen(
             }
         }
 
-        // 网址直达栏
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 value = quickUrl,

@@ -8,6 +8,7 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class LanCameraServer {
@@ -15,11 +16,17 @@ class LanCameraServer {
     private var serverSocket: ServerSocket? = null
     private val pool = Executors.newCachedThreadPool()
     private val latestJpeg = AtomicReference<ByteArray?>(null)
+    private val frameSeq = AtomicLong(0L)
+    private val frameLock = Object()
 
     fun isRunning(): Boolean = running.get()
 
     fun updateFrame(jpegBytes: ByteArray) {
         latestJpeg.set(jpegBytes)
+        frameSeq.incrementAndGet()
+        synchronized(frameLock) {
+            frameLock.notifyAll()
+        }
     }
 
     fun start(port: Int = 8091) {
@@ -44,6 +51,9 @@ class LanCameraServer {
 
     fun stop() {
         running.set(false)
+        synchronized(frameLock) {
+            frameLock.notifyAll()
+        }
         runCatching { serverSocket?.close() }
         serverSocket = null
         latestJpeg.set(null)
@@ -51,6 +61,7 @@ class LanCameraServer {
 
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
+            runCatching { sock.tcpNoDelay = true }
             sock.soTimeout = 30_000
             val input = BufferedInputStream(sock.getInputStream())
             val output = sock.getOutputStream()
@@ -69,21 +80,23 @@ class LanCameraServer {
                         <head>
                         <meta charset="UTF-8">
                         <meta name="viewport" content="width=device-width,initial-scale=1.0">
-                        <title>极客中枢 · 局域网实时监控</title>
+                        <title>极客中枢 · 高清实时监控</title>
                         <style>
-                          body { margin:0; background:#0b1220; color:#f1f5f9; font-family:sans-serif; display:flex; flex-direction:column; align-items:center; padding:14px; }
-                          h2 { font-size:16px; color:#38bdf8; margin:4px 0 12px; }
-                          img { width:100%; max-width:720px; border-radius:12px; border:1px solid #26354f; background:#000; }
-                          .bar { margin-top:12px; display:flex; gap:10px; }
-                          a, button { background:#0284c7; color:#fff; border:none; border-radius:8px; padding:8px 14px; font-size:13px; text-decoration:none; cursor:pointer; }
+                          * { box-sizing:border-box; }
+                          body { margin:0; background:#0b1220; color:#f1f5f9; font-family:-apple-system,sans-serif; display:flex; flex-direction:column; align-items:center; padding:12px; }
+                          h2 { font-size:16px; color:#38bdf8; margin:4px 0 10px; }
+                          img { width:100%; max-width:960px; border-radius:12px; border:1px solid #26354f; background:#000; display:block; }
+                          .bar { margin-top:12px; display:flex; gap:10px; flex-wrap:wrap; justify-content:center; }
+                          a, button { background:#0284c7; color:#fff; border:none; border-radius:8px; padding:9px 16px; font-size:13px; text-decoration:none; cursor:pointer; font-weight:600; }
+                          button.sec { background:#1e293b; border:1px solid #334155; }
                         </style>
                         </head>
                         <body>
-                          <h2>极客中枢 · 局域网实时画面</h2>
-                          <img id="cam" src="/stream" alt="等待画面..." />
+                          <h2>极客中枢 · 局域网高清实时监控</h2>
+                          <img id="cam" src="/stream" alt="正在连接高清画面..." />
                           <div class="bar">
-                            <a href="/snap" download="pockethub_snap.jpg">抓拍一张</a>
-                            <button onclick="document.getElementById('cam').src='/stream?t='+Date.now()">重连画面</button>
+                            <a href="/snap" download="pockethub_hd_snap.jpg">抓拍高清照片</a>
+                            <button class="sec" onclick="document.getElementById('cam').src='/stream?t='+Date.now()">刷新重连</button>
                           </div>
                         </body>
                         </html>
@@ -102,26 +115,32 @@ class LanCameraServer {
                     val header = "HTTP/1.1 200 OK\r\n" +
                         "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n" +
                         "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
+                        "Pragma: no-cache\r\n" +
                         "Access-Control-Allow-Origin: *\r\n" +
                         "Connection: close\r\n\r\n"
                     output.write(header.toByteArray(StandardCharsets.UTF_8))
                     output.flush()
+                    var lastSentSeq = -1L
                     while (running.get()) {
-                        val frame = latestJpeg.get()
-                        if (frame != null) {
-                            val partHeader = "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.size}\r\n\r\n"
-                            try {
-                                output.write(partHeader.toByteArray(StandardCharsets.UTF_8))
-                                output.write(frame)
-                                output.write("\r\n".toByteArray(StandardCharsets.UTF_8))
-                                output.flush()
-                            } catch (_: Exception) {
-                                break
+                        var curSeq = frameSeq.get()
+                        if (curSeq == lastSentSeq) {
+                            synchronized(frameLock) {
+                                if (running.get() && frameSeq.get() == lastSentSeq) {
+                                    runCatching { frameLock.wait(120L) }
+                                }
                             }
+                            curSeq = frameSeq.get()
+                            if (curSeq == lastSentSeq) continue
                         }
+                        val frame = latestJpeg.get() ?: continue
+                        lastSentSeq = curSeq
+                        val partHeader = "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.size}\r\n\r\n"
                         try {
-                            Thread.sleep(200L)
-                        } catch (_: InterruptedException) {
+                            output.write(partHeader.toByteArray(StandardCharsets.UTF_8))
+                            output.write(frame)
+                            output.write("\r\n".toByteArray(StandardCharsets.UTF_8))
+                            output.flush()
+                        } catch (_: Exception) {
                             break
                         }
                     }

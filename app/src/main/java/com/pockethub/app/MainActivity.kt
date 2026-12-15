@@ -381,6 +381,47 @@ private fun PocketHubRoot(cfg: HubConfig, tick: Int, p: HubPalette) {
             p = p,
             onBack = { currentScreen = 0 }
         )
+        10 -> DeskLampScreen(
+            p = p,
+            onBack = { currentScreen = 0 }
+        )
+        11 -> LedBannerScreen(
+            p = p,
+            onBack = { currentScreen = 0 }
+        )
+        12 -> QuickMemoScreen(
+            p = p,
+            onBack = { currentScreen = 0 }
+        )
+        13 -> CountdownHabitScreen(
+            p = p,
+            onBack = { currentScreen = 0 }
+        )
+        14 -> NetToolsScreen(
+            p = p,
+            lanIp = lanIp,
+            onBack = { currentScreen = 0 }
+        )
+        15 -> CounterWoodenFishScreen(
+            p = p,
+            onBack = { currentScreen = 0 }
+        )
+        16 -> DecibelMeterScreen(
+            p = p,
+            onBack = { currentScreen = 0 }
+        )
+        17 -> CalcConverterScreen(
+            p = p,
+            onBack = { currentScreen = 0 }
+        )
+        18 -> QrPasswordToolScreen(
+            p = p,
+            onBack = { currentScreen = 0 }
+        )
+        19 -> HardwareMonitorScreen(
+            p = p,
+            onBack = { currentScreen = 0 }
+        )
     }
 
     if (showSettingsDialog) {
@@ -620,8 +661,8 @@ private fun HomeSelectorScreen(
         CompactModeRow(
             p = p,
             badge = "模式六",
-            title = "快捷宏键盘",
-            subtitle = "大按钮桌面控制台 · 一键发剪贴板或局域网指令",
+            title = "快捷短语板（点一下就复制）",
+            subtitle = "存好常用地址/话术/命令 · 点一下自动同步到剪贴板",
             accent = p.amber,
             onClick = { onEnterMode(7) }
         )
@@ -629,8 +670,8 @@ private fun HomeSelectorScreen(
         CompactModeRow(
             p = p,
             badge = "模式七",
-            title = "局域网监控 / 延时拍",
-            subtitle = "扫码实时看画面 · 定时抓拍自动存文件库",
+            title = "高清局域网监控 / 延时拍",
+            subtitle = "720P/1080P 高帧率防卡顿 · 闪光灯补光 · 定时抓拍",
             accent = p.green,
             onClick = { onEnterMode(8) }
         )
@@ -642,6 +683,96 @@ private fun HomeSelectorScreen(
             subtitle = "复用火狐极速内核 · 常用站点与网址直达秒开",
             accent = p.cyan,
             onClick = { onEnterMode(9) }
+        )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式九",
+            title = "桌面补光灯 & 手电筒",
+            subtitle = "冷/暖/护眼/柔粉全屏补光 · 无级调亮 · 后置手电筒",
+            accent = p.amber,
+            onClick = { onEnterMode(10) }
+        )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式十",
+            title = "桌面手持弹幕 / 提醒牌",
+            subtitle = "大字横屏/竖屏常亮 · 勿扰提示/挪车电话/接人招牌",
+            accent = p.purple,
+            onClick = { onEnterMode(11) }
+        )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式十一",
+            title = "极速便签 / 草稿本",
+            subtitle = "断网秒记灵感/账单/备忘 · 一键复制到跨设备剪贴板",
+            accent = p.cyan,
+            onClick = { onEnterMode(12) }
+        )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式十二",
+            title = "倒数日 & 习惯打卡",
+            subtitle = "重要日子倒计时 · 每日打卡记录连续坚持天数",
+            accent = p.green,
+            onClick = { onEnterMode(13) }
+        )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式十三",
+            title = "网络延迟 & 连通诊断",
+            subtitle = "一键测百度/GitHub/DeepSeek/Google 延迟与端口",
+            accent = p.cyan,
+            onClick = { onEnterMode(14) }
+        )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式十四",
+            title = "电子木鱼 & 多功能计数器",
+            subtitle = "解压敲木鱼带震动 · 喝水/运动/盘点多组独立计数",
+            accent = p.amber,
+            onClick = { onEnterMode(15) }
+        )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式十五",
+            title = "环境分贝仪 / 噪音监测",
+            subtitle = "实时检测房间/装修噪音分贝 · 记录峰值与平均噪音",
+            accent = p.purple,
+            onClick = { onEnterMode(16) }
+        )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式十六",
+            title = "大字计算器 & 电工换算",
+            subtitle = "防误触大按钮计算 · 功率/电流/电费估算与单位换算",
+            accent = p.green,
+            onClick = { onEnterMode(17) }
+        )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式十七",
+            title = "离线二维码 & 强密码生成",
+            subtitle = "网址/WiFi 秒变高清二维码 · 一键生成高强度随机密码",
+            accent = p.cyan,
+            onClick = { onEnterMode(18) }
+        )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式十八",
+            title = "硬件体检 & 电池监控",
+            subtitle = "电池温度/电压/健康度 · 内存/存储占用与本机状态",
+            accent = p.amber,
+            onClick = { onEnterMode(19) }
         )
     }
 }
@@ -1942,7 +2073,7 @@ private fun LanClipboardScreen(
         ) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("另一台手机扫码直连剪贴板：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.purple)
+                    Text("另一台手机扫码直连（1 分钟内上传自动复制）：", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.purple)
                     Text(clipUrl, fontSize = 12.sp, color = p.textSub)
                 }
                 QrCodeCard(url = clipUrl, size = 92.dp, borderColor = p.purple.copy(alpha = 0.45f))

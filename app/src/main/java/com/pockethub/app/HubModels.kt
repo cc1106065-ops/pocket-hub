@@ -99,6 +99,26 @@ data class WebBookmark(
     val url: String
 )
 
+data class QuickMemo(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val content: String,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+data class CountdownItem(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val title: String,
+    val targetDate: String = "",
+    val streakDays: Int = 0,
+    val lastCheckDate: String = ""
+)
+
+data class TallyCounter(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val name: String,
+    val count: Int = 0
+)
+
 data class HubConfig(
     val apiPort: Int = 8080,
     val filePort: Int = 8090,
@@ -690,10 +710,10 @@ object HubStore {
         val raw = sp.getString("macro_buttons_v1", null)
         if (raw == null) {
             val defaults = listOf(
-                MacroButton(id = "m1", label = "推送编译查看命令", actionType = "CLIP", payload = "am start -a android.intent.action.VIEW -d \"https://github.com/cc1106065-ops/pocket-hub/actions\" -p com.android.chrome"),
-                MacroButton(id = "m2", label = "查看编译报错日志", actionType = "CLIP", payload = "ID=\$(gh run list -R cc1106065-ops/pocket-hub -L 1 --json databaseId -q '.[0].databaseId') && gh run view \"\$ID\" -R cc1106065-ops/pocket-hub --log-failed | tail -n 30"),
-                MacroButton(id = "m3", label = "常用回复：收到", actionType = "CLIP", payload = "收到，马上处理。"),
-                MacroButton(id = "m4", label = "测试本机服务", actionType = "HTTP_GET", payload = "http://127.0.0.1:8080/v1/models")
+                MacroButton(id = "m1", label = "常用回复：收到", actionType = "CLIP", payload = "收到，马上处理，稍等一会儿回你。"),
+                MacroButton(id = "m2", label = "AI 精简总结指令", actionType = "CLIP", payload = "请用最通俗的大白话，分 3 点总结下面这段内容的核心重点："),
+                MacroButton(id = "m3", label = "打开 GitHub 编译页", actionType = "CLIP", payload = "am start -a android.intent.action.VIEW -d \"https://github.com/cc1106065-ops/pocket-hub/actions\" -p com.android.chrome"),
+                MacroButton(id = "m4", label = "查本机中转服务状态", actionType = "HTTP_GET", payload = "http://127.0.0.1:8080/v1/models")
             )
             saveMacros(context, defaults)
             return defaults
@@ -773,6 +793,130 @@ object HubStore {
         }
         context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
             .putString("web_bookmarks_v1", arr.toString())
+            .apply()
+    }
+
+
+    fun loadMemos(context: Context): List<QuickMemo> {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val raw = sp.getString("quick_memos_v1", null) ?: return emptyList()
+        val list = mutableListOf<QuickMemo>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    QuickMemo(
+                        id = o.optString("id", UUID.randomUUID().toString().take(8)),
+                        content = o.optString("content", ""),
+                        updatedAt = o.optLong("updatedAt", System.currentTimeMillis())
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun saveMemos(context: Context, list: List<QuickMemo>) {
+        val arr = JSONArray()
+        list.take(100).forEach { m ->
+            arr.put(JSONObject().apply {
+                put("id", m.id)
+                put("content", m.content)
+                put("updatedAt", m.updatedAt)
+            })
+        }
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString("quick_memos_v1", arr.toString())
+            .apply()
+    }
+
+    fun loadCountdowns(context: Context): List<CountdownItem> {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val raw = sp.getString("countdown_habits_v1", null)
+        if (raw == null) {
+            val defaults = listOf(
+                CountdownItem(id = "cd1", title = "每日阅读 30 分钟", targetDate = "", streakDays = 0, lastCheckDate = ""),
+                CountdownItem(id = "cd2", title = "每日喝水 / 拉伸打卡", targetDate = "", streakDays = 0, lastCheckDate = "")
+            )
+            saveCountdowns(context, defaults)
+            return defaults
+        }
+        val list = mutableListOf<CountdownItem>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    CountdownItem(
+                        id = o.optString("id", UUID.randomUUID().toString().take(8)),
+                        title = o.optString("title", "项目"),
+                        targetDate = o.optString("targetDate", ""),
+                        streakDays = o.optInt("streakDays", 0),
+                        lastCheckDate = o.optString("lastCheckDate", "")
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun saveCountdowns(context: Context, list: List<CountdownItem>) {
+        val arr = JSONArray()
+        list.take(60).forEach { it ->
+            arr.put(JSONObject().apply {
+                put("id", it.id)
+                put("title", it.title)
+                put("targetDate", it.targetDate)
+                put("streakDays", it.streakDays)
+                put("lastCheckDate", it.lastCheckDate)
+            })
+        }
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString("countdown_habits_v1", arr.toString())
+            .apply()
+    }
+
+    fun loadCounters(context: Context): List<TallyCounter> {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val raw = sp.getString("tally_counters_v1", null)
+        if (raw == null) {
+            val defaults = listOf(
+                TallyCounter(id = "c1", name = "电子木鱼（功德）", count = 0),
+                TallyCounter(id = "c2", name = "每日喝水杯数", count = 0),
+                TallyCounter(id = "c3", name = "俯卧撑 / 运动", count = 0)
+            )
+            saveCounters(context, defaults)
+            return defaults
+        }
+        val list = mutableListOf<TallyCounter>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    TallyCounter(
+                        id = o.optString("id", UUID.randomUUID().toString().take(8)),
+                        name = o.optString("name", "计数器"),
+                        count = o.optInt("count", 0)
+                    )
+                )
+            }
+        }
+        return if (list.isEmpty()) listOf(TallyCounter(id = "c1", name = "电子木鱼（功德）", count = 0)) else list
+    }
+
+    fun saveCounters(context: Context, list: List<TallyCounter>) {
+        val arr = JSONArray()
+        list.take(30).forEach { c ->
+            arr.put(JSONObject().apply {
+                put("id", c.id)
+                put("name", c.name)
+                put("count", c.count)
+            })
+        }
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString("tally_counters_v1", arr.toString())
             .apply()
     }
 
