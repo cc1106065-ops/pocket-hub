@@ -13,14 +13,15 @@ typedef enum {
     STP_IMAGE_STATUS_ABORT = 1
 } stp_image_status_t;
 
+/* Exact Gutenprint 5.2.x stp_image_t layout: get_row MUST be slot 4 (before get_appname & conclude)! */
 typedef struct stp_image {
     void (*init)(struct stp_image *image);
     void (*reset)(struct stp_image *image);
     int (*width)(struct stp_image *image);
     int (*height)(struct stp_image *image);
+    stp_image_status_t (*get_row)(struct stp_image *image, unsigned char *data, size_t byte_limit, int row);
     const char *(*get_appname)(struct stp_image *image);
     void (*conclude)(struct stp_image *image);
-    stp_image_status_t (*get_row)(struct stp_image *image, unsigned char *data, size_t byte_limit, int row);
     void *rep;
 } stp_image_t;
 
@@ -187,6 +188,7 @@ typedef struct {
     const unsigned char *rgb;
     int width;
     int height;
+    int rows_read;
 } rgb_rep_t;
 
 static void img_noop(stp_image_t *img) { (void)img; }
@@ -199,6 +201,7 @@ static stp_image_status_t img_get_row(stp_image_t *img, unsigned char *data, siz
     size_t row_bytes = (size_t)r->width * 3;
     size_t to_copy = row_bytes < byte_limit ? row_bytes : byte_limit;
     memcpy(data, r->rgb + (size_t)row * row_bytes, to_copy);
+    r->rows_read++;
     return STP_IMAGE_STATUS_OK;
 }
 
@@ -363,7 +366,7 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
     long result = -2L;
     int need_ivec_wrap = 0;
     long raw_bytes = 0L;
-    int verified = 0, st1 = 0, st2 = 0, st3 = 0;
+    int verified = 0, st1 = 0, st2 = 0, st3 = 0, rows_read_out = 0;
     char hdr_hex[24] = "";
 
     FILE *fp = fopen(out_p, "wb");
@@ -458,7 +461,7 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
         p_stp_set_outfunc(v, file_outfunc);
         p_stp_set_outdata(v, &fo);
 
-        rgb_rep_t rep = { (const unsigned char *)rgb, width, height };
+        rgb_rep_t rep = { (const unsigned char *)rgb, width, height, 0 };
         stp_image_t img;
         memset(&img, 0, sizeof(img));
         img.init = img_noop;
@@ -474,6 +477,7 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
         st2 = p_stp_print(v, &img);
         st3 = p_stp_end_job ? p_stp_end_job(v, &img) : 1;
         raw_bytes = fo.total_bytes;
+        rows_read_out = rep.rows_read;
 
         for (size_t i = 0; i < fo.head_len && i < 6; i++) {
             snprintf(hdr_hex + i * 2, sizeof(hdr_hex) - i * 2, "%02X", fo.head[i]);
@@ -482,11 +486,11 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
         LOGI("Gutenprint job: v=%d s=%d p=%d e=%d pw=%d ph=%d raw=%ld hdr=%s err=%s",
              verified, st1, st2, st3, pw, ph, raw_bytes, hdr_hex, eo.buf);
 
-        /* Must have stp_print success AND real raster payload (>= 512 bytes) */
-        if (st2 == 0 || raw_bytes < 512L) {
+        /* Must have stp_print success, real raster rows read, AND payload (>= 1024 bytes) */
+        if (st2 == 0 || rep.rows_read <= 0 || raw_bytes < 1024L) {
             snprintf(g_last_err, sizeof(g_last_err),
-                     "v=%d s=%d p=%d e=%d raw=%ld hdr=%s %s",
-                     verified, st1, st2, st3, raw_bytes, hdr_hex, eo.buf);
+                     "v=%d s=%d p=%d e=%d rows=%d raw=%ld hdr=%s %s",
+                     verified, st1, st2, st3, rep.rows_read, raw_bytes, hdr_hex, eo.buf);
             result = -3L;
         } else {
             /* If Gutenprint 5.2.8 output raw BJL without <?xml IVEC wrapper, wrap it for Canon iP2700/iP2780 */
@@ -506,8 +510,8 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
             if (wrapped > 0L) {
                 result = wrapped;
                 snprintf(g_last_err, sizeof(g_last_err),
-                         "v=%d p=%d raw=%ldB hdr=%s ivec=wrapped",
-                         verified, st2, raw_bytes, hdr_hex);
+                         "v=%d p=%d rows=%d raw=%ldKB hdr=%s ivec=wrapped",
+                         verified, st2, rows_read_out, raw_bytes / 1024L, hdr_hex);
             } else {
                 snprintf(g_last_err, sizeof(g_last_err),
                          "v=%d p=%d raw=%ldB hdr=%s ivec=wrap_fail",
@@ -515,8 +519,8 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
             }
         } else {
             snprintf(g_last_err, sizeof(g_last_err),
-                     "v=%d p=%d raw=%ldB hdr=%s ivec=native",
-                     verified, st2, raw_bytes, hdr_hex);
+                     "v=%d p=%d rows=%d raw=%ldKB hdr=%s ivec=native",
+                     verified, st2, rows_read_out, raw_bytes / 1024L, hdr_hex);
         }
     }
 
