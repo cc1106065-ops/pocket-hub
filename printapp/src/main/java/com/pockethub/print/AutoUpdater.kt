@@ -26,6 +26,8 @@ object AutoUpdater {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val loopStarted = AtomicBoolean(false)
     private val checkBusy = AtomicBoolean(false)
+    @Volatile
+    private var pendingManualFeedback: Boolean = false
     private val manualExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "DirectPrint-ManualUpdate").apply { isDaemon = true }
     }
@@ -97,8 +99,8 @@ object AutoUpdater {
     fun triggerCheckNow(context: Context, isManual: Boolean) {
         val appCtx = context.applicationContext
         if (isManual) {
+            pendingManualFeedback = true
             if (checkBusy.get()) {
-                // 已有检测/下载在进行中，刷新界面提示即可
                 if (bannerMessage.isBlank()) {
                     updateUi("🔄 正在检测更新中...", busy = true)
                 }
@@ -118,15 +120,16 @@ object AutoUpdater {
                 updateUi("🔄 正在手动检测更新...", busy = true)
             }
             val remote = checkLatest()
+            val showManual = isManual || pendingManualFeedback
             if (remote == null) {
-                if (isManual) {
+                if (showManual) {
                     updateUi("⚠️ 检测更新失败（请检查网络），后台将继续每5秒自动重试", busy = false, autoClearMs = 4000L)
                 }
                 return
             }
 
             if (remote.versionCode <= BuildConfig.VERSION_CODE) {
-                if (isManual) {
+                if (showManual) {
                     updateUi("✅ 当前已是最新版本 v${BuildConfig.VERSION_NAME}", busy = false, autoClearMs = 3000L)
                 }
                 return
@@ -174,6 +177,7 @@ object AutoUpdater {
                 updateUi("", busy = false)
             }
         } finally {
+            pendingManualFeedback = false
             checkBusy.set(false)
             if (isCheckingOrUpdating) {
                 isCheckingOrUpdating = false

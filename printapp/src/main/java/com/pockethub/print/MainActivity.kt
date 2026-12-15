@@ -455,6 +455,8 @@ private fun DirectPrintRoot(
         val pagesDesc = pagesToPrint.joinToString(",") { "${it + 1}" }
         scope.launch {
             var succeeded = false
+            var totalSentBytes = 0L
+            var lastDiag = ""
             try {
                 for (copyNum in 1..activeOpt.copies) {
                     val copyTag = if (activeOpt.copies > 1) " [第${copyNum}/${activeOpt.copies}份]" else ""
@@ -485,13 +487,14 @@ private fun DirectPrintRoot(
                                 }
                             }
                         }
-                        sendRes.getOrThrow()
+                        totalSentBytes += sendRes.getOrThrow()
+                        lastDiag = GutenBridge.lastError()
                     }
                 }
                 succeeded = true
                 queuedWaitPrint = false
                 retryCount = 0
-                printStatusMsg = "✅ 打印已全部完成（第 $pagesDesc 面 × ${activeOpt.copies} 份）！"
+                printStatusMsg = "✅ 已发送到佳能 iP2780（第 $pagesDesc 面 × ${activeOpt.copies} 份 · ${totalSentBytes / 1024} KB · $lastDiag）"
                 Toast.makeText(context, "打印已全部发送到佳能 iP2780", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
                 if (!queuedWaitPrint) {

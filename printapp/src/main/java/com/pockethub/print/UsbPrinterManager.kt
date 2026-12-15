@@ -57,6 +57,23 @@ object UsbPrinterManager {
         return "$name (VID:${device.vendorId} PID:${device.productId})"
     }
 
+    private fun findPrinterBulkOut(device: UsbDevice): Pair<UsbInterface, UsbEndpoint>? {
+        // 优先匹配标准 USB_CLASS_PRINTER (class 7) 接口，避免误发到多功能机的扫描/控制接口
+        for (pass in 0..1) {
+            for (i in 0 until device.interfaceCount) {
+                val intf = device.getInterface(i)
+                if (pass == 0 && intf.interfaceClass != UsbConstants.USB_CLASS_PRINTER) continue
+                for (e in 0 until intf.endpointCount) {
+                    val ep = intf.getEndpoint(e)
+                    if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK && ep.direction == UsbConstants.USB_DIR_OUT) {
+                        return intf to ep
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     fun sendFileToPrinter(
         context: Context,
         device: UsbDevice,
@@ -69,30 +86,17 @@ object UsbPrinterManager {
             return Result.failure(IllegalStateException("尚未获得 USB 权限"))
         }
 
-        var targetIntf: UsbInterface? = null
-        var bulkOut: UsbEndpoint? = null
-        for (i in 0 until device.interfaceCount) {
-            val intf = device.getInterface(i)
-            for (e in 0 until intf.endpointCount) {
-                val ep = intf.getEndpoint(e)
-                if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK && ep.direction == UsbConstants.USB_DIR_OUT) {
-                    targetIntf = intf
-                    bulkOut = ep
-                    break
-                }
-            }
-            if (bulkOut != null) break
-        }
-
-        val intf = targetIntf ?: return Result.failure(IllegalStateException("未找到打印机 BULK OUT 端点"))
-        val epOut = bulkOut ?: return Result.failure(IllegalStateException("未找到输出端点"))
+        val pair = findPrinterBulkOut(device)
+            ?: return Result.failure(IllegalStateException("未找到打印机 BULK OUT 端点"))
+        val intf = pair.first
+        val epOut = pair.second
 
         val conn = runCatching { um.openDevice(device) }.getOrNull()
             ?: return Result.failure(IllegalStateException("无法打开 USB 打印机连接"))
 
         return try {
             if (!conn.claimInterface(intf, true)) {
-                return Result.failure(IllegalStateException("占用 USB 接口失败"))
+                return Result.failure(IllegalStateException("占用 USB 接口失败 (if=${intf.id})"))
             }
             val total = prnFile.length().coerceAtLeast(1L)
             var sent = 0L
@@ -103,7 +107,9 @@ object UsbPrinterManager {
                     if (read <= 0) break
                     var off = 0
                     while (off < read) {
-                        val n = conn.bulkTransfer(epOut, buf.copyOfRange(off, read), read - off, 15_000)
+                        val chunkLen = read - off
+                        val chunk = if (off == 0 && chunkLen == buf.size) buf else buf.copyOfRange(off, read)
+                        val n = conn.bulkTransfer(epOut, chunk, chunkLen, 20_000)
                         if (n <= 0) {
                             return Result.failure(IllegalStateException("USB 传输中断 (sent=$sent/$total, ret=$n)"))
                         }

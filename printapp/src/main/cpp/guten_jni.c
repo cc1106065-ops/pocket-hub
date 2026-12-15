@@ -32,7 +32,9 @@ typedef int (*fn_stp_get_printer_count)(void);
 typedef const void *(*fn_stp_get_printer_by_driver)(const char *driver);
 typedef void *(*fn_stp_vars_create)(void);
 typedef void (*fn_stp_vars_destroy)(void *v);
-typedef void (*fn_stp_set_printer_defaults)(void *v, const void *printer, const char *ppd_file);
+typedef const void *(*fn_stp_default_settings)(void);
+typedef void (*fn_stp_vars_copy)(void *vd, const void *vs);
+typedef void (*fn_stp_set_printer_defaults)(void *v, const void *printer);
 typedef void (*fn_stp_set_driver)(void *v, const char *driver);
 typedef void (*fn_stp_set_string_parameter)(void *v, const char *parameter, const char *value);
 typedef void (*fn_stp_clear_string_parameter)(void *v, const char *parameter);
@@ -63,6 +65,8 @@ static fn_stp_get_printer_count p_stp_get_printer_count = NULL;
 static fn_stp_get_printer_by_driver p_stp_get_printer_by_driver = NULL;
 static fn_stp_vars_create p_stp_vars_create = NULL;
 static fn_stp_vars_destroy p_stp_vars_destroy = NULL;
+static fn_stp_default_settings p_stp_default_settings = NULL;
+static fn_stp_vars_copy p_stp_vars_copy = NULL;
 static fn_stp_set_printer_defaults p_stp_set_printer_defaults = NULL;
 static fn_stp_set_driver p_stp_set_driver = NULL;
 static fn_stp_set_string_parameter p_stp_set_string_parameter = NULL;
@@ -84,6 +88,42 @@ static fn_stp_verify p_stp_verify = NULL;
 static fn_stp_start_job p_stp_start_job = NULL;
 static fn_stp_print p_stp_print = NULL;
 static fn_stp_end_job p_stp_end_job = NULL;
+
+/* Canon PIXMA iP2700/iP2780 IVEC XML job handshake (bidi=0 unidirectional) */
+static const char *CANON_IVEC_START =
+    "<?xml version=\"1.0\" encoding=\"utf-8\" ?>"
+    "<cmd xmlns:ivec=\"http://www.canon.com/ns/cmd/2008/07/common/\">"
+    "<ivec:contents>"
+    "<ivec:operation>StartJob</ivec:operation>"
+    "<ivec:param_set servicetype=\"print\">"
+    "<ivec:jobID>00000001</ivec:jobID>"
+    "<ivec:bidi>0</ivec:bidi>"
+    "</ivec:param_set>"
+    "</ivec:contents>"
+    "</cmd>"
+    "<?xml version=\"1.0\" encoding=\"utf-8\" ?>"
+    "<cmd xmlns:ivec=\"http://www.canon.com/ns/cmd/2008/07/common/\" "
+    "xmlns:vcn=\"http://www.canon.com/ns/cmd/2008/07/canon/\">"
+    "<ivec:contents>"
+    "<ivec:operation>VendorCmd</ivec:operation>"
+    "<ivec:param_set servicetype=\"print\">"
+    "<vcn:ijoperation>ModeShift</vcn:ijoperation>"
+    "<vcn:ijmode>1</vcn:ijmode>"
+    "<ivec:jobID>00000001</ivec:jobID>"
+    "</ivec:param_set>"
+    "</ivec:contents>"
+    "</cmd>";
+
+static const char *CANON_IVEC_END =
+    "<?xml version=\"1.0\" encoding=\"utf-8\" ?>"
+    "<cmd xmlns:ivec=\"http://www.canon.com/ns/cmd/2008/07/common/\">"
+    "<ivec:contents>"
+    "<ivec:operation>EndJob</ivec:operation>"
+    "<ivec:param_set servicetype=\"print\">"
+    "<ivec:jobID>00000001</ivec:jobID>"
+    "</ivec:param_set>"
+    "</ivec:contents>"
+    "</cmd>";
 
 static int ensure_loaded(const char *so_path, const char *data_path) {
     if (g_inited) return 1;
@@ -110,6 +150,8 @@ static int ensure_loaded(const char *so_path, const char *data_path) {
     p_stp_get_printer_by_driver = (fn_stp_get_printer_by_driver)dlsym(g_lib, "stp_get_printer_by_driver");
     p_stp_vars_create = (fn_stp_vars_create)dlsym(g_lib, "stp_vars_create");
     p_stp_vars_destroy = (fn_stp_vars_destroy)dlsym(g_lib, "stp_vars_destroy");
+    p_stp_default_settings = (fn_stp_default_settings)dlsym(g_lib, "stp_default_settings");
+    p_stp_vars_copy = (fn_stp_vars_copy)dlsym(g_lib, "stp_vars_copy");
     p_stp_set_printer_defaults = (fn_stp_set_printer_defaults)dlsym(g_lib, "stp_set_printer_defaults");
     p_stp_set_driver = (fn_stp_set_driver)dlsym(g_lib, "stp_set_driver");
     p_stp_set_string_parameter = (fn_stp_set_string_parameter)dlsym(g_lib, "stp_set_string_parameter");
@@ -163,11 +205,19 @@ static stp_image_status_t img_get_row(stp_image_t *img, unsigned char *data, siz
 typedef struct {
     FILE *fp;
     long total_bytes;
+    unsigned char head[16];
+    size_t head_len;
 } file_out_t;
 
 static void file_outfunc(void *data, const char *buffer, size_t bytes) {
     file_out_t *fo = (file_out_t *)data;
     if (fo && fo->fp && bytes > 0) {
+        if (fo->head_len < sizeof(fo->head)) {
+            size_t need = sizeof(fo->head) - fo->head_len;
+            size_t copy = bytes < need ? bytes : need;
+            memcpy(fo->head + fo->head_len, buffer, copy);
+            fo->head_len += copy;
+        }
         fwrite(buffer, 1, bytes, fo->fp);
         fo->total_bytes += (long)bytes;
     }
@@ -190,7 +240,6 @@ static void err_outfunc(void *data, const char *buffer, size_t bytes) {
     }
 }
 
-/* Fill a parameter only if currently unset */
 static void set_if_unset(void *v, const char *key, const char *val) {
     if (!p_stp_set_string_parameter || !val || !val[0]) return;
     const char *cur = p_stp_get_string_parameter ? p_stp_get_string_parameter(v, key) : NULL;
@@ -199,7 +248,6 @@ static void set_if_unset(void *v, const char *key, const char *val) {
     }
 }
 
-/* Try overriding an optional parameter ONLY when v is already valid; revert if stp_verify rejects it */
 static void try_override_param(void *v, const char *key, const char *val) {
     if (!p_stp_set_string_parameter || !val || !val[0]) return;
     char prev[128] = "";
@@ -219,6 +267,36 @@ static void try_override_param(void *v, const char *key, const char *val) {
             p_stp_clear_string_parameter(v, key);
         }
     }
+}
+
+/* Wrap a raw BJL file in Canon IVEC StartJob/ModeShift ... EndJob XML if not already wrapped */
+static long wrap_file_with_ivec(const char *path) {
+    char tmp_path[1024];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.ivec", path);
+    FILE *in = fopen(path, "rb");
+    if (!in) return -1L;
+    FILE *out = fopen(tmp_path, "wb");
+    if (!out) {
+        fclose(in);
+        return -1L;
+    }
+    size_t start_len = strlen(CANON_IVEC_START);
+    size_t end_len = strlen(CANON_IVEC_END);
+    long total = 0L;
+    total += (long)fwrite(CANON_IVEC_START, 1, start_len, out);
+    unsigned char buf[16384];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        total += (long)fwrite(buf, 1, n, out);
+    }
+    total += (long)fwrite(CANON_IVEC_END, 1, end_len, out);
+    fclose(in);
+    fclose(out);
+    if (rename(tmp_path, path) != 0) {
+        remove(tmp_path);
+        return -1L;
+    }
+    return total;
 }
 
 JNIEXPORT jstring JNICALL
@@ -283,14 +361,23 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
     jbyte *rgb = (*env)->GetByteArrayElements(env, rgbData, NULL);
 
     long result = -2L;
+    int need_ivec_wrap = 0;
+    long raw_bytes = 0L;
+    int verified = 0, st1 = 0, st2 = 0, st3 = 0;
+    char hdr_hex[24] = "";
+
     FILE *fp = fopen(out_p, "wb");
     if (fp && rgb) {
         const void *printer = p_stp_get_printer_by_driver ? p_stp_get_printer_by_driver(drv) : NULL;
         void *v = p_stp_vars_create();
 
-        /* Always call stp_set_printer_defaults so ALL mandatory Canon parameters are populated! */
+        /* Copy global Gutenprint defaults first, then printer-specific defaults */
+        if (p_stp_default_settings && p_stp_vars_copy) {
+            const void *defs = p_stp_default_settings();
+            if (defs) p_stp_vars_copy(v, defs);
+        }
         if (printer && p_stp_set_printer_defaults) {
-            p_stp_set_printer_defaults(v, printer, NULL);
+            p_stp_set_printer_defaults(v, printer);
         } else if (p_stp_set_driver) {
             p_stp_set_driver(v, drv);
         }
@@ -300,14 +387,13 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
         if (p_stp_set_errfunc) p_stp_set_errfunc(v, err_outfunc);
         if (p_stp_set_errdata) p_stp_set_errdata(v, &eo);
 
-        /* Core image input format */
         if (p_stp_set_string_parameter) {
             p_stp_set_string_parameter(v, "ChannelBitDepth", "8");
             p_stp_set_string_parameter(v, "InputImageType", "RGB");
             p_stp_set_string_parameter(v, "PageSize", ps && ps[0] ? ps : "A4");
         }
 
-        /* Belt-and-suspenders: ensure the 6 mandatory Canon params are never empty */
+        /* Belt-and-suspenders: ensure mandatory Canon params are populated */
         set_if_unset(v, "MediaType", "Plain");
         set_if_unset(v, "InputSlot", "Auto");
         set_if_unset(v, "Resolution", "600x600dpi");
@@ -316,7 +402,6 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
         set_if_unset(v, "DitherAlgorithm", "Adaptive");
         set_if_unset(v, "PrintingMode", "Color");
 
-        /* Query exact media size & imageable area (int points in Gutenprint 5.2.8) */
         int pw = (int)(pagePtW > 50.0 ? pagePtW : 595.0);
         int ph = (int)(pagePtH > 50.0 ? pagePtH : 842.0);
         if (p_stp_get_media_size) {
@@ -345,10 +430,8 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
         if (p_stp_set_width) p_stp_set_width(v, right - left);
         if (p_stp_set_height) p_stp_set_height(v, bottom - top);
 
-        /* Verify baseline first; only override optional user modes if baseline passes */
         int base_ok = p_stp_verify ? p_stp_verify(v) : 1;
         if (!base_ok) {
-            /* Fallback InputSlot/Resolution candidates for Canon iP2700 */
             eo.len = 0; eo.buf[0] = '\0';
             if (p_stp_set_string_parameter) {
                 p_stp_set_string_parameter(v, "InputSlot", "Switch");
@@ -359,6 +442,7 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
         }
         if (base_ok) {
             eo.len = 0; eo.buf[0] = '\0';
+            try_override_param(v, "JobMode", "Job");
             try_override_param(v, "PrintingMode", pm);
             try_override_param(v, "MediaType", mtype);
             try_override_param(v, "Quality", qual);
@@ -366,9 +450,11 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
         (void)slot;
 
         eo.len = 0; eo.buf[0] = '\0';
-        int verified = p_stp_verify ? p_stp_verify(v) : 1;
+        verified = p_stp_verify ? p_stp_verify(v) : 1;
 
-        file_out_t fo = { fp, 0L };
+        file_out_t fo;
+        memset(&fo, 0, sizeof(fo));
+        fo.fp = fp;
         p_stp_set_outfunc(v, file_outfunc);
         p_stp_set_outdata(v, &fo);
 
@@ -384,23 +470,56 @@ Java_com_pockethub_print_GutenBridge_nativeRenderRgbToFile(
         img.get_row = img_get_row;
         img.rep = &rep;
 
-        int st1 = p_stp_start_job ? p_stp_start_job(v, &img) : 1;
-        int st2 = p_stp_print(v, &img);
-        int st3 = p_stp_end_job ? p_stp_end_job(v, &img) : 1;
-        LOGI("Gutenprint job: verify=%d start=%d print=%d end=%d pw=%d ph=%d bytes=%ld err=%s",
-             verified, st1, st2, st3, pw, ph, fo.total_bytes, eo.buf);
+        st1 = p_stp_start_job ? p_stp_start_job(v, &img) : 1;
+        st2 = p_stp_print(v, &img);
+        st3 = p_stp_end_job ? p_stp_end_job(v, &img) : 1;
+        raw_bytes = fo.total_bytes;
 
-        if (fo.total_bytes <= 0) {
-            snprintf(g_last_err, sizeof(g_last_err),
-                     "v=%d s=%d p=%d e=%d %dx%d %s",
-                     verified, st1, st2, st3, pw, ph, eo.buf);
+        for (size_t i = 0; i < fo.head_len && i < 6; i++) {
+            snprintf(hdr_hex + i * 2, sizeof(hdr_hex) - i * 2, "%02X", fo.head[i]);
         }
 
-        result = fo.total_bytes;
+        LOGI("Gutenprint job: v=%d s=%d p=%d e=%d pw=%d ph=%d raw=%ld hdr=%s err=%s",
+             verified, st1, st2, st3, pw, ph, raw_bytes, hdr_hex, eo.buf);
+
+        /* Must have stp_print success AND real raster payload (>= 512 bytes) */
+        if (st2 == 0 || raw_bytes < 512L) {
+            snprintf(g_last_err, sizeof(g_last_err),
+                     "v=%d s=%d p=%d e=%d raw=%ld hdr=%s %s",
+                     verified, st1, st2, st3, raw_bytes, hdr_hex, eo.buf);
+            result = -3L;
+        } else {
+            /* If Gutenprint 5.2.8 output raw BJL without <?xml IVEC wrapper, wrap it for Canon iP2700/iP2780 */
+            int has_xml = (fo.head_len >= 5 && memcmp(fo.head, "<?xml", 5) == 0);
+            need_ivec_wrap = !has_xml;
+            result = raw_bytes;
+        }
+
         if (p_stp_vars_destroy) p_stp_vars_destroy(v);
     }
 
     if (fp) fclose(fp);
+
+    if (result > 0L) {
+        if (need_ivec_wrap) {
+            long wrapped = wrap_file_with_ivec(out_p);
+            if (wrapped > 0L) {
+                result = wrapped;
+                snprintf(g_last_err, sizeof(g_last_err),
+                         "v=%d p=%d raw=%ldB hdr=%s ivec=wrapped",
+                         verified, st2, raw_bytes, hdr_hex);
+            } else {
+                snprintf(g_last_err, sizeof(g_last_err),
+                         "v=%d p=%d raw=%ldB hdr=%s ivec=wrap_fail",
+                         verified, st2, raw_bytes, hdr_hex);
+            }
+        } else {
+            snprintf(g_last_err, sizeof(g_last_err),
+                     "v=%d p=%d raw=%ldB hdr=%s ivec=native",
+                     verified, st2, raw_bytes, hdr_hex);
+        }
+    }
+
     if (rgb) (*env)->ReleaseByteArrayElements(env, rgbData, rgb, JNI_ABORT);
     (*env)->ReleaseStringUTFChars(env, driverName, drv);
     (*env)->ReleaseStringUTFChars(env, pageSize, ps);
