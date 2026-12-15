@@ -14,4 +14,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "PocketHub"
-include(":app")
+include(":app", ":camapp")

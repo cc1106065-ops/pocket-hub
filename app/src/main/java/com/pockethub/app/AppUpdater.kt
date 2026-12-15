@@ -82,11 +82,12 @@ object AppUpdater {
         context: Context,
         apkUrl: String,
         useChinaMirror: Boolean,
+        fileName: String = "PocketHub_latest.apk",
         onProgress: (Int) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         val urlsToTry = buildCandidateUrls(apkUrl, useChinaMirror)
         val dir = File(context.externalCacheDir ?: context.cacheDir, "updates").apply { mkdirs() }
-        val outFile = File(dir, "PocketHub_latest.apk")
+        val outFile = File(dir, fileName)
 
         var lastErr: Exception? = null
         for (urlStr in urlsToTry) {

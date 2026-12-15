@@ -359,69 +359,7 @@ private fun PocketHubRoot(cfg: HubConfig, tick: Int, p: HubPalette) {
             clips = clips,
             onBack = { currentScreen = 0 }
         )
-        5 -> FocusClockScreen(
-            p = p,
-            onBack = { currentScreen = 0 }
-        )
-        6 -> SimpleReaderScreen(
-            p = p,
-            onBack = { currentScreen = 0 }
-        )
-        7 -> MacroPadScreen(
-            p = p,
-            onBack = { currentScreen = 0 }
-        )
-        8 -> LanCamScreen(
-            cfg = cfg,
-            p = p,
-            lanIp = lanIp,
-            onBack = { currentScreen = 0 }
-        )
-        9 -> WebPortalScreen(
-            p = p,
-            onBack = { currentScreen = 0 }
-        )
-        10 -> DeskLampScreen(
-            p = p,
-            onBack = { currentScreen = 0 }
-        )
-        11 -> LedBannerScreen(
-            p = p,
-            onBack = { currentScreen = 0 }
-        )
-        12 -> QuickMemoScreen(
-            p = p,
-            onBack = { currentScreen = 0 }
-        )
-        13 -> CountdownHabitScreen(
-            p = p,
-            onBack = { currentScreen = 0 }
-        )
-        14 -> NetToolsScreen(
-            p = p,
-            lanIp = lanIp,
-            onBack = { currentScreen = 0 }
-        )
-        15 -> CounterWoodenFishScreen(
-            p = p,
-            onBack = { currentScreen = 0 }
-        )
-        16 -> DecibelMeterScreen(
-            p = p,
-            onBack = { currentScreen = 0 }
-        )
-        17 -> CalcConverterScreen(
-            p = p,
-            onBack = { currentScreen = 0 }
-        )
-        18 -> QrPasswordToolScreen(
-            p = p,
-            onBack = { currentScreen = 0 }
-        )
-        19 -> HardwareMonitorScreen(
-            p = p,
-            onBack = { currentScreen = 0 }
-        )
+
     }
 
     if (showSettingsDialog) {
@@ -640,139 +578,52 @@ private fun HomeSelectorScreen(
             onClick = { onEnterMode(3) }
         )
 
+        val camScope = rememberCoroutineScope()
+        var camDownloading by remember { mutableStateOf(false) }
+        var camStatusMsg by remember { mutableStateOf("") }
+        val camLaunchIntent = remember(camDownloading) {
+            context.packageManager.getLaunchIntentForPackage("com.pockethub.cam")
+        }
+        val camInstalled = camLaunchIntent != null
         CompactModeRow(
             p = p,
-            badge = "模式四",
-            title = "专注时钟 & 白噪音",
-            subtitle = "大屏翻页时钟 · 番茄倒计时 · 离线雨声/海浪/粉噪",
-            accent = p.cyan,
-            onClick = { onEnterMode(5) }
-        )
-
-        CompactModeRow(
-            p = p,
-            badge = "模式五",
-            title = "极简阅读 & 听书",
-            subtitle = "导入 TXT/剪贴板/文件库 · 大字护眼 · TTS 离线朗读",
-            accent = p.purple,
-            onClick = { onEnterMode(6) }
-        )
-
-        CompactModeRow(
-            p = p,
-            badge = "模式六",
-            title = "快捷短语板（点一下就复制）",
-            subtitle = "存好常用地址/话术/命令 · 点一下自动同步到剪贴板",
-            accent = p.amber,
-            onClick = { onEnterMode(7) }
-        )
-
-        CompactModeRow(
-            p = p,
-            badge = "模式七",
-            title = "24h 循环录像监控",
-            subtitle = "1小时自动分段 · 1~7天自动删旧 · 扫码看直播与回放",
+            badge = if (camInstalled) "已安装" else "独立APP",
+            title = "监控软件（行车记录仪 + 24h监控）",
+            subtitle = when {
+                camStatusMsg.isNotBlank() -> camStatusMsg
+                camInstalled -> "已安装到桌面 · 点击直接启动监控软件"
+                else -> "独立小巧版(~5MB) · 点击自动下载并安装到桌面"
+            },
             accent = p.green,
-            onClick = { onEnterMode(8) }
-        )
-
-        CompactModeRow(
-            p = p,
-            badge = "模式八",
-            title = "极速网页聚合",
-            subtitle = "复用火狐极速内核 · 常用站点与网址直达秒开",
-            accent = p.cyan,
-            onClick = { onEnterMode(9) }
-        )
-
-        CompactModeRow(
-            p = p,
-            badge = "模式九",
-            title = "桌面补光灯 & 手电筒",
-            subtitle = "冷/暖/护眼/柔粉全屏补光 · 无级调亮 · 后置手电筒",
-            accent = p.amber,
-            onClick = { onEnterMode(10) }
-        )
-
-        CompactModeRow(
-            p = p,
-            badge = "模式十",
-            title = "桌面手持弹幕 / 提醒牌",
-            subtitle = "大字横屏/竖屏常亮 · 勿扰提示/挪车电话/接人招牌",
-            accent = p.purple,
-            onClick = { onEnterMode(11) }
-        )
-
-        CompactModeRow(
-            p = p,
-            badge = "模式十一",
-            title = "极速便签 / 草稿本",
-            subtitle = "断网秒记灵感/账单/备忘 · 一键复制到跨设备剪贴板",
-            accent = p.cyan,
-            onClick = { onEnterMode(12) }
-        )
-
-        CompactModeRow(
-            p = p,
-            badge = "模式十二",
-            title = "倒数日 & 习惯打卡",
-            subtitle = "重要日子倒计时 · 每日打卡记录连续坚持天数",
-            accent = p.green,
-            onClick = { onEnterMode(13) }
-        )
-
-        CompactModeRow(
-            p = p,
-            badge = "模式十三",
-            title = "网络延迟 & 连通诊断",
-            subtitle = "一键测百度/GitHub/DeepSeek/Google 延迟与端口",
-            accent = p.cyan,
-            onClick = { onEnterMode(14) }
-        )
-
-        CompactModeRow(
-            p = p,
-            badge = "模式十四",
-            title = "电子木鱼 & 多功能计数器",
-            subtitle = "解压敲木鱼带震动 · 喝水/运动/盘点多组独立计数",
-            accent = p.amber,
-            onClick = { onEnterMode(15) }
-        )
-
-        CompactModeRow(
-            p = p,
-            badge = "模式十五",
-            title = "环境分贝仪 / 噪音监测",
-            subtitle = "实时检测房间/装修噪音分贝 · 记录峰值与平均噪音",
-            accent = p.purple,
-            onClick = { onEnterMode(16) }
-        )
-
-        CompactModeRow(
-            p = p,
-            badge = "模式十六",
-            title = "大字计算器 & 电工换算",
-            subtitle = "防误触大按钮计算 · 功率/电流/电费估算与单位换算",
-            accent = p.green,
-            onClick = { onEnterMode(17) }
-        )
-
-        CompactModeRow(
-            p = p,
-            badge = "模式十七",
-            title = "离线二维码 & 强密码生成",
-            subtitle = "网址/WiFi 秒变高清二维码 · 一键生成高强度随机密码",
-            accent = p.cyan,
-            onClick = { onEnterMode(18) }
-        )
-
-        CompactModeRow(
-            p = p,
-            badge = "模式十八",
-            title = "硬件体检 & 电池监控",
-            subtitle = "电池温度/电压/健康度 · 内存/存储占用与本机状态",
-            accent = p.amber,
-            onClick = { onEnterMode(19) }
+            onClick = {
+                val launch = context.packageManager.getLaunchIntentForPackage("com.pockethub.cam")
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(launch)
+                } else if (!camDownloading) {
+                    camDownloading = true
+                    camStatusMsg = "正在自动下载监控软件 APK..."
+                    camScope.launch {
+                        val repo = cfg.updateRepo.trim().removePrefix("https://github.com/").trim('/')
+                        val url = "https://github.com/$repo/releases/latest/download/MonitorApp.apk"
+                        val res = AppUpdater.downloadApk(
+                            context = context,
+                            apkUrl = url,
+                            useChinaMirror = cfg.useChinaMirror,
+                            fileName = "MonitorApp_latest.apk",
+                            onProgress = { pct -> camStatusMsg = "正在下载监控软件... $pct%" }
+                        )
+                        camDownloading = false
+                        res.onSuccess { apk ->
+                            camStatusMsg = "下载完成，正在唤起安装..."
+                            AppUpdater.installApk(context, apk)
+                        }.onFailure { err ->
+                            camStatusMsg = "下载失败：${err.message ?: "请检查网络"}"
+                            Toast.makeText(context, camStatusMsg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
         )
     }
 }

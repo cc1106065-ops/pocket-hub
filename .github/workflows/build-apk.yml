@@ -1,4 +1,4 @@
-name: Build PocketHub APK
+name: Build PocketHub & MonitorApp APKs
 
 on:
   push:
@@ -26,37 +26,42 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build Debug APK (Fixed Signature)
-        run: gradle assembleDebug --stacktrace
+      - name: Build Both APKs (PocketHub + MonitorApp)
+        run: gradle :app:assembleDebug :camapp:assembleDebug --stacktrace
 
       - name: Prepare Release Assets & version.json
         run: |
           VER_CODE=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
           VER_NAME=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           cp app/build/outputs/apk/debug/app-debug.apk PocketHub.apk
+          cp camapp/build/outputs/apk/debug/camapp-debug.apk MonitorApp.apk
           cat <<EOF > version.json
           {
             "versionCode": ${VER_CODE},
             "versionName": "${VER_NAME}",
             "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/PocketHub.apk",
-            "notes": "极客中枢 PocketHub v${VER_NAME} (Build ${VER_CODE})"
+            "camApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/MonitorApp.apk",
+            "notes": "极客中枢 PocketHub v${VER_NAME} (Build ${VER_CODE}) + 独立监控软件 MonitorApp v1.0.0"
           }
           EOF
           cat version.json
 
-      - name: Upload APK Artifact
+      - name: Upload APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: PocketHub-APK
-          path: PocketHub.apk
+          name: PocketHub-And-MonitorApp-APKs
+          path: |
+            PocketHub.apk
+            MonitorApp.apk
 
       - name: Publish Latest Release for In-App OTA
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: PocketHub Latest
-          body: "极客中枢 PocketHub 自动构建最新版本（固定签名，免 Root 自动检测下载并唤起安装）。"
+          body: "极客中枢 PocketHub + 独立监控软件（行车记录仪 & 24h 监控）自动构建最新版本。"
           make_latest: true
           files: |
             PocketHub.apk
+            MonitorApp.apk
             version.json
