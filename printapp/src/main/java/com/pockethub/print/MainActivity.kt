@@ -341,36 +341,37 @@ private fun DirectPrintRoot(
         }
     }
 
-    // 每 5 秒自动检测新版本：有 su 权限直接静默安装并重启，无 su 权限自动调起系统安装界面
+    // 启动瞬间立刻检测一次更新，之后每 5 秒自动检测一次；有 su 静默秒装重启，无 su 自动开安装页
     LaunchedEffect(Unit) {
         var handledCode = BuildConfig.VERSION_CODE
         while (true) {
-            delay(5000L)
-            if (printingNow) continue
-            val remote = withContext(Dispatchers.IO) { AutoUpdater.checkLatest() }
-            if (remote != null && remote.versionCode > handledCode) {
-                handledCode = remote.versionCode
-                updateBannerMsg = "⬇ 发现新版本 v${remote.versionName}，正在自动下载..."
-                val apkFile = withContext(Dispatchers.IO) {
-                    AutoUpdater.downloadApk(context, remote.apkUrl) { pct ->
-                        updateBannerMsg = "⬇ 发现新版本 v${remote.versionName}，下载中 $pct%..."
+            if (!printingNow) {
+                val remote = withContext(Dispatchers.IO) { AutoUpdater.checkLatest() }
+                if (remote != null && remote.versionCode > handledCode) {
+                    handledCode = remote.versionCode
+                    updateBannerMsg = "⬇ 发现新版本 v${remote.versionName}，极速下载中..."
+                    val apkFile = withContext(Dispatchers.IO) {
+                        AutoUpdater.downloadApk(context, remote.apkUrl) { pct ->
+                            updateBannerMsg = "⬇ 发现新版本 v${remote.versionName}，下载中 $pct%..."
+                        }
                     }
-                }
-                if (apkFile != null) {
-                    updateBannerMsg = "⚡ 正在请求 su 权限静默安装 v${remote.versionName}..."
-                    val rooted = withContext(Dispatchers.IO) { AutoUpdater.tryRootSilentInstall(apkFile) }
-                    if (rooted) {
-                        updateBannerMsg = "✅ 已获取 su 权限，正在静默更新 v${remote.versionName} 并自动重启..."
+                    if (apkFile != null) {
+                        updateBannerMsg = "⚡ 正在获取 su 权限静默安装 v${remote.versionName}..."
+                        val rooted = withContext(Dispatchers.IO) { AutoUpdater.tryRootSilentInstall(apkFile) }
+                        if (rooted) {
+                            updateBannerMsg = "✅ 正在静默更新 v${remote.versionName} 并自动重启..."
+                        } else {
+                            updateBannerMsg = "📦 未获取到 su 权限，正在打开系统安装界面..."
+                            runCatching { AutoUpdater.launchNormalInstaller(context, apkFile) }
+                                .onFailure { updateBannerMsg = "❌ 无法打开安装界面：${it.message}" }
+                        }
                     } else {
-                        updateBannerMsg = "📦 未获取到 su 权限，正在打开系统安装界面..."
-                        runCatching { AutoUpdater.launchNormalInstaller(context, apkFile) }
-                            .onFailure { updateBannerMsg = "❌ 无法打开安装界面：${it.message}" }
+                        handledCode = BuildConfig.VERSION_CODE
+                        updateBannerMsg = ""
                     }
-                } else {
-                    handledCode = BuildConfig.VERSION_CODE
-                    updateBannerMsg = ""
                 }
             }
+            delay(5000L)
         }
     }
 

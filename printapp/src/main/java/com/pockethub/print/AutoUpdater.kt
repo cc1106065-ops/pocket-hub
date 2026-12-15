@@ -23,8 +23,8 @@ object AutoUpdater {
         return runCatching {
             val url = URL("$VERSION_URL?t=${System.currentTimeMillis()}")
             val conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 4000
-                readTimeout = 5000
+                connectTimeout = 3000
+                readTimeout = 4000
                 instanceFollowRedirects = true
                 setRequestProperty("Cache-Control", "no-cache")
             }
@@ -59,7 +59,7 @@ object AutoUpdater {
                 var readTotal = 0L
                 conn.inputStream.use { input ->
                     FileOutputStream(tmpFile).use { output ->
-                        val buf = ByteArray(16 * 1024)
+                        val buf = ByteArray(64 * 1024)
                         var lastPct = -1
                         while (true) {
                             val n = input.read(buf)
@@ -104,7 +104,7 @@ object AutoUpdater {
         return runCatching {
             val src = apkFile.absolutePath.replace("'", "'\\''")
             val cmd = "cp '$src' /data/local/tmp/dp_upd.apk && chmod 644 /data/local/tmp/dp_upd.apk && " +
-                "nohup sh -c 'pm install -r /data/local/tmp/dp_upd.apk && rm -f /data/local/tmp/dp_upd.apk && sleep 1 && " +
+                "nohup sh -c 'pm install -r /data/local/tmp/dp_upd.apk && rm -f /data/local/tmp/dp_upd.apk && " +
                 "am start -n com.pockethub.print/.MainActivity' >/dev/null 2>&1 &"
             val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
             proc.waitFor() == 0
