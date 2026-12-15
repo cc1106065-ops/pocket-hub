@@ -510,17 +510,29 @@ private fun HomeSelectorScreen(
             Text("进入 →", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.cyan)
         }
 
-        ModeCard(
-            p = p,
-            badge = "模式一",
-            title = "AI 聊天",
-            subtitle = "Gemini / DeepSeek 对话与 API 中转",
-            statusLine = if (cfg.apiEnabled) "运行中 · $channelsCount 条通道" else "点击进入聊天 · $channelsCount 条通道",
-            accent = p.cyan,
-            enabled = cfg.apiEnabled,
-            onToggle = onToggleApi,
-            onClick = { onEnterMode(1) }
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(p.card)
+                .border(1.5.dp, p.cyan.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                .clickable { onEnterMode(1) }
+                .padding(14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("DeepSeek 对话", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                Text(
+                    text = if (channelsCount > 0) "原生极速对话 · 已配 $channelsCount 条通道 · 支持深度思考" else "原生极速对话 · 点击进入配置 API 通道",
+                    fontSize = 12.sp,
+                    color = p.textSub,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text("进入 →", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+        }
 
         Row(
             modifier = Modifier
