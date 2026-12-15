@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "PocketHub Gemini Turbo",
-  "version": "1.8.0",
-  "description": "Disable heavy animations, bold key terms, and clean up Gemini UI for low-end Android devices.",
+  "version": "1.8.2",
+  "description": "Deep engine & UI optimization for Gemini Web on low-end Android devices.",
   "browser_specific_settings": {
     "gecko": {
       "id": "gemini-turbo@pockethub.app"
@@ -15,6 +15,9 @@
       ],
       "css": [
         "turbo.css"
+      ],
+      "js": [
+        "turbo.js"
       ],
       "run_at": "document_start"
     }

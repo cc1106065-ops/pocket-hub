@@ -3,6 +3,7 @@ package com.pockethub.app
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
@@ -20,6 +21,7 @@ import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
+import java.io.File
 
 private object GeminiGeckoHolder {
     const val GEMINI_URL = "https://gemini.google.com/app"
@@ -37,6 +39,34 @@ private object GeminiGeckoHolder {
     @Volatile
     var progressListener: ((Int) -> Unit)? = null
 
+    private fun writeTurboGeckoConfig(appContext: Context): String? {
+        return runCatching {
+            val file = File(appContext.filesDir, "pockethub-geckoview-config.yaml")
+            file.writeText(
+                """
+                prefs:
+                  fission.autostart: false
+                  ui.prefersReducedMotion: 1
+                  general.smoothScroll: false
+                  layout.css.backdrop-filter.enabled: false
+                  image.animation_mode: "none"
+                  dom.animations.offscreen-throttling: true
+                  nglayout.initialpaint.delay: 0
+                  browser.cache.memory.capacity: 32768
+                  network.http.http3.enabled: false
+                  datareporting.policy.dataSubmissionEnabled: false
+                  toolkit.telemetry.enabled: false
+                  toolkit.telemetry.unified: false
+                  app.shield.optoutstudies.enabled: false
+                  dom.battery.enabled: false
+                  dom.gamepad.enabled: false
+                  media.peerconnection.enabled: false
+                """.trimIndent() + "\n"
+            )
+            file.absolutePath
+        }.getOrNull()
+    }
+
     @Synchronized
     fun getOrCreateRuntime(appContext: Context, fontScalePercent: Int, darkMode: Boolean): GeckoRuntime {
         val existing = runtime
@@ -45,7 +75,7 @@ private object GeminiGeckoHolder {
             return existing
         }
 
-        val settings = GeckoRuntimeSettings.Builder()
+        val builder = GeckoRuntimeSettings.Builder()
             .automaticFontSizeAdjustment(false)
             .fontSizeFactor(fontScalePercent.coerceIn(50, 150) / 100f)
             .preferredColorScheme(
@@ -55,12 +85,13 @@ private object GeminiGeckoHolder {
             .consoleOutput(false)
             .remoteDebuggingEnabled(false)
             .aboutConfigEnabled(false)
-            .build()
 
-        val created = GeckoRuntime.create(appContext, settings)
-        runCatching {
-            created.webExtensionController.installBuiltIn(TURBO_EXT_URI)
+        val configPath = writeTurboGeckoConfig(appContext)
+        if (!configPath.isNullOrBlank()) {
+            builder.configFilePath(configPath)
         }
+
+        val created = GeckoRuntime.create(appContext, builder.build())
         runtime = created
         return created
     }
@@ -112,8 +143,22 @@ private object GeminiGeckoHolder {
         }
 
         created.open(rt)
-        created.loadUri(GEMINI_URL)
         session = created
+
+        // 先确保内置极速扩展装好再加载页面，保证首屏就生效去动画与加粗
+        val installResult = runCatching {
+            rt.webExtensionController.installBuiltIn(TURBO_EXT_URI)
+        }.getOrNull()
+
+        if (installResult != null) {
+            installResult.accept(
+                { created.loadUri(GEMINI_URL) },
+                { created.loadUri(GEMINI_URL) }
+            )
+        } else {
+            created.loadUri(GEMINI_URL)
+        }
+
         return created
     }
 }
@@ -155,11 +200,13 @@ class GeminiGeckoActivity : ComponentActivity() {
         }
 
         val isDark = cfg.darkMode
-        val bgColor = if (isDark) Color.parseColor("#0B1220") else Color.parseColor("#F4F6F9")
-        val barColor = if (isDark) Color.parseColor("#131D30") else Color.parseColor("#FFFFFF")
-        val textColor = if (isDark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
+        val bgColor = if (isDark) Color.parseColor("#0B1220") else Color.parseColor("#FFFFFF")
+        val barColor = if (isDark) Color.parseColor("#111827") else Color.parseColor("#FAFAFA")
+        val pillBg = if (isDark) Color.parseColor("#1E293B") else Color.parseColor("#EEF2F6")
+        val textColor = if (isDark) Color.parseColor("#F1F5F9") else Color.parseColor("#111827")
+        val subTextColor = if (isDark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
         val accentColor = if (isDark) Color.parseColor("#38BDF8") else Color.parseColor("#0284C7")
-        val dividerColor = if (isDark) Color.parseColor("#243044") else Color.parseColor("#E2E8F0")
+        val dividerColor = if (isDark) Color.parseColor("#1F2937") else Color.parseColor("#E5E7EB")
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -170,30 +217,30 @@ class GeminiGeckoActivity : ComponentActivity() {
             )
         }
 
-        // 超窄极速顶栏（34dp）：返回 | 字体缩放 A- 100% A+ | 刷新 | 主页
+        // 精致极简顶栏（36dp）：← | [ A- 100% A+ ] | 刷新 | 新对话
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(barColor)
-            setPadding(dp(6), dp(2), dp(6), dp(2))
+            setPadding(dp(8), dp(3), dp(8), dp(3))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(34)
+                dp(36)
             )
         }
 
-        fun makeBtn(label: String, color: Int, bold: Boolean = false, onClick: () -> Unit): TextView {
+        fun makeBtn(label: String, color: Int, bold: Boolean = false, padH: Int = 8, onClick: () -> Unit): TextView {
             return TextView(this).apply {
                 text = label
                 setTextColor(color)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 if (bold) setTypeface(null, Typeface.BOLD)
-                setPadding(dp(7), dp(3), dp(7), dp(3))
+                setPadding(dp(padH), dp(3), dp(padH), dp(3))
                 setOnClickListener { onClick() }
             }
         }
 
-        val backBtn = makeBtn("← 返回", accentColor, bold = true) {
+        val backBtn = makeBtn("← 返回", accentColor, bold = true, padH = 6) {
             if (GeminiGeckoHolder.canGoBack) session.goBack() else finish()
         }
 
@@ -201,35 +248,46 @@ class GeminiGeckoActivity : ComponentActivity() {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
 
-        val fontDownBtn = makeBtn("A-", textColor, bold = true) {
+        // 圆角胶囊字号调节组
+        val fontPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(pillBg)
+                cornerRadius = dp(14).toFloat()
+            }
+            setPadding(dp(4), dp(1), dp(4), dp(1))
+        }
+        val fontDownBtn = makeBtn("A-", textColor, bold = true, padH = 8) {
             updateFontScale(fontScalePct - 5)
         }
-        fontLabel = makeBtn("$fontScalePct%", textColor, bold = false) {
+        fontLabel = makeBtn("$fontScalePct%", subTextColor, bold = false, padH = 4) {
             updateFontScale(100)
         }
-        val fontUpBtn = makeBtn("A+", textColor, bold = true) {
+        val fontUpBtn = makeBtn("A+", textColor, bold = true, padH = 8) {
             updateFontScale(fontScalePct + 5)
         }
+        fontPill.addView(fontDownBtn)
+        fontPill.addView(fontLabel)
+        fontPill.addView(fontUpBtn)
 
         val spacerRight = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
 
-        val reloadBtn = makeBtn("刷新", accentColor) {
+        val reloadBtn = makeBtn("刷新", subTextColor, bold = false, padH = 6) {
             session.reload()
         }
-        val homeBtn = makeBtn("主页", accentColor) {
+        val newChatBtn = makeBtn("新对话", accentColor, bold = true, padH = 6) {
             session.loadUri(GeminiGeckoHolder.GEMINI_URL)
         }
 
         topBar.addView(backBtn)
         topBar.addView(spacerLeft)
-        topBar.addView(fontDownBtn)
-        topBar.addView(fontLabel)
-        topBar.addView(fontUpBtn)
+        topBar.addView(fontPill)
         topBar.addView(spacerRight)
         topBar.addView(reloadBtn)
-        topBar.addView(homeBtn)
+        topBar.addView(newChatBtn)
         root.addView(topBar)
 
         val divider = View(this).apply {
@@ -291,7 +349,6 @@ class GeminiGeckoActivity : ComponentActivity() {
 
     override fun onDestroy() {
         GeminiGeckoHolder.progressListener = null
-        // 只解绑视图，不关闭 session：下次点进来秒开、不重载、不掉登录
         runCatching {
             geckoView.releaseSession()
         }

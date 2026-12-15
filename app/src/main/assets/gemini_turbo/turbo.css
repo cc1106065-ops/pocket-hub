@@ -1,41 +1,80 @@
-/* PocketHub Gemini Turbo: Kill GPU-heavy animations/blurs for Snapdragon 435 */
+/* PocketHub Gemini Turbo v1.8.2: 极致流畅 + 精致排版 */
+
+/* 1. 彻底关闭所有动画、过渡、毛玻璃与滤镜，释放低端机 GPU */
 *, *::before, *::after {
-  animation-duration: 0.001ms !important;
-  animation-iteration-count: 1 !important;
-  transition-duration: 0.001ms !important;
-  transition-delay: 0ms !important;
+  animation: none !important;
+  animation-duration: 0ms !important;
+  transition: none !important;
+  transition-duration: 0ms !important;
   scroll-behavior: auto !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+  filter: none !important;
 }
 
-/* Remove Material ripple overlays that lag taps and model dropdown */
+/* 2. 去掉点击水波纹和多余的焦点动画层 */
 mat-ripple,
 .mat-ripple,
 .mat-mdc-button-ripple,
 .mat-mdc-button-persistent-ripple,
 .mdc-button__ripple,
 .mdc-icon-button__ripple,
-.mat-mdc-focus-indicator {
+.mat-mdc-focus-indicator,
+.mdc-line-ripple {
   display: none !important;
 }
 
-/* Flatten heavy drop shadows on model picker menu & popups */
+/* 3. 干掉首页与输入框背后的大型渐变光晕（极吃 Adreno 505 填充率） */
+body,
+bard-sidenav-content,
+chat-window,
+.chat-window,
+.bottom-container,
+.input-area-container,
+input-container,
+.input-gradient,
+.gradient-overlay,
+.zero-state-container {
+  background-image: none !important;
+}
+
+/* 4. 隔离每条消息的排版区域：流式输出时不再重排整页历史 */
+user-query,
+model-response,
+.conversation-container > div {
+  contain: layout style !important;
+}
+
+/* 5. 模型选择弹窗与菜单扁平化，点击秒弹不卡顿 */
 .mat-mdc-menu-panel,
 .cdk-overlay-pane,
 [role="menu"],
-[role="listbox"] {
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16) !important;
+[role="listbox"],
+.input-area-v2,
+.text-input-field {
+  box-shadow: none !important;
   will-change: auto !important;
 }
 
-/* Crisp bold keyword emphasis across light and dark themes */
-strong, b {
-  font-weight: 800 !important;
-  text-shadow: 0 0 0.35px currentColor !important;
+.mat-mdc-menu-panel,
+[role="menu"],
+[role="listbox"] {
+  border: 1px solid rgba(128, 128, 128, 0.25) !important;
 }
 
-/* Hide bottom disclaimer & promotional clutter */
+/* 6. 精致排版：清晰行距 + 强烈重点加粗 */
+.markdown,
+message-content {
+  line-height: 1.58 !important;
+  letter-spacing: 0.01em !important;
+}
+
+strong, b {
+  font-weight: 800 !important;
+  text-shadow: 0 0 0.4px currentColor !important;
+}
+
+/* 7. 隐藏底部免责提示、推广横幅与无用装饰动画 */
 hallucination-disclaimer,
 .hallucination-disclaimer,
 [data-test-id="hallucination-disclaimer"],
@@ -44,6 +83,8 @@ hallucination-disclaimer,
 upsell-button,
 .upsell-button,
 .g1-upsell-container,
-.promo-banner {
+.promo-banner,
+lottie-animation,
+.lottie-animation {
   display: none !important;
 }
