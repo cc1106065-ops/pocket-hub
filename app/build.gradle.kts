@@ -10,10 +10,13 @@ android {
 
     defaultConfig {
         applicationId = "com.pockethub.app"
-        minSdk = 21
+        minSdk = 24
         targetSdk = 34
-        versionCode = 14
-        versionName = "1.6.2"
+        versionCode = 15
+        versionName = "1.7.0"
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     signingConfigs {
@@ -59,4 +62,5 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
     implementation("com.google.zxing:core:3.5.3")
+    implementation("org.mozilla.geckoview:geckoview:136.0.20250310180126")
 }
