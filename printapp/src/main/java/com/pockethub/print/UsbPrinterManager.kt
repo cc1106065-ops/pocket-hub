@@ -138,7 +138,8 @@ object UsbPrinterManager {
                     backTotal += n
                     if (replySb.length < 160) {
                         val txt = String(inBuf, 0, n, Charsets.US_ASCII)
-                            .replace(Regex("[^\x20-\x7E]"), " ")
+                            .map { ch -> if (ch in ' '..'~') ch else ' ' }
+                            .joinToString("")
                             .trim()
                         if (txt.isNotEmpty()) replySb.append(txt).append(' ')
                     }
@@ -175,7 +176,7 @@ object UsbPrinterManager {
                 drainOnce(200)
             }
 
-            val snippet = replySb.toString().replace(Regex("\s+"), " ").trim().take(80)
+            val snippet = replySb.toString().trim().take(80)
             Result.success(UsbSendResult(sent, portStatus, backTotal, snippet))
         } catch (e: Throwable) {
             Result.failure(e)
