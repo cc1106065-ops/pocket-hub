@@ -23,17 +23,33 @@ object AutoUpdater {
     private const val VERSION_URL =
         "https://github.com/cc1106065-ops/pocket-hub/releases/latest/download/version.json"
 
+    private val SU_CANDIDATES = listOf(
+        "su",
+        "/system/bin/su",
+        "/system/xbin/su",
+        "/sbin/su",
+        "/debug_ramdisk/su",
+        "/vendor/bin/su",
+        "/su/bin/su",
+        "/data/adb/ksu/bin/su",
+        "/data/adb/ap/bin/su"
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val loopStarted = AtomicBoolean(false)
     private val checkBusy = AtomicBoolean(false)
-    @Volatile
-    private var pendingManualFeedback: Boolean = false
     private val manualExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "DirectPrint-ManualUpdate").apply { isDaemon = true }
     }
 
     @Volatile
+    private var pendingManualFeedback: Boolean = false
+
+    @Volatile
     var isPrintingActive: Boolean = false
+
+    @Volatile
+    var autoCheckEnabled: Boolean = true
 
     @Volatile
     var isCheckingOrUpdating: Boolean = false
@@ -41,6 +57,10 @@ object AutoUpdater {
 
     @Volatile
     var bannerMessage: String = ""
+        private set
+
+    @Volatile
+    var lastSuDiag: String = ""
         private set
 
     @Volatile
@@ -68,16 +88,13 @@ object AutoUpdater {
         }
     }
 
-    /**
-     * 启动进程级常驻后台更新线程：不依赖界面生命周期，切页面或切后台也持续每 5 秒检测一次。
-     */
     fun startBackgroundLoop(context: Context) {
         val appCtx = context.applicationContext
         if (!loopStarted.compareAndSet(false, true)) return
         Thread({
             while (true) {
                 try {
-                    if (!isPrintingActive) {
+                    if (autoCheckEnabled && !isPrintingActive) {
                         runCheckAndInstall(appCtx, isManual = false)
                     }
                 } catch (_: Throwable) {
@@ -93,9 +110,6 @@ object AutoUpdater {
         }
     }
 
-    /**
-     * 手动点击「手动更新」或回到前台时立刻触发一次检测。
-     */
     fun triggerCheckNow(context: Context, isManual: Boolean) {
         val appCtx = context.applicationContext
         if (isManual) {
@@ -135,14 +149,13 @@ object AutoUpdater {
                 return
             }
 
-            // 发现新版本，开始下载并安装
             updateUi("⬇ 发现新版本 v${remote.versionName}，极速下载中...", busy = true)
             val apkFile = downloadApk(appCtx, remote.apkUrl) { pct ->
                 updateUi("⬇ 发现新版本 v${remote.versionName}，下载中 $pct%...", busy = true)
             }
 
             if (apkFile == null) {
-                if (isManual) {
+                if (showManual) {
                     updateUi("⚠️ 新版本 v${remote.versionName} 下载失败，5秒后自动重试", busy = false, autoClearMs = 4000L)
                 } else {
                     updateUi("", busy = false)
@@ -150,19 +163,17 @@ object AutoUpdater {
                 return
             }
 
-            updateUi("⚡ 正在获取 su 权限静默安装 v${remote.versionName}...", busy = true)
+            updateUi("⚡ 正在使用 Root 权限静默安装 v${remote.versionName}...", busy = true)
             val rooted = tryRootSilentInstall(apkFile)
             if (rooted) {
                 updateUi("✅ 正在静默更新 v${remote.versionName} 并自动重启...", busy = true)
-                // 正常情况下 pm install -r 会在几秒内覆盖安装并重启本进程；
-                // 若 25 秒后本进程仍未重启，释放锁以便下次 5 秒轮询或手动点击自动重试
                 try {
                     Thread.sleep(25_000L)
                 } catch (_: InterruptedException) {
                 }
                 updateUi("⚠️ 静默安装超时，即将自动重试（可点手动更新）", busy = false, autoClearMs = 4000L)
             } else {
-                updateUi("📦 未获取到 su 权限，正在打开系统安装界面...", busy = false, autoClearMs = 5000L)
+                updateUi("📦 Root 静默安装未触发（$lastSuDiag），打开系统安装界面...", busy = false, autoClearMs = 5000L)
                 runCatching { launchNormalInstaller(appCtx, apkFile) }
                     .onFailure { updateUi("❌ 无法打开安装界面：${it.message}", busy = false, autoClearMs = 5000L) }
                 try {
@@ -259,36 +270,81 @@ object AutoUpdater {
         }.getOrNull()
     }
 
-    fun hasSuPermission(): Boolean {
-        return runCatching {
-            val proc = ProcessBuilder("su", "-c", "id").redirectErrorStream(true).start()
-            val out = proc.inputStream.bufferedReader().use { it.readText() }
-            val code = proc.waitFor()
-            code == 0 && out.contains("uid=0")
-        }.getOrDefault(false)
+    private fun findSuBinary(): String? {
+        for (cand in SU_CANDIDATES) {
+            if (cand.startsWith("/") && !File(cand).exists()) continue
+            val ok = runCatching {
+                val proc = ProcessBuilder(cand, "-c", "id").redirectErrorStream(true).start()
+                runCatching { proc.outputStream.close() }
+                val out = proc.inputStream.bufferedReader().use { it.readText() }
+                val code = proc.waitFor()
+                code == 0 && out.contains("uid=0")
+            }.getOrDefault(false)
+            if (ok) return cand
+        }
+        return null
+    }
+
+    fun hasSuPermission(): Boolean = findSuBinary() != null
+
+    /**
+     * 在设置页主动检测或触发 Root (su) 权限弹窗，并返回详细结果。
+     */
+    fun probeSuStatus(): Pair<Boolean, String> {
+        for (cand in SU_CANDIDATES) {
+            if (cand.startsWith("/") && !File(cand).exists()) continue
+            val res = runCatching {
+                val proc = ProcessBuilder(cand, "-c", "id").redirectErrorStream(true).start()
+                runCatching { proc.outputStream.close() }
+                val out = proc.inputStream.bufferedReader().use { it.readText() }.trim()
+                val code = proc.waitFor()
+                Triple(code == 0 && out.contains("uid=0"), cand, out)
+            }.getOrNull()
+            if (res != null && res.first) {
+                return true to "已授权（$cand · ${res.third.take(48)}）"
+            }
+        }
+        return false to "未获取到 su 权限（请在 Magisk / KernelSU / APatch 中授予本应用 Root）"
     }
 
     /**
-     * 通过 su 在独立后台会话中静默覆盖安装并自动重新拉起应用（防止 pm install 杀进程时中断 am start）。
+     * 通过 Root 在独立后台会话中静默覆盖安装并自动重新拉起应用。
+     * 注意：不使用 `& ||` 这种 mksh 不支持的语法，改用 `if command -v setsid` + `trap '' HUP`。
      */
     fun tryRootSilentInstall(apkFile: File): Boolean {
-        if (!hasSuPermission()) return false
+        val suBin = findSuBinary()
+        if (suBin == null) {
+            lastSuDiag = "未找到可用的 su"
+            return false
+        }
         return runCatching {
             val src = apkFile.absolutePath.replace("'", "'\\''")
-            val inner = "pm install -r /data/local/tmp/dp_upd.apk >/dev/null 2>&1 && " +
+            val inner = "sleep 0.3 && pm install -r /data/local/tmp/dp_upd.apk >/dev/null 2>&1 && " +
                 "rm -f /data/local/tmp/dp_upd.apk && " +
-                "am start -n com.pockethub.print/.MainActivity >/dev/null 2>&1"
+                "am start --user 0 -n com.pockethub.print/.MainActivity >/dev/null 2>&1"
             val cmd = "cp '$src' /data/local/tmp/dp_upd.apk && chmod 644 /data/local/tmp/dp_upd.apk && " +
-                "(setsid sh -c \"$inner\" </dev/null >/dev/null 2>&1 & || " +
-                "sh -c \"trap '' HUP; $inner\" </dev/null >/dev/null 2>&1 &)"
-            val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
-            proc.waitFor() == 0
-        }.getOrDefault(false)
+                "if command -v setsid >/dev/null 2>&1; then " +
+                "setsid sh -c '$inner' </dev/null >/dev/null 2>&1 & " +
+                "else " +
+                "sh -c 'trap \"\" HUP; $inner' </dev/null >/dev/null 2>&1 & " +
+                "fi"
+            val proc = ProcessBuilder(suBin, "-c", cmd).redirectErrorStream(true).start()
+            runCatching { proc.outputStream.close() }
+            val out = proc.inputStream.bufferedReader().use { it.readText() }.trim()
+            val code = proc.waitFor()
+            if (code != 0) {
+                lastSuDiag = "su($suBin) code=$code ${out.take(60)}"
+                false
+            } else {
+                lastSuDiag = "ok($suBin)"
+                true
+            }
+        }.getOrElse {
+            lastSuDiag = "ex:${it.message}"
+            false
+        }
     }
 
-    /**
-     * 无 su 权限时直接调起系统安装界面。
-     */
     fun launchNormalInstaller(context: Context, apkFile: File) {
         val uri = FileProvider.getUriForFile(
             context,

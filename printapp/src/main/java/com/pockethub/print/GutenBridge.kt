@@ -199,7 +199,8 @@ object GutenBridge {
         context: Context,
         src: Bitmap,
         options: PrintOptions,
-        outFile: File
+        outFile: File,
+        protocolMode: Int = 0
     ): Long {
         val dataPath = ensureGutenDataPath(context)
         val wantLandscape = when (options.orientation) {
@@ -273,10 +274,12 @@ object GutenBridge {
             rgb[j++] = (px and 0xFF).toByte()
         }
 
+        val drvName = if (protocolMode == 2) "bjc-PIXMA-iP2600" else "bjc-PIXUS-iP2700"
+        val slotArg = if (protocolMode == 1) "BJL_ONLY" else options.tray.stpSlot
         return nativeRenderRgbToFile(
             soPath = getGutenSoPath(context),
             dataPath = dataPath,
-            driverName = "bjc-PIXUS-iP2700",
+            driverName = drvName,
             rgbData = rgb,
             width = targetW,
             height = targetH,
@@ -285,7 +288,7 @@ object GutenBridge {
             pagePtH = options.paperSize.ptH,
             printingMode = options.colorMode.stpMode,
             quality = options.quality.stpQuality,
-            inputSlot = options.tray.stpSlot,
+            inputSlot = slotArg,
             mediaType = options.mediaType.stpType,
             outFilePath = outFile.absolutePath
         )

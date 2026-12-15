@@ -285,6 +285,17 @@ private fun DirectPrintRoot(
     var testPrinting by remember { mutableStateOf(false) }
     var testPrintMsg by remember { mutableStateOf("") }
 
+    // 设置页与高级开关（全部持久化）
+    var showSettingsPage by remember { mutableStateOf(false) }
+    var autoUpdateEnabled by remember { mutableStateOf(prefs.getBoolean("auto_update_enabled", true)) }
+    var autoRetryEnabled by remember { mutableStateOf(prefs.getBoolean("auto_retry_enabled", true)) }
+    var keepScreenOnEnabled by remember { mutableStateOf(prefs.getBoolean("keep_screen_on", true)) }
+    var protocolMode by remember { mutableIntStateOf(prefs.getInt("protocol_mode", 0)) }
+    var suHasRoot by remember { mutableStateOf(false) }
+    var suStatusText by remember { mutableStateOf("点击下方按钮检测 / 申请 Root (su) 权限") }
+    var suChecking by remember { mutableStateOf(false) }
+    var cacheSizeLabel by remember { mutableStateOf("") }
+
     val legacyPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasStoragePerm = granted || checkStoragePermission(context)
     }
@@ -332,9 +343,11 @@ private fun DirectPrintRoot(
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
 
-    // 系统返回手势逐级返回：先收起选项面板 -> 再退回最近文档列表
-    BackHandler(enabled = showOptionsPanel || customPickerOpen || selectedDoc != null) {
-        if (showOptionsPanel) {
+    // 系统返回手势逐级返回：先关设置页 / 收起选项面板 -> 再退回最近文档列表
+    BackHandler(enabled = showSettingsPage || showOptionsPanel || customPickerOpen || selectedDoc != null) {
+        if (showSettingsPage) {
+            showSettingsPage = false
+        } else if (showOptionsPanel) {
             showOptionsPanel = false
         } else if (customPickerOpen) {
             customPickerOpen = false
@@ -382,6 +395,22 @@ private fun DirectPrintRoot(
     LaunchedEffect(printingNow, testPrinting) {
         AutoUpdater.isPrintingActive = printingNow || testPrinting
     }
+    LaunchedEffect(autoUpdateEnabled) {
+        AutoUpdater.autoCheckEnabled = autoUpdateEnabled
+    }
+    LaunchedEffect(showSettingsPage) {
+        if (showSettingsPage) {
+            val totalB = withContext(Dispatchers.IO) {
+                context.cacheDir.listFiles()?.sumOf { if (it.isFile) it.length() else 0L } ?: 0L
+            }
+            cacheSizeLabel = formatSize(totalB)
+            suChecking = true
+            val (ok, msg) = withContext(Dispatchers.IO) { AutoUpdater.probeSuStatus() }
+            suHasRoot = ok
+            suStatusText = msg
+            suChecking = false
+        }
+    }
 
     // 绑定进程级常驻后台更新器（每 5 秒无限后台检测，切页/切后台不停止）
     DisposableEffect(Unit) {
@@ -420,9 +449,9 @@ private fun DirectPrintRoot(
     }
 
     // 打印或断线自动重试期间保持屏幕常亮，防止息屏断 USB
-    DisposableEffect(queuedWaitPrint, printingNow) {
+    DisposableEffect(queuedWaitPrint, printingNow, keepScreenOnEnabled) {
         val act = context as? ComponentActivity
-        if (queuedWaitPrint || printingNow) {
+        if (keepScreenOnEnabled && (queuedWaitPrint || printingNow)) {
             act?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             act?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -471,7 +500,7 @@ private fun DirectPrintRoot(
 
                         val outPrn = File(context.cacheDir, "print_page_${pageIdx}.prn")
                         val bytesLen = withContext(Dispatchers.IO) {
-                            GutenBridge.renderBitmapToCanonFile(context, bmp, activeOpt, outPrn)
+                            GutenBridge.renderBitmapToCanonFile(context, bmp, activeOpt, outPrn, protocolMode)
                         }
                         bmp.recycle()
                         if (bytesLen <= 0L) {
@@ -504,6 +533,9 @@ private fun DirectPrintRoot(
             } catch (e: Exception) {
                 if (!queuedWaitPrint) {
                     printStatusMsg = "已取消打印"
+                } else if (!autoRetryEnabled) {
+                    queuedWaitPrint = false
+                    printStatusMsg = "❌ 打印异常：${e.message}（已在设置中关闭自动重打）"
                 } else {
                     // 断线或任何异常都不放弃：保留全部页码，2秒后自动重连重打！
                     retryCount += 1
@@ -524,6 +556,246 @@ private fun DirectPrintRoot(
                 }
             }
         }
+    }
+
+    // ========================================================================
+    // 界面 S：设置中心（Root su 检测、自动更新、驱动协议、断线重打、缓存与外观）
+    // ========================================================================
+    if (showSettingsPage) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(pal.bg)
+                .verticalScroll(rememberScrollState())
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                    onClick = { showSettingsPage = false }
+                ) { Text("← 返回", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = pal.accent) }
+                Text("⚙ 设置中心", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = pal.textMain)
+                Text("v${BuildConfig.VERSION_NAME}", fontSize = 12.sp, color = pal.textSub)
+            }
+
+            // 1. Root (su) 权限与自动更新
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(pal.card)
+                    .border(1.dp, pal.border, RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("🛡 Root (su) 权限与自动更新", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = pal.textMain)
+                Text(
+                    if (suChecking) "正在检测 su 命令..." else if (suHasRoot) "🟢 $suStatusText" else "⚪ $suStatusText",
+                    fontSize = 12.sp,
+                    color = if (suHasRoot) pal.green else pal.textSub
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            if (suChecking) return@Button
+                            suChecking = true
+                            scope.launch {
+                                val (ok, msg) = withContext(Dispatchers.IO) { AutoUpdater.probeSuStatus() }
+                                suHasRoot = ok
+                                suStatusText = msg
+                                suChecking = false
+                                Toast.makeText(context, if (ok) "Root (su) 权限正常！" else "未获取到 su 权限", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = pal.accent, contentColor = pal.onAccent)
+                    ) { Text(if (suChecking) "检测中..." else "申请 / 检测 su 权限", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                    OutlinedButton(
+                        onClick = { AutoUpdater.triggerCheckNow(context.applicationContext, isManual = true) },
+                        modifier = Modifier.weight(1f)
+                    ) { Text(if (updateChecking) "检测中..." else "立即检测更新", fontSize = 12.sp, color = pal.accent) }
+                }
+                if (updateBannerMsg.isNotBlank()) {
+                    Text(updateBannerMsg, fontSize = 12.sp, color = pal.accent, fontWeight = FontWeight.SemiBold)
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(pal.cardInner)
+                        .clickable {
+                            autoUpdateEnabled = !autoUpdateEnabled
+                            prefs.edit().putBoolean("auto_update_enabled", autoUpdateEnabled).apply()
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("后台每 5 秒自动检测更新", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = pal.textMain)
+                        Text("发现新版本自动下载并静默覆盖安装重启", fontSize = 11.sp, color = pal.textSub)
+                    }
+                    Text(
+                        if (autoUpdateEnabled) "已开启" else "已关闭",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (autoUpdateEnabled) pal.green else pal.textSub
+                    )
+                }
+            }
+
+            // 2. 佳能打印机与驱动高级设置
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(pal.card)
+                    .border(1.dp, pal.border, RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("🖨 佳能驱动协议与打印策略", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = pal.textMain)
+                Text("驱动协议模式（默认 iP2700 标准，异常时可切换）：", fontSize = 12.sp, color = pal.textSub)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val pModes = listOf("iP2700 标准", "纯 BJL", "iP2600 兼容")
+                    pModes.forEachIndexed { idx, label ->
+                        val sel = protocolMode == idx
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (sel) pal.accent else pal.cardInner)
+                                .clickable {
+                                    protocolMode = idx
+                                    prefs.edit().putInt("protocol_mode", idx).apply()
+                                }
+                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) pal.onAccent else pal.textMain, maxLines = 1)
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(pal.cardInner)
+                        .clickable {
+                            autoRetryEnabled = !autoRetryEnabled
+                            prefs.edit().putBoolean("auto_retry_enabled", autoRetryEnabled).apply()
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("断线 / 异常无限自动重打", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = pal.textMain)
+                        Text("线松动断开时保留全部所选页码，接稳自动重打", fontSize = 11.sp, color = pal.textSub)
+                    }
+                    Text(
+                        if (autoRetryEnabled) "已开启" else "已关闭",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (autoRetryEnabled) pal.green else pal.textSub
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(pal.cardInner)
+                        .clickable {
+                            keepScreenOnEnabled = !keepScreenOnEnabled
+                            prefs.edit().putBoolean("keep_screen_on", keepScreenOnEnabled).apply()
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("打印及排队期间保持屏幕常亮", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = pal.textMain)
+                        Text("防止手机息屏导致 OTG USB 供电中断", fontSize = 11.sp, color = pal.textSub)
+                    }
+                    Text(
+                        if (keepScreenOnEnabled) "已开启" else "已关闭",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (keepScreenOnEnabled) pal.green else pal.textSub
+                    )
+                }
+
+                Text(
+                    "USB 状态：${if (usbDevice != null) UsbPrinterManager.describeDevice(usbDevice) else "未连接"}（权限：${if (usbPermGranted) "已授权" else "未授权"}）",
+                    fontSize = 11.sp,
+                    color = pal.textSub
+                )
+                Text("驱动探测：$driverProbeMsg", fontSize = 11.sp, color = pal.textSub)
+                if (usbDevice != null) {
+                    OutlinedButton(
+                        onClick = {
+                            usbDevice?.let { UsbPrinterManager.requestPermission(context, it) }
+                            Toast.makeText(context, "已发起 USB 权限请求", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("重新申请 USB 打印机权限", fontSize = 12.sp, color = pal.accent) }
+                }
+            }
+
+            // 3. 外观与缓存清理
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(pal.card)
+                    .border(1.dp, pal.border, RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("🎨 外观与系统工具", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = pal.textMain)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { onToggleTheme() },
+                        modifier = Modifier.weight(1f)
+                    ) { Text(if (pal.isDark) "☀ 切换白天模式" else "🌙 切换夜间模式", fontSize = 12.sp, color = pal.textMain) }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    context.cacheDir.listFiles()?.forEach { f ->
+                                        if (f.isFile && (f.name.endsWith(".prn") || f.name.endsWith(".apk") || f.name.endsWith(".tmp"))) {
+                                            runCatching { f.delete() }
+                                        }
+                                    }
+                                }
+                                cacheSizeLabel = "0 B"
+                                Toast.makeText(context, "已清理打印与更新缓存", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("清理缓存 ($cacheSizeLabel)", fontSize = 12.sp, color = pal.accent) }
+                }
+                if (lastCrashLog.isNotBlank()) {
+                    Text("最近异常记录：$lastCrashLog", fontSize = 10.sp, color = pal.red, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                    OutlinedButton(
+                        onClick = {
+                            lastCrashLog = ""
+                            runCatching { File(context.filesDir, "last_crash.txt").delete() }
+                            Toast.makeText(context, "已清空异常日志", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("清空异常日志", fontSize = 12.sp, color = pal.red) }
+                }
+            }
+        }
+        return
     }
 
     // ========================================================================
@@ -583,17 +855,31 @@ private fun DirectPrintRoot(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
+                            .clip(RoundedCornerShape(14.dp))
                             .background(pal.card)
-                            .border(1.dp, pal.border, RoundedCornerShape(16.dp))
+                            .border(1.dp, pal.border, RoundedCornerShape(14.dp))
                             .clickable { onToggleTheme() }
+                            .padding(horizontal = 7.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            if (pal.isDark) "☀" else "🌙",
+                            fontSize = 12.sp,
+                            color = pal.textMain
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(pal.card)
+                            .border(1.dp, pal.border, RoundedCornerShape(14.dp))
+                            .clickable { showSettingsPage = true }
                             .padding(horizontal = 8.dp, vertical = 5.dp)
                     ) {
                         Text(
-                            if (pal.isDark) "☀ 白天" else "🌙 夜间",
+                            "⚙ 设置",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = pal.textMain
@@ -602,7 +888,7 @@ private fun DirectPrintRoot(
                     OutlinedButton(
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                         onClick = { filePickerLauncher.launch(arrayOf("application/pdf", "text/plain")) }
-                    ) { Text("📂 选文档", fontSize = 12.sp, color = pal.accent) }
+                    ) { Text("📂 选文档", fontSize = 11.sp, color = pal.accent) }
                 }
             }
 
@@ -663,7 +949,7 @@ private fun DirectPrintRoot(
                                 val outPrn = File(context.cacheDir, "test_page.prn")
                                 val bytesLen = withContext(Dispatchers.IO) {
                                     val bmp = GutenBridge.generateTestPageBitmap()
-                                    val n = GutenBridge.renderBitmapToCanonFile(context, bmp, PrintOptions(), outPrn)
+                                    val n = GutenBridge.renderBitmapToCanonFile(context, bmp, PrintOptions(), outPrn, protocolMode)
                                     bmp.recycle()
                                     n
                                 }
