@@ -12,11 +12,11 @@ android {
         applicationId = "com.pockethub.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 18
-        versionName = "1.8.0"
+        versionCode = 19
+        versionName = "1.8.1"
 
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += listOf("armeabi-v7a")
         }
     }
 
@@ -63,5 +63,5 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
     implementation("com.google.zxing:core:3.5.3")
-    implementation("org.mozilla.geckoview:geckoview-arm64-v8a:138.0.20250512124033")
+    implementation("org.mozilla.geckoview:geckoview-armeabi-v7a:138.0.20250512124033")
 }
