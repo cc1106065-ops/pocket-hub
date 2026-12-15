@@ -162,10 +162,8 @@ class MainActivity : ComponentActivity() {
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             runCatching {
                 val f = File(filesDir, "last_crash.txt")
-                f.writeText("${throwable::class.java.simpleName}: ${throwable.message}
-" +
-                    throwable.stackTrace.take(8).joinToString("
-"))
+                f.writeText("${throwable::class.java.simpleName}: ${throwable.message}\n" +
+                    throwable.stackTrace.take(8).joinToString("\n"))
             }
             prevHandler?.uncaughtException(thread, throwable)
         }
