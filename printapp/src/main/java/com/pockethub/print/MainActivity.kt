@@ -23,6 +23,7 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -84,6 +85,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -295,13 +297,36 @@ private fun DirectPrintRoot(
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
 
+    // 系统返回手势逐级返回：先收起选项面板 -> 再退回最近文档列表
+    BackHandler(enabled = showOptionsPanel || selectedDoc != null) {
+        if (showOptionsPanel) {
+            showOptionsPanel = false
+        } else if (selectedDoc != null) {
+            queuedWaitPrint = false
+            selectedDoc = null
+        }
+    }
+
     // 启动即扫描最近文档 & 检测驱动
     LaunchedEffect(hasStoragePerm) {
         driverProbeMsg = withContext(Dispatchers.IO) { GutenBridge.probe(context) }
         if (hasStoragePerm) {
-            scanning = true
-            recentDocs = withContext(Dispatchers.IO) { scanRecentDocumentsOnly() }
+            if (recentDocs.isEmpty()) scanning = true
+            val firstList = withContext(Dispatchers.IO) { scanRecentDocumentsOnly() }
+            if (firstList != recentDocs) recentDocs = firstList
             scanning = false
+        }
+    }
+
+    // 每 2 秒静默实时刷新最近文档（不闪烁、不清空列表）
+    LaunchedEffect(hasStoragePerm, selectedDoc) {
+        if (!hasStoragePerm || selectedDoc != null) return@LaunchedEffect
+        while (true) {
+            delay(2000L)
+            val latest = withContext(Dispatchers.IO) { scanRecentDocumentsOnly() }
+            if (latest != recentDocs) {
+                recentDocs = latest
+            }
         }
     }
 
@@ -524,9 +549,8 @@ private fun DirectPrintRoot(
                     hasStoragePerm = checkStoragePermission(context)
                     if (hasStoragePerm) {
                         scope.launch {
-                            scanning = true
-                            recentDocs = withContext(Dispatchers.IO) { scanRecentDocumentsOnly() }
-                            scanning = false
+                            val latest = withContext(Dispatchers.IO) { scanRecentDocumentsOnly() }
+                            if (latest != recentDocs) recentDocs = latest
                         }
                     }
                 }) { Text("刷新", fontSize = 12.sp, color = pal.accent) }
@@ -534,68 +558,80 @@ private fun DirectPrintRoot(
 
             LazyColumn(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (scanning) {
-                    item { Text("正在扫描最近保存的文档...", fontSize = 13.sp, color = pal.textSub) }
+                if (scanning && recentDocs.isEmpty()) {
+                    item { Text("正在扫描最近保存的文档...", fontSize = 15.sp, color = pal.textSub) }
                 } else if (recentDocs.isEmpty()) {
-                    item { Text("未扫描到最近 PDF/TXT 文档，可点击右上角「选文档」直接打开。", fontSize = 13.sp, color = pal.textSub) }
+                    item { Text("未扫描到最近 PDF/TXT 文档，可点击右上角「选文档」直接打开。", fontSize = 15.sp, color = pal.textSub) }
                 } else {
-                    items(recentDocs) { doc ->
+                    items(recentDocs, key = { it.uri.toString() }) { doc ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
+                                .heightIn(min = 98.dp)
+                                .clip(RoundedCornerShape(14.dp))
                                 .background(pal.card)
-                                .border(1.dp, pal.border, RoundedCornerShape(12.dp))
+                                .border(1.dp, pal.border, RoundedCornerShape(14.dp))
                                 .clickable {
                                     selectedDoc = doc
                                     queuedWaitPrint = false
                                     printStatusMsg = ""
                                     showOptionsPanel = false
                                 }
-                                .padding(12.dp),
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Row(
                                 modifier = Modifier.weight(1f),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
+                                        .clip(RoundedCornerShape(8.dp))
                                         .background(if (doc.isPdf) Color(0xFFDC2626) else pal.accent)
-                                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                                        .padding(horizontal = 9.dp, vertical = 8.dp)
                                 ) {
                                     Text(
                                         doc.ext.uppercase(Locale.US),
-                                        fontSize = 10.sp,
+                                        fontSize = 13.sp,
                                         fontWeight = FontWeight.ExtraBold,
                                         color = Color.White
                                     )
                                 }
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(
                                         text = doc.name,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.Bold,
                                         color = pal.textMain,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    val tStr = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(doc.modifiedMs))
-                                    Text(
-                                        "$tStr · ${formatSize(doc.sizeBytes)} · ${doc.path}",
-                                        fontSize = 10.sp,
-                                        color = pal.textSub,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    val tStr = formatDocTime(doc.modifiedMs)
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            tStr,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = pal.accent
+                                        )
+                                        Text(
+                                            "· ${formatSize(doc.sizeBytes)} · ${doc.path}",
+                                            fontSize = 12.sp,
+                                            color = pal.textSub,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
-                            Text("预览 →", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = pal.accent)
+                            Text("预览 →", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = pal.accent)
                         }
                     }
                 }
@@ -1180,6 +1216,19 @@ private fun renderDocBitmap(context: Context, doc: RecentDocItem, pageIdx: Int, 
             bmp
         }
     }.getOrNull()
+}
+
+private fun formatDocTime(modifiedMs: Long): String {
+    val nowCal = Calendar.getInstance()
+    val docCal = Calendar.getInstance().apply { timeInMillis = modifiedMs }
+    val timePart = SimpleDateFormat("HH:mm", Locale.CHINA).format(Date(modifiedMs))
+    val sameYear = nowCal.get(Calendar.YEAR) == docCal.get(Calendar.YEAR)
+    val dayDiff = nowCal.get(Calendar.DAY_OF_YEAR) - docCal.get(Calendar.DAY_OF_YEAR)
+    return when {
+        sameYear && dayDiff == 0 -> "今天 $timePart"
+        sameYear && dayDiff == 1 -> "昨天 $timePart"
+        else -> SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(modifiedMs))
+    }
 }
 
 private fun formatSize(bytes: Long): String {
