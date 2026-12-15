@@ -624,6 +624,21 @@ internal fun MonitorAppRoot(
         }
     }
 
+    // 打开监控软件时自动后台检查更新，发现新版自动下载并弹出安装
+    LaunchedEffect(Unit) {
+        val res = CamUpdater.checkLatest()
+        res.onSuccess { info ->
+            if (info.versionCode > BuildConfig.VERSION_CODE) {
+                updateText = "发现v${info.versionName}"
+                val dl = CamUpdater.downloadApk(context, info.apkUrl) { pct -> updateText = "$pct%" }
+                dl.onSuccess { apk ->
+                    updateText = "安装"
+                    CamUpdater.installApk(context, apk)
+                }
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         camServer.start(camPort)
         while (true) {

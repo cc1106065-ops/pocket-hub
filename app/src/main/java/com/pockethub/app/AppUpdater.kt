@@ -18,7 +18,10 @@ data class ReleaseInfo(
     val versionCode: Int,
     val versionName: String,
     val apkUrl: String,
-    val notes: String
+    val notes: String,
+    val camVersionCode: Int = 0,
+    val camVersionName: String = "",
+    val camApkUrl: String = ""
 )
 
 object AppUpdater {
@@ -63,7 +66,10 @@ object AppUpdater {
                         versionCode = obj.optInt("versionCode", 0),
                         versionName = obj.optString("versionName", ""),
                         apkUrl = obj.optString("apkUrl", ""),
-                        notes = obj.optString("notes", "")
+                        notes = obj.optString("notes", ""),
+                        camVersionCode = obj.optInt("camVersionCode", 0),
+                        camVersionName = obj.optString("camVersionName", ""),
+                        camApkUrl = obj.optString("camApkUrl", "https://github.com/$cleanRepo/releases/latest/download/MonitorApp.apk")
                     )
                     if (info.versionCode > 0 && info.apkUrl.isNotBlank()) {
                         return@withContext Result.success(info)

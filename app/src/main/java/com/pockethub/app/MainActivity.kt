@@ -581,46 +581,92 @@ private fun HomeSelectorScreen(
         val camScope = rememberCoroutineScope()
         var camDownloading by remember { mutableStateOf(false) }
         var camStatusMsg by remember { mutableStateOf("") }
-        val camLaunchIntent = remember(camDownloading) {
-            context.packageManager.getLaunchIntentForPackage("com.pockethub.cam")
+        var camRemoteCode by remember { mutableIntStateOf(0) }
+        var camRemoteName by remember { mutableStateOf("") }
+        var camRemoteUrl by remember { mutableStateOf("") }
+        var camAutoPromptedCode by remember { mutableIntStateOf(0) }
+
+        @Suppress("DEPRECATION")
+        val installedCamCode = remember(camDownloading, camRemoteCode) {
+            runCatching {
+                context.packageManager.getPackageInfo("com.pockethub.cam", 0).versionCode
+            }.getOrDefault(0)
         }
-        val camInstalled = camLaunchIntent != null
+        val camInstalled = installedCamCode > 0
+        val camHasUpdate = camRemoteCode > installedCamCode
+
+        fun startDownloadAndInstallCam(urlOverride: String = "") {
+            if (camDownloading) return
+            camDownloading = true
+            camStatusMsg = "正在自动下载监控软件..."
+            camScope.launch {
+                val repo = cfg.githubRepo.trim().removePrefix("https://github.com/").trim('/')
+                val url = urlOverride.ifBlank {
+                    camRemoteUrl.ifBlank { "https://github.com/$repo/releases/latest/download/MonitorApp.apk" }
+                }
+                val res = AppUpdater.downloadApk(
+                    context = context,
+                    apkUrl = url,
+                    useChinaMirror = cfg.useChinaMirror,
+                    fileName = "MonitorApp_latest.apk",
+                    onProgress = { pct -> camStatusMsg = "自动下载监控软件... $pct%" }
+                )
+                camDownloading = false
+                res.onSuccess { apk ->
+                    camStatusMsg = "下载完成，点击安装监控软件"
+                    AppUpdater.installApk(context, apk)
+                }.onFailure { err ->
+                    camStatusMsg = "下载失败：${err.message ?: "请检查网络"}"
+                    Toast.makeText(context, camStatusMsg, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+
+        // 进入大厅自动检测云端监控软件版本；发现新版或未安装时自动下载并弹出安装
+        LaunchedEffect(cfg.githubRepo, cfg.useChinaMirror) {
+            val res = AppUpdater.checkLatest(cfg.githubRepo, cfg.useChinaMirror)
+            res.onSuccess { info ->
+                if (info.camVersionCode > 0) {
+                    camRemoteCode = info.camVersionCode
+                    camRemoteName = info.camVersionName
+                    camRemoteUrl = info.camApkUrl
+                    @Suppress("DEPRECATION")
+                    val curCode = runCatching {
+                        context.packageManager.getPackageInfo("com.pockethub.cam", 0).versionCode
+                    }.getOrDefault(0)
+                    if (info.camVersionCode > curCode && camAutoPromptedCode < info.camVersionCode) {
+                        camAutoPromptedCode = info.camVersionCode
+                        startDownloadAndInstallCam(info.camApkUrl)
+                    }
+                }
+            }
+        }
+
         CompactModeRow(
             p = p,
-            badge = if (camInstalled) "已安装" else "独立APP",
+            badge = when {
+                camHasUpdate -> "升级 v$camRemoteName"
+                camInstalled -> "已安装"
+                else -> "自动安装"
+            },
             title = "监控软件（行车记录仪 + 24h监控）",
             subtitle = when {
                 camStatusMsg.isNotBlank() -> camStatusMsg
-                camInstalled -> "已安装到桌面 · 点击直接启动监控软件"
-                else -> "独立小巧版(~5MB) · 点击自动下载并安装到桌面"
+                camHasUpdate -> "检测到新版 v$camRemoteName · 点此立刻下载安装更新"
+                camInstalled -> "已是最新 · 点击直接打开监控软件"
+                else -> "独立小巧版(~5MB) · 点此自动下载并安装到桌面"
             },
-            accent = p.green,
+            accent = if (camHasUpdate) p.amber else p.green,
             onClick = {
-                val launch = context.packageManager.getLaunchIntentForPackage("com.pockethub.cam")
-                if (launch != null) {
-                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(launch)
-                } else if (!camDownloading) {
-                    camDownloading = true
-                    camStatusMsg = "正在自动下载监控软件 APK..."
-                    camScope.launch {
-                        val repo = cfg.githubRepo.trim().removePrefix("https://github.com/").trim('/')
-                        val url = "https://github.com/$repo/releases/latest/download/MonitorApp.apk"
-                        val res = AppUpdater.downloadApk(
-                            context = context,
-                            apkUrl = url,
-                            useChinaMirror = cfg.useChinaMirror,
-                            fileName = "MonitorApp_latest.apk",
-                            onProgress = { pct -> camStatusMsg = "正在下载监控软件... $pct%" }
-                        )
-                        camDownloading = false
-                        res.onSuccess { apk ->
-                            camStatusMsg = "下载完成，正在唤起安装..."
-                            AppUpdater.installApk(context, apk)
-                        }.onFailure { err ->
-                            camStatusMsg = "下载失败：${err.message ?: "请检查网络"}"
-                            Toast.makeText(context, camStatusMsg, Toast.LENGTH_LONG).show()
-                        }
+                if (camHasUpdate || !camInstalled) {
+                    startDownloadAndInstallCam()
+                } else {
+                    val launch = context.packageManager.getLaunchIntentForPackage("com.pockethub.cam")
+                    if (launch != null) {
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(launch)
+                    } else {
+                        startDownloadAndInstallCam()
                     }
                 }
             }
