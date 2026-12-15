@@ -51,6 +51,13 @@ data class ChatMessage(
     val timestamp: Long = System.currentTimeMillis()
 )
 
+data class ChatSession(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val title: String = "新对话",
+    val updatedAt: Long = System.currentTimeMillis(),
+    val messages: List<ChatMessage> = emptyList()
+)
+
 data class ClipItem(
     val id: String = UUID.randomUUID().toString().take(8),
     val text: String,
@@ -88,10 +95,13 @@ data class HubConfig(
     val useChinaMirror: Boolean = true,
     val autoCheckUpdate: Boolean = true,
     val autoDownloadPromptInstall: Boolean = true,
-    val updateCheckSeconds: Int = 15,
+    val updateCheckSeconds: Int = 5,
     val batteryAlertTempC: Float = 42.0f,
     val keepScreenOnAi: Boolean = true,
-    val darkMode: Boolean = false
+    val darkMode: Boolean = false,
+    val selectedModel: String = "auto",
+    val thinkingLevel: String = "off",
+    val chatMode: String = "平衡"
 )
 
 object PromptPresets {
@@ -141,10 +151,13 @@ object HubStore {
             useChinaMirror = sp.getBoolean("use_china_mirror", true),
             autoCheckUpdate = sp.getBoolean("auto_check_update", true),
             autoDownloadPromptInstall = sp.getBoolean("auto_download_install", true),
-            updateCheckSeconds = sp.getInt("update_check_sec", 15).coerceIn(5, 600),
+            updateCheckSeconds = sp.getInt("update_check_sec", 5).coerceIn(5, 600),
             batteryAlertTempC = sp.getFloat("battery_alert_temp", 42.0f),
             keepScreenOnAi = sp.getBoolean("keep_screen_on_ai", true),
-            darkMode = sp.getBoolean("dark_mode", false)
+            darkMode = sp.getBoolean("dark_mode", false),
+            selectedModel = sp.getString("chat_selected_model", "auto") ?: "auto",
+            thinkingLevel = sp.getString("chat_thinking_level", "off") ?: "off",
+            chatMode = sp.getString("chat_mode", "平衡") ?: "平衡"
         )
     }
 
@@ -163,6 +176,9 @@ object HubStore {
             .putFloat("battery_alert_temp", cfg.batteryAlertTempC)
             .putBoolean("keep_screen_on_ai", cfg.keepScreenOnAi)
             .putBoolean("dark_mode", cfg.darkMode)
+            .putString("chat_selected_model", cfg.selectedModel)
+            .putString("chat_thinking_level", cfg.thinkingLevel)
+            .putString("chat_mode", cfg.chatMode)
             .apply()
         notifyChanged()
     }
@@ -499,6 +515,121 @@ object HubStore {
         context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
             .putString("chat_history_v1", arr.toString())
             .apply()
+    }
+
+
+    fun saveChatPrefs(context: Context, selectedModel: String, thinkingLevel: String, chatMode: String) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString("chat_selected_model", selectedModel)
+            .putString("chat_thinking_level", thinkingLevel)
+            .putString("chat_mode", chatMode)
+            .apply()
+    }
+
+    fun getActiveSessionId(context: Context): String {
+        return context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .getString("chat_active_session_id", "") ?: ""
+    }
+
+    fun setActiveSessionId(context: Context, sessionId: String) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString("chat_active_session_id", sessionId)
+            .apply()
+    }
+
+    fun loadChatSessions(context: Context): List<ChatSession> {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val raw = sp.getString("chat_sessions_v1", null)
+        val list = mutableListOf<ChatSession>()
+        if (!raw.isNullOrBlank()) {
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val msgArr = o.optJSONArray("messages") ?: JSONArray()
+                    val msgs = mutableListOf<ChatMessage>()
+                    for (j in 0 until msgArr.length()) {
+                        val mo = msgArr.getJSONObject(j)
+                        msgs.add(
+                            ChatMessage(
+                                role = mo.optString("role", "assistant"),
+                                content = mo.optString("content", ""),
+                                model = mo.optString("model", ""),
+                                thinking = mo.optString("thinking", ""),
+                                attachmentLabel = mo.optString("attachmentLabel", ""),
+                                timestamp = mo.optLong("timestamp", 0L)
+                            )
+                        )
+                    }
+                    list.add(
+                        ChatSession(
+                            id = o.optString("id", UUID.randomUUID().toString().take(8)),
+                            title = o.optString("title", "历史对话"),
+                            updatedAt = o.optLong("updatedAt", 0L),
+                            messages = msgs
+                        )
+                    )
+                }
+            }
+        }
+        // 兼容迁移旧版单条历史记录
+        if (list.isEmpty()) {
+            val legacy = loadChatHistory(context)
+            if (legacy.any { it.role == "user" }) {
+                val firstUser = legacy.firstOrNull { it.role == "user" }?.content?.take(22) ?: "历史对话"
+                val migrated = ChatSession(
+                    id = "legacy01",
+                    title = firstUser,
+                    updatedAt = System.currentTimeMillis(),
+                    messages = legacy
+                )
+                list.add(migrated)
+                saveChatSessionsList(context, list)
+                setActiveSessionId(context, migrated.id)
+            }
+        }
+        return list.sortedByDescending { it.updatedAt }
+    }
+
+    private fun saveChatSessionsList(context: Context, sessions: List<ChatSession>) {
+        val arr = JSONArray()
+        sessions.sortedByDescending { it.updatedAt }.take(40).forEach { s ->
+            val msgArr = JSONArray()
+            s.messages.takeLast(80).forEach { msg ->
+                msgArr.put(JSONObject().apply {
+                    put("role", msg.role)
+                    put("content", msg.content)
+                    put("model", msg.model)
+                    put("thinking", msg.thinking)
+                    put("attachmentLabel", msg.attachmentLabel)
+                    put("timestamp", msg.timestamp)
+                })
+            }
+            arr.put(JSONObject().apply {
+                put("id", s.id)
+                put("title", s.title)
+                put("updatedAt", s.updatedAt)
+                put("messages", msgArr)
+            })
+        }
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString("chat_sessions_v1", arr.toString())
+            .apply()
+    }
+
+    fun upsertChatSession(context: Context, session: ChatSession) {
+        synchronized(this) {
+            val current = loadChatSessions(context).filterNot { it.id == session.id }
+            saveChatSessionsList(context, listOf(session) + current)
+            setActiveSessionId(context, session.id)
+        }
+    }
+
+    fun deleteChatSession(context: Context, sessionId: String) {
+        synchronized(this) {
+            val next = loadChatSessions(context).filterNot { it.id == sessionId }
+            saveChatSessionsList(context, next)
+        }
     }
 
 }

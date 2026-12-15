@@ -75,6 +75,9 @@ import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import java.io.ByteArrayOutputStream
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.core.content.FileProvider
+import java.util.UUID
 import java.io.File
 
 private data class HubPalette(
@@ -263,7 +266,7 @@ private fun PocketHubRoot(cfg: HubConfig, tick: Int, p: HubPalette) {
             if (downloadedApk == null) {
                 triggerUpdateCheck(manual = false)
             }
-            delay(cfg.updateCheckSeconds.coerceIn(5, 600) * 1000L)
+            delay(5_000L)
         }
     }
 
@@ -408,7 +411,7 @@ private fun HomeSelectorScreen(
             Column(modifier = Modifier.weight(1f)) {
                 Text("极客中枢 PocketHub", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = p.textMain)
                 Text(
-                    text = "v${BuildConfig.VERSION_NAME} · $lanIp · ${battery.levelPct}% · ${battery.tempC}°C${if (battery.isCharging) " 充电" else ""}",
+                    text = "v${BuildConfig.VERSION_NAME} · 电池 ${battery.tempC}°C",
                     fontSize = 12.sp,
                     color = if (isHot) p.red else p.cyan
                 )
@@ -437,41 +440,42 @@ private fun HomeSelectorScreen(
             }
         }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(if (hasDownloadedApk) p.updateReadyBg else p.card)
-                .border(1.dp, if (hasDownloadedApk) p.green else p.border, RoundedCornerShape(12.dp))
-                .clickable { onCheckOrInstallUpdate() }
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
+        if (hasDownloadedApk || updateStatus.contains("下载") || updateStatus.contains("发现")) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (hasDownloadedApk) p.updateReadyBg else p.card)
+                    .border(1.dp, if (hasDownloadedApk) p.green else p.border, RoundedCornerShape(12.dp))
+                    .clickable { onCheckOrInstallUpdate() }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (hasDownloadedApk) "新版本已下好，点此安装" else "正在自动更新",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (hasDownloadedApk) p.green else p.textMain
+                    )
+                    Text(text = updateStatus, fontSize = 12.sp, color = p.textSub)
+                }
                 Text(
-                    text = if (hasDownloadedApk) "新版本已下好，点此继续安装" else "多线路高速实时自动更新",
+                    text = if (hasDownloadedApk) "安装 →" else "...",
                     fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (hasDownloadedApk) p.green else p.textMain
+                    fontWeight = FontWeight.Bold,
+                    color = p.cyan
                 )
-                Text(text = updateStatus, fontSize = 12.sp, color = p.textSub)
             }
-            Text(
-                text = if (hasDownloadedApk) "安装 →" else "立刻查",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                color = p.cyan
-            )
         }
 
         ModeCard(
             p = p,
-            badge = "模式一 · AI 科研挂机",
-            title = "Gemini + DeepSeek 聚合中转 & 聊天",
-            subtitle = "支持 Google Gemini 原生 + DeepSeek / 一折站，内置科研/润色/代码角色，支持屏幕常亮",
-            statusLine = if (cfg.apiEnabled) "运行中 · http://$lanIp:${cfg.apiPort} · $channelsCount 条通道"
-            else "未启动 · $channelsCount 条通道 · 点击直接聊天/配置",
+            badge = "模式一",
+            title = "AI 聊天",
+            subtitle = "Gemini / DeepSeek 对话与 API 中转",
+            statusLine = if (cfg.apiEnabled) "运行中 · $channelsCount 条通道" else "点击进入聊天 · $channelsCount 条通道",
             accent = p.cyan,
             enabled = cfg.apiEnabled,
             onToggle = onToggleApi,
@@ -490,9 +494,9 @@ private fun HomeSelectorScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("跨设备 1 秒剪贴板同步", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.purple)
+                Text("跨设备剪贴板", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.purple)
                 Text(
-                    text = "电脑/平板浏览器打开 http://$lanIp:${cfg.apiPort}/clip · 已存 $clipsCount 条",
+                    text = "已存 $clipsCount 条 · 扫码或复制文本互传",
                     fontSize = 12.sp,
                     color = p.textSub,
                     maxLines = 1,
@@ -504,11 +508,10 @@ private fun HomeSelectorScreen(
 
         ModeCard(
             p = p,
-            badge = "模式二 · 自动化胶水",
-            title = "24 小时监控与定时任务引擎",
-            subtitle = "自动盯 GitHub 编译绿勾、监控网站接口、定时发 Webhook 通知",
-            statusLine = if (cfg.glueEnabled) "运行中 · $glueTasksCount 个任务巡检中"
-            else "未启动 · $glueTasksCount 个任务就绪",
+            badge = "模式二",
+            title = "定时任务",
+            subtitle = "自动巡检与通知",
+            statusLine = if (cfg.glueEnabled) "运行中 · $glueTasksCount 个任务" else "未启动 · $glueTasksCount 个任务",
             accent = p.amber,
             enabled = cfg.glueEnabled,
             onToggle = onToggleGlue,
@@ -517,10 +520,10 @@ private fun HomeSelectorScreen(
 
         ModeCard(
             p = p,
-            badge = "模式三 · 局域网秒传",
-            title = "机身 32GB 零限速文件库",
-            subtitle = "免内存卡，电脑/主力机浏览器打开拖拽秒传，传 APK 还能本机一键安装",
-            statusLine = if (cfg.fileEnabled) "运行中 · http://$lanIp:${cfg.filePort} · 剩 ${NetworkUtils.formatBytes(availBytes)}"
+            badge = "模式三",
+            title = "局域网传文件",
+            subtitle = "扫码互传 · 传 APK 可直接安装",
+            statusLine = if (cfg.fileEnabled) "运行中 · $fileCount 个文件 · 剩 ${NetworkUtils.formatBytes(availBytes)}"
             else "未启动 · $fileCount 个文件 · 剩 ${NetworkUtils.formatBytes(availBytes)}",
             accent = p.green,
             enabled = cfg.fileEnabled,
@@ -620,29 +623,60 @@ private fun ApiRelayModeScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
 
     // 0 = 纯净聊天页 (默认), 1 = 通道配置, 2 = 局域网 & 日志
     var subTab by remember { mutableIntStateOf(0) }
-    var selectedMode by remember { mutableStateOf("平衡") } // 精确 / 平衡 / 创意
-    var thinkingLevel by remember { mutableStateOf("off") } // off / low / medium / high
-    var selectedModel by remember { mutableStateOf("auto") }
+
+    // 持久化记住模型、思考等级、回答模式（重启/闪退都不丢）
+    var selectedMode by remember { mutableStateOf(cfg.chatMode) }
+    var thinkingLevel by remember { mutableStateOf(cfg.thinkingLevel) }
+    var selectedModel by remember { mutableStateOf(cfg.selectedModel) }
     var showParamsDialog by remember { mutableStateOf(false) }
+    var showHistoryDialog by remember { mutableStateOf(false) }
+    var showAttachDialog by remember { mutableStateOf(false) }
     var pendingAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
-    var chatMessages by remember {
+    var cameraTempUri by remember { mutableStateOf<Uri?>(null) }
+
+    // 多会话聊天记录加载
+    var sessions by remember { mutableStateOf(HubStore.loadChatSessions(context)) }
+    val welcomeMsg = remember {
+        ChatMessage("assistant", "已就绪！直接输入即可开始对话，点左下角 **📎** 可选择拍照或上传文件；点顶部模型名可调思考等级与创造模式。")
+    }
+    var activeSessionId by remember {
         mutableStateOf(
-            HubStore.loadChatHistory(context).ifEmpty {
-                listOf(
-                    ChatMessage("assistant", "已就绪！直接输入即可开始对话，点左下角 **📎** 可传照片或文件；点顶部 **参数** 可调思考等级与创造模式，点 **通道** 配置 API。")
-                )
+            HubStore.getActiveSessionId(context).ifBlank {
+                sessions.firstOrNull()?.id ?: UUID.randomUUID().toString().take(8)
             }
         )
     }
+    var chatMessages by remember {
+        mutableStateOf(
+            sessions.firstOrNull { it.id == activeSessionId }?.messages?.takeIf { it.isNotEmpty() }
+                ?: listOf(welcomeMsg)
+        )
+    }
+
     var inputText by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
     var editingChannel by remember { mutableStateOf<ApiChannel?>(null) }
     var showAddChannel by remember { mutableStateOf(false) }
     var testingId by remember { mutableStateOf<String?>(null) }
     var channelStatusMap by remember { mutableStateOf<Map<String, Pair<Boolean, String>>>(emptyMap()) }
+
+    fun persistCurrentChat(msgs: List<ChatMessage>, sid: String = activeSessionId) {
+        if (msgs.any { it.role == "user" }) {
+            val firstUser = msgs.firstOrNull { it.role == "user" }?.content?.trim()?.take(22)?.ifBlank { "新对话" } ?: "新对话"
+            val session = ChatSession(
+                id = sid,
+                title = firstUser,
+                updatedAt = System.currentTimeMillis(),
+                messages = msgs
+            )
+            HubStore.upsertChatSession(context, session)
+            sessions = HubStore.loadChatSessions(context)
+        }
+    }
 
     // 在通道/局域网子页按返回键先退回聊天页，不直接退回大厅
     BackHandler(enabled = subTab != 0) {
@@ -666,12 +700,30 @@ private fun ApiRelayModeScreen(
         }
     }
 
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success: Boolean ->
+        val uri = cameraTempUri
+        if (success && uri != null) {
+            scope.launch {
+                val att = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    loadAttachmentFromUri(context, uri)
+                }
+                if (att != null) {
+                    pendingAttachment = att.copy(name = "拍照照片.jpg")
+                } else {
+                    Toast.makeText(context, "读取照片失败，请重试", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     val modelChoices = remember(channels) {
         (listOf("auto") + channels.filter { it.enabled }.flatMap { listOf(it.defaultModel) + it.models }.filter { it.isNotBlank() } + listOf("deepseek-chat", "deepseek-reasoner", "gemini-2.5-flash", "gemini-2.5-pro")).distinct()
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp)) {
-        // 超精简顶部单行导航栏（不占屏幕空间）
+        // 超精简顶部单行导航栏
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -681,7 +733,7 @@ private fun ApiRelayModeScreen(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier.weight(1f)
             ) {
                 Box(
@@ -692,7 +744,7 @@ private fun ApiRelayModeScreen(
                         .clickable {
                             if (subTab != 0) subTab = 0 else onBack()
                         }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .padding(horizontal = 7.dp, vertical = 4.dp)
                 ) {
                     Text(if (subTab != 0) "← 聊天" else "←", fontSize = 12.sp, color = p.cyan, fontWeight = FontWeight.Bold)
                 }
@@ -713,7 +765,7 @@ private fun ApiRelayModeScreen(
                             .background(p.card)
                             .border(1.dp, p.border, RoundedCornerShape(6.dp))
                             .clickable { showParamsDialog = true }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
                     ) {
                         Text(
                             text = "$activeLabel$thinkTag ▾",
@@ -746,17 +798,20 @@ private fun ApiRelayModeScreen(
             if (subTab == 0) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .background(p.card)
                             .border(1.dp, p.border, RoundedCornerShape(6.dp))
-                            .clickable { subTab = 1 }
-                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                            .clickable {
+                                sessions = HubStore.loadChatSessions(context)
+                                showHistoryDialog = true
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
                     ) {
-                        Text("通道", fontSize = 11.sp, color = p.textSub)
+                        Text("历史", fontSize = 11.sp, color = p.textMain)
                     }
                     Box(
                         modifier = Modifier
@@ -764,16 +819,26 @@ private fun ApiRelayModeScreen(
                             .background(p.card)
                             .border(1.dp, p.border, RoundedCornerShape(6.dp))
                             .clickable {
-                                val fresh = listOf(
-                                    ChatMessage("assistant", "已开启新对话，直接提问或点 **📎** 上传图片/文件即可。")
-                                )
-                                chatMessages = fresh
-                                HubStore.saveChatHistory(context, fresh)
+                                persistCurrentChat(chatMessages, activeSessionId)
+                                val newId = UUID.randomUUID().toString().take(8)
+                                activeSessionId = newId
+                                HubStore.setActiveSessionId(context, newId)
+                                chatMessages = listOf(welcomeMsg)
                                 pendingAttachment = null
                             }
-                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
                     ) {
                         Text("新对话", fontSize = 11.sp, color = p.cyan)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(p.card)
+                            .border(1.dp, p.border, RoundedCornerShape(6.dp))
+                            .clickable { subTab = 1 }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                    ) {
+                        Text("通道", fontSize = 11.sp, color = p.textSub)
                     }
                 }
             }
@@ -782,6 +847,7 @@ private fun ApiRelayModeScreen(
         when (subTab) {
             0 -> {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(vertical = 4.dp)
@@ -843,6 +909,12 @@ private fun ApiRelayModeScreen(
                             }
                         }
                     }
+                    // 底部留白，保证每次发送后“我刚说的话”能顶到屏幕最上方，回复紧跟在下面显示
+                    if (chatMessages.any { it.role == "user" }) {
+                        item {
+                            Spacer(modifier = Modifier.height(340.dp))
+                        }
+                    }
                 }
 
                 // 待发送附件预览条
@@ -888,7 +960,7 @@ private fun ApiRelayModeScreen(
                             .background(p.card)
                             .border(1.dp, if (pendingAttachment != null) p.purple else p.border, RoundedCornerShape(10.dp))
                             .clickable(enabled = !sending) {
-                                filePickerLauncher.launch(arrayOf("image/*", "text/*", "application/json", "application/pdf", "*/*"))
+                                showAttachDialog = true
                             }
                             .padding(horizontal = 9.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center
@@ -912,8 +984,9 @@ private fun ApiRelayModeScreen(
                             pendingAttachment = null
                             val attLabel = currentAtt?.let { "${if (it.isImage) "🖼️" else "📄"} ${it.name}" } ?: ""
                             val updated = chatMessages + ChatMessage("user", q, attachmentLabel = attLabel)
+                            val userMsgIndex = updated.lastIndex
                             chatMessages = updated
-                            HubStore.saveChatHistory(context, updated)
+                            persistCurrentChat(updated, activeSessionId)
                             sending = true
                             val temp = when (selectedMode) {
                                 "精确" -> 0.1
@@ -921,6 +994,8 @@ private fun ApiRelayModeScreen(
                                 else -> 0.7
                             }
                             scope.launch {
+                                // 发送瞬间立刻把刚说的话顶到屏幕最上方
+                                runCatching { listState.animateScrollToItem(userMsgIndex) }
                                 val res = ApiRelayServer.directChat(
                                     context = context,
                                     messages = updated.filter { it.role != "system" },
@@ -939,7 +1014,9 @@ private fun ApiRelayModeScreen(
                                     }
                                 )
                                 chatMessages = nextList
-                                HubStore.saveChatHistory(context, nextList)
+                                persistCurrentChat(nextList, activeSessionId)
+                                // 回复出来后依然保持用户刚发的问题在最上方，方便从头往下阅读
+                                runCatching { listState.animateScrollToItem(userMsgIndex) }
                                 sending = false
                             }
                         },
@@ -1128,11 +1205,129 @@ private fun ApiRelayModeScreen(
         }
     }
 
-    // 精简对话参数弹窗（点顶部模型名弹出：选模型 / 思考等级 / 创造模式 / 屏幕常亮）
+    // 附件选择弹窗：拍照 / 上传文件（相册与文档）
+    if (showAttachDialog) {
+        AlertDialog(
+            onDismissRequest = { showAttachDialog = false },
+            title = { Text("添加图片或文件", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = p.cyan),
+                        onClick = {
+                            showAttachDialog = false
+                            runCatching {
+                                val photoFile = File(context.cacheDir, "cam_${System.currentTimeMillis()}.jpg")
+                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
+                                cameraTempUri = uri
+                                takePictureLauncher.launch(uri)
+                            }.onFailure {
+                                Toast.makeText(context, "无法调用相机: ${it.message}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    ) {
+                        Text("📷 直接拍照", color = p.onAccent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    }
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            showAttachDialog = false
+                            filePickerLauncher.launch(arrayOf("image/*", "text/*", "application/json", "application/pdf", "*/*"))
+                        }
+                    ) {
+                        Text("📁 从相册 / 文件管理器上传", color = p.textMain, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAttachDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    // 历史聊天记录弹窗（点击任意一条即可加载并接着聊）
+    if (showHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showHistoryDialog = false },
+            title = { Text("历史聊天记录 (${sessions.size})", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                if (sessions.isEmpty()) {
+                    Text("还没有保存的历史对话，发过消息后会自动保存。", fontSize = 13.sp, color = p.textSub)
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        sessions.forEach { sess ->
+                            val isCurrent = sess.id == activeSessionId
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isCurrent) p.cyan.copy(alpha = 0.14f) else p.cardInner)
+                                    .border(1.dp, if (isCurrent) p.cyan else p.border, RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        activeSessionId = sess.id
+                                        HubStore.setActiveSessionId(context, sess.id)
+                                        chatMessages = sess.messages.ifEmpty { listOf(welcomeMsg) }
+                                        showHistoryDialog = false
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = sess.title,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isCurrent) p.cyan else p.textMain,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${HubStore.formatTime(sess.updatedAt)} · ${sess.messages.size} 条消息",
+                                        fontSize = 11.sp,
+                                        color = p.textSub
+                                    )
+                                }
+                                Text(
+                                    text = "删除",
+                                    fontSize = 11.sp,
+                                    color = p.red,
+                                    modifier = Modifier
+                                        .clickable {
+                                            HubStore.deleteChatSession(context, sess.id)
+                                            sessions = HubStore.loadChatSessions(context)
+                                            if (sess.id == activeSessionId) {
+                                                val nextId = UUID.randomUUID().toString().take(8)
+                                                activeSessionId = nextId
+                                                HubStore.setActiveSessionId(context, nextId)
+                                                chatMessages = listOf(welcomeMsg)
+                                            }
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showHistoryDialog = false }) { Text("关闭") }
+            }
+        )
+    }
+
+    // 精简对话参数弹窗（全部自动永久记住）
     if (showParamsDialog) {
         AlertDialog(
             onDismissRequest = { showParamsDialog = false },
-            title = { Text("模型与对话参数", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            title = { Text("模型与对话参数 (自动记住)", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Column(
                     modifier = Modifier
@@ -1150,7 +1345,10 @@ private fun ApiRelayModeScreen(
                                     .weight(1f)
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(if (sel) p.purple else p.cardInner)
-                                    .clickable { thinkingLevel = lvl }
+                                    .clickable {
+                                        thinkingLevel = lvl
+                                        HubStore.saveChatPrefs(context, selectedModel, lvl, selectedMode)
+                                    }
                                     .padding(vertical = 7.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -1168,7 +1366,10 @@ private fun ApiRelayModeScreen(
                                     .weight(1f)
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(if (sel) p.amber else p.cardInner)
-                                    .clickable { selectedMode = mk }
+                                    .clickable {
+                                        selectedMode = mk
+                                        HubStore.saveChatPrefs(context, selectedModel, thinkingLevel, mk)
+                                    }
                                     .padding(vertical = 7.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -1186,7 +1387,10 @@ private fun ApiRelayModeScreen(
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(if (sel) p.cyan.copy(alpha = 0.16f) else p.cardInner)
-                                    .clickable { selectedModel = mName }
+                                    .clickable {
+                                        selectedModel = mName
+                                        HubStore.saveChatPrefs(context, mName, thinkingLevel, selectedMode)
+                                    }
                                     .padding(horizontal = 10.dp, vertical = 7.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
