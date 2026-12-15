@@ -245,6 +245,7 @@ private fun DirectPrintRoot(
     var requestedUsbForCurrent by remember { mutableStateOf(false) }
     var printStatusMsg by remember { mutableStateOf("") }
     var driverProbeMsg by remember { mutableStateOf("") }
+    var updateBannerMsg by remember { mutableStateOf("") }
 
     val legacyPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasStoragePerm = granted || checkStoragePermission(context)
@@ -311,6 +312,39 @@ private fun DirectPrintRoot(
             usbPermGranted = dev?.let { UsbPrinterManager.hasPermission(context, it) } ?: false
             if (dev == null) requestedUsbForCurrent = false
             delay(1000L)
+        }
+    }
+
+    // 每 5 秒自动检测新版本：有 su 权限直接静默安装并重启，无 su 权限自动调起系统安装界面
+    LaunchedEffect(Unit) {
+        var handledCode = BuildConfig.VERSION_CODE
+        while (true) {
+            delay(5000L)
+            if (printingNow) continue
+            val remote = withContext(Dispatchers.IO) { AutoUpdater.checkLatest() }
+            if (remote != null && remote.versionCode > handledCode) {
+                handledCode = remote.versionCode
+                updateBannerMsg = "⬇ 发现新版本 v${remote.versionName}，正在自动下载..."
+                val apkFile = withContext(Dispatchers.IO) {
+                    AutoUpdater.downloadApk(context, remote.apkUrl) { pct ->
+                        updateBannerMsg = "⬇ 发现新版本 v${remote.versionName}，下载中 $pct%..."
+                    }
+                }
+                if (apkFile != null) {
+                    updateBannerMsg = "⚡ 正在请求 su 权限静默安装 v${remote.versionName}..."
+                    val rooted = withContext(Dispatchers.IO) { AutoUpdater.tryRootSilentInstall(apkFile) }
+                    if (rooted) {
+                        updateBannerMsg = "✅ 已获取 su 权限，正在静默更新 v${remote.versionName} 并自动重启..."
+                    } else {
+                        updateBannerMsg = "📦 未获取到 su 权限，正在打开系统安装界面..."
+                        runCatching { AutoUpdater.launchNormalInstaller(context, apkFile) }
+                            .onFailure { updateBannerMsg = "❌ 无法打开安装界面：${it.message}" }
+                    }
+                } else {
+                    handledCode = BuildConfig.VERSION_CODE
+                    updateBannerMsg = ""
+                }
+            }
         }
     }
 
@@ -407,7 +441,7 @@ private fun DirectPrintRoot(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("极速直打 · 最近文档", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = pal.textMain)
+                    Text("极速直打 v${BuildConfig.VERSION_NAME}", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = pal.textMain)
                     Text(
                         if (usbDevice != null) "🟢 ${UsbPrinterManager.describeDevice(usbDevice)}"
                         else "⚪ 未插打印机（可先选文档与模式再插线）",
@@ -437,6 +471,19 @@ private fun DirectPrintRoot(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         onClick = { filePickerLauncher.launch(arrayOf("application/pdf", "text/plain")) }
                     ) { Text("📂 选文档", fontSize = 12.sp, color = pal.accent) }
+                }
+            }
+
+            if (updateBannerMsg.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(pal.accent.copy(alpha = 0.15f))
+                        .border(1.dp, pal.accent, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                ) {
+                    Text(updateBannerMsg, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = pal.textMain)
                 }
             }
 
@@ -601,6 +648,19 @@ private fun DirectPrintRoot(
                 ) {
                     Text(if (pal.isDark) "☀" else "🌙", fontSize = 12.sp)
                 }
+            }
+        }
+
+        if (updateBannerMsg.isNotBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(pal.accent.copy(alpha = 0.15f))
+                    .border(1.dp, pal.accent, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Text(updateBannerMsg, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = pal.textMain)
             }
         }
 
