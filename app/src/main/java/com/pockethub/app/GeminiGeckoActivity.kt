@@ -1,6 +1,7 @@
 package com.pockethub.app
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -31,10 +32,16 @@ private object GeminiGeckoHolder {
     private var runtime: GeckoRuntime? = null
 
     @Volatile
-    private var session: GeckoSession? = null
+    private var geminiSession: GeckoSession? = null
 
     @Volatile
-    var canGoBack: Boolean = false
+    private var portalSession: GeckoSession? = null
+
+    @Volatile
+    var geminiCanGoBack: Boolean = false
+
+    @Volatile
+    var portalCanGoBack: Boolean = false
 
     @Volatile
     var progressListener: ((Int) -> Unit)? = null
@@ -107,9 +114,12 @@ private object GeminiGeckoHolder {
     }
 
     @Synchronized
-    fun getOrCreateSession(rt: GeckoRuntime): GeckoSession {
-        val existing = session
+    fun getOrCreateSession(rt: GeckoRuntime, isPortal: Boolean, targetUrl: String): GeckoSession {
+        val existing = if (isPortal) portalSession else geminiSession
         if (existing != null && existing.isOpen) {
+            if (isPortal && targetUrl.isNotBlank()) {
+                existing.loadUri(targetUrl)
+            }
             return existing
         }
 
@@ -121,7 +131,7 @@ private object GeminiGeckoHolder {
         val created = GeckoSession(sessionSettings)
         created.navigationDelegate = object : GeckoSession.NavigationDelegate {
             override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
-                this@GeminiGeckoHolder.canGoBack = canGoBack
+                if (isPortal) portalCanGoBack = canGoBack else geminiCanGoBack = canGoBack
             }
 
             override fun onLoadRequest(
@@ -143,20 +153,24 @@ private object GeminiGeckoHolder {
         }
 
         created.open(rt)
-        session = created
-
-        // 先确保内置极速扩展装好再加载页面，保证首屏就生效去动画与加粗
-        val installResult = runCatching {
-            rt.webExtensionController.installBuiltIn(TURBO_EXT_URI)
-        }.getOrNull()
-
-        if (installResult != null) {
-            installResult.accept(
-                { created.loadUri(GEMINI_URL) },
-                { created.loadUri(GEMINI_URL) }
-            )
+        if (isPortal) {
+            portalSession = created
+            created.loadUri(targetUrl.ifBlank { GEMINI_URL })
         } else {
-            created.loadUri(GEMINI_URL)
+            geminiSession = created
+            // 先确保内置极速扩展装好再加载页面，保证首屏就生效去动画与加粗
+            val installResult = runCatching {
+                rt.webExtensionController.installBuiltIn(TURBO_EXT_URI)
+            }.getOrNull()
+
+            if (installResult != null) {
+                installResult.accept(
+                    { created.loadUri(GEMINI_URL) },
+                    { created.loadUri(GEMINI_URL) }
+                )
+            } else {
+                created.loadUri(GEMINI_URL)
+            }
         }
 
         return created
@@ -165,12 +179,26 @@ private object GeminiGeckoHolder {
 
 class GeminiGeckoActivity : ComponentActivity() {
 
+    companion object {
+        const val EXTRA_URL = "extra_url"
+        const val EXTRA_TITLE = "extra_title"
+
+        fun openUrl(context: Context, url: String, title: String = "") {
+            val intent = Intent(context, GeminiGeckoActivity::class.java).apply {
+                putExtra(EXTRA_URL, url)
+                putExtra(EXTRA_TITLE, title)
+            }
+            context.startActivity(intent)
+        }
+    }
+
     private lateinit var geckoView: GeckoView
     private lateinit var runtime: GeckoRuntime
     private lateinit var session: GeckoSession
     private lateinit var progressBar: ProgressBar
     private lateinit var fontLabel: TextView
     private var fontScalePct: Int = 100
+    private var isPortalMode: Boolean = false
 
     private fun dp(v: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP,
@@ -191,6 +219,10 @@ class GeminiGeckoActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        val customUrl = intent.getStringExtra(EXTRA_URL)?.trim().orEmpty()
+        isPortalMode = customUrl.isNotBlank()
+        val homeUrl = if (isPortalMode) customUrl else GeminiGeckoHolder.GEMINI_URL
 
         val cfg = HubStore.loadConfig(this)
         fontScalePct = cfg.fontScalePercent.coerceIn(50, 150)
@@ -217,7 +249,7 @@ class GeminiGeckoActivity : ComponentActivity() {
             )
         }
 
-        // 精致极简顶栏（36dp）：← | [ A- 100% A+ ] | 刷新 | 新对话
+        // 精致极简顶栏（36dp）：← | [ A- 100% A+ ] | 刷新 | 新对话/首页
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -241,14 +273,14 @@ class GeminiGeckoActivity : ComponentActivity() {
         }
 
         val backBtn = makeBtn("← 返回", accentColor, bold = true, padH = 6) {
-            if (GeminiGeckoHolder.canGoBack) session.goBack() else finish()
+            val canBack = if (isPortalMode) GeminiGeckoHolder.portalCanGoBack else GeminiGeckoHolder.geminiCanGoBack
+            if (canBack) session.goBack() else finish()
         }
 
         val spacerLeft = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
 
-        // 圆角胶囊字号调节组
         val fontPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -278,8 +310,8 @@ class GeminiGeckoActivity : ComponentActivity() {
         val reloadBtn = makeBtn("刷新", subTextColor, bold = false, padH = 6) {
             session.reload()
         }
-        val newChatBtn = makeBtn("新对话", accentColor, bold = true, padH = 6) {
-            session.loadUri(GeminiGeckoHolder.GEMINI_URL)
+        val homeBtn = makeBtn(if (isPortalMode) "首页" else "新对话", accentColor, bold = true, padH = 6) {
+            session.loadUri(homeUrl)
         }
 
         topBar.addView(backBtn)
@@ -287,7 +319,7 @@ class GeminiGeckoActivity : ComponentActivity() {
         topBar.addView(fontPill)
         topBar.addView(spacerRight)
         topBar.addView(reloadBtn)
-        topBar.addView(newChatBtn)
+        topBar.addView(homeBtn)
         root.addView(topBar)
 
         val divider = View(this).apply {
@@ -321,7 +353,7 @@ class GeminiGeckoActivity : ComponentActivity() {
         setContentView(root)
 
         runtime = GeminiGeckoHolder.getOrCreateRuntime(applicationContext, fontScalePct, isDark)
-        session = GeminiGeckoHolder.getOrCreateSession(runtime)
+        session = GeminiGeckoHolder.getOrCreateSession(runtime, isPortalMode, homeUrl)
 
         GeminiGeckoHolder.progressListener = { progress ->
             runOnUiThread {
@@ -338,7 +370,8 @@ class GeminiGeckoActivity : ComponentActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (GeminiGeckoHolder.canGoBack) {
+                val canBack = if (isPortalMode) GeminiGeckoHolder.portalCanGoBack else GeminiGeckoHolder.geminiCanGoBack
+                if (canBack) {
                     session.goBack()
                 } else {
                     finish()

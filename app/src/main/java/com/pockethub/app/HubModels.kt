@@ -85,6 +85,20 @@ data class GlueLogEntry(
     val message: String
 )
 
+
+data class MacroButton(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val label: String,
+    val actionType: String = "CLIP", // CLIP, HTTP_GET, HTTP_POST
+    val payload: String
+)
+
+data class WebBookmark(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val title: String,
+    val url: String
+)
+
 data class HubConfig(
     val apiPort: Int = 8080,
     val filePort: Int = 8090,
@@ -654,6 +668,112 @@ object HubStore {
             val next = loadChatSessions(context).filterNot { it.id == sessionId }
             saveChatSessionsList(context, next)
         }
+    }
+
+
+    fun loadReaderText(context: Context): Pair<String, String> {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val title = sp.getString("reader_title", "极简阅读") ?: "极简阅读"
+        val body = sp.getString("reader_body", "") ?: ""
+        return title to body
+    }
+
+    fun saveReaderText(context: Context, title: String, body: String) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString("reader_title", title)
+            .putString("reader_body", body.take(120_000))
+            .apply()
+    }
+
+    fun loadMacros(context: Context): List<MacroButton> {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val raw = sp.getString("macro_buttons_v1", null)
+        if (raw == null) {
+            val defaults = listOf(
+                MacroButton(id = "m1", label = "推送编译查看命令", actionType = "CLIP", payload = "am start -a android.intent.action.VIEW -d \"https://github.com/cc1106065-ops/pocket-hub/actions\" -p com.android.chrome"),
+                MacroButton(id = "m2", label = "查看编译报错日志", actionType = "CLIP", payload = "ID=\$(gh run list -R cc1106065-ops/pocket-hub -L 1 --json databaseId -q '.[0].databaseId') && gh run view \"\$ID\" -R cc1106065-ops/pocket-hub --log-failed | tail -n 30"),
+                MacroButton(id = "m3", label = "常用回复：收到", actionType = "CLIP", payload = "收到，马上处理。"),
+                MacroButton(id = "m4", label = "测试本机服务", actionType = "HTTP_GET", payload = "http://127.0.0.1:8080/v1/models")
+            )
+            saveMacros(context, defaults)
+            return defaults
+        }
+        val list = mutableListOf<MacroButton>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    MacroButton(
+                        id = o.optString("id", UUID.randomUUID().toString().take(8)),
+                        label = o.optString("label", "按键"),
+                        actionType = o.optString("actionType", "CLIP"),
+                        payload = o.optString("payload", "")
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun saveMacros(context: Context, list: List<MacroButton>) {
+        val arr = JSONArray()
+        list.forEach { b ->
+            arr.put(JSONObject().apply {
+                put("id", b.id)
+                put("label", b.label)
+                put("actionType", b.actionType)
+                put("payload", b.payload)
+            })
+        }
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString("macro_buttons_v1", arr.toString())
+            .apply()
+    }
+
+    fun loadBookmarks(context: Context): List<WebBookmark> {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val raw = sp.getString("web_bookmarks_v1", null)
+        if (raw == null) {
+            val defaults = listOf(
+                WebBookmark(id = "b1", title = "DeepSeek 官方网页版", url = "https://chat.deepseek.com"),
+                WebBookmark(id = "b2", title = "PocketHub 编译进度 (Actions)", url = "https://github.com/cc1106065-ops/pocket-hub/actions"),
+                WebBookmark(id = "b3", title = "PocketHub 发布页 (Releases)", url = "https://github.com/cc1106065-ops/pocket-hub/releases"),
+                WebBookmark(id = "b4", title = "必应搜索", url = "https://www.bing.com"),
+                WebBookmark(id = "b5", title = "维基百科", url = "https://zh.m.wikipedia.org")
+            )
+            saveBookmarks(context, defaults)
+            return defaults
+        }
+        val list = mutableListOf<WebBookmark>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    WebBookmark(
+                        id = o.optString("id", UUID.randomUUID().toString().take(8)),
+                        title = o.optString("title", "网站"),
+                        url = o.optString("url", "https://")
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun saveBookmarks(context: Context, list: List<WebBookmark>) {
+        val arr = JSONArray()
+        list.forEach { b ->
+            arr.put(JSONObject().apply {
+                put("id", b.id)
+                put("title", b.title)
+                put("url", b.url)
+            })
+        }
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString("web_bookmarks_v1", arr.toString())
+            .apply()
     }
 
 }

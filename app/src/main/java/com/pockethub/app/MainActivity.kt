@@ -83,7 +83,7 @@ import androidx.core.content.FileProvider
 import java.util.UUID
 import java.io.File
 
-private data class HubPalette(
+internal data class HubPalette(
     val bg: Color,
     val card: Color,
     val cardInner: Color,
@@ -306,10 +306,6 @@ private fun PocketHubRoot(cfg: HubConfig, tick: Int, p: HubPalette) {
                 }
             },
             onOpenSettings = { showSettingsDialog = true },
-            onToggleApi = { on ->
-                HubStore.saveConfig(context, cfg.copy(apiEnabled = on))
-                HubForegroundService.sync(context)
-            },
             onToggleGlue = { on ->
                 HubStore.saveConfig(context, cfg.copy(glueEnabled = on))
                 HubForegroundService.sync(context)
@@ -363,6 +359,28 @@ private fun PocketHubRoot(cfg: HubConfig, tick: Int, p: HubPalette) {
             clips = clips,
             onBack = { currentScreen = 0 }
         )
+        5 -> FocusClockScreen(
+            p = p,
+            onBack = { currentScreen = 0 }
+        )
+        6 -> SimpleReaderScreen(
+            p = p,
+            onBack = { currentScreen = 0 }
+        )
+        7 -> MacroPadScreen(
+            p = p,
+            onBack = { currentScreen = 0 }
+        )
+        8 -> LanCamScreen(
+            cfg = cfg,
+            p = p,
+            lanIp = lanIp,
+            onBack = { currentScreen = 0 }
+        )
+        9 -> WebPortalScreen(
+            p = p,
+            onBack = { currentScreen = 0 }
+        )
     }
 
     if (showSettingsDialog) {
@@ -398,7 +416,6 @@ private fun HomeSelectorScreen(
     onToggleTheme: () -> Unit,
     onCheckOrInstallUpdate: () -> Unit,
     onOpenSettings: () -> Unit,
-    onToggleApi: (Boolean) -> Unit,
     onToggleGlue: (Boolean) -> Unit,
     onToggleFile: (Boolean) -> Unit,
     onEnterMode: (Int) -> Unit
@@ -483,7 +500,6 @@ private fun HomeSelectorScreen(
             }
         }
 
-        val homeCtx = androidx.compose.ui.platform.LocalContext.current
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -491,7 +507,7 @@ private fun HomeSelectorScreen(
                 .background(p.card)
                 .border(1.5.dp, p.cyan.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
                 .clickable {
-                    homeCtx.startActivity(Intent(homeCtx, GeminiGeckoActivity::class.java))
+                    context.startActivity(Intent(context, GeminiGeckoActivity::class.java))
                 }
                 .padding(14.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -524,7 +540,7 @@ private fun HomeSelectorScreen(
             Column(modifier = Modifier.weight(1f)) {
                 Text("DeepSeek 对话", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.cyan)
                 Text(
-                    text = if (channelsCount > 0) "原生极速对话 · 已配 $channelsCount 条通道 · 支持深度思考" else "原生极速对话 · 点击进入配置 API 通道",
+                    text = "原生极速对话 · 思考模式 · 拍照传文件 · $channelsCount 条通道",
                     fontSize = 12.sp,
                     color = p.textSub,
                     maxLines = 1,
@@ -582,6 +598,95 @@ private fun HomeSelectorScreen(
             onToggle = onToggleFile,
             onClick = { onEnterMode(3) }
         )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式四",
+            title = "专注时钟 & 白噪音",
+            subtitle = "大屏翻页时钟 · 番茄倒计时 · 离线雨声/海浪/粉噪",
+            accent = p.cyan,
+            onClick = { onEnterMode(5) }
+        )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式五",
+            title = "极简阅读 & 听书",
+            subtitle = "导入 TXT/剪贴板/文件库 · 大字护眼 · TTS 离线朗读",
+            accent = p.purple,
+            onClick = { onEnterMode(6) }
+        )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式六",
+            title = "快捷宏键盘",
+            subtitle = "大按钮桌面控制台 · 一键发剪贴板或局域网指令",
+            accent = p.amber,
+            onClick = { onEnterMode(7) }
+        )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式七",
+            title = "局域网监控 / 延时拍",
+            subtitle = "扫码实时看画面 · 定时抓拍自动存文件库",
+            accent = p.green,
+            onClick = { onEnterMode(8) }
+        )
+
+        CompactModeRow(
+            p = p,
+            badge = "模式八",
+            title = "极速网页聚合",
+            subtitle = "复用火狐极速内核 · 常用站点与网址直达秒开",
+            accent = p.cyan,
+            onClick = { onEnterMode(9) }
+        )
+    }
+}
+
+@Composable
+private fun CompactModeRow(
+    p: HubPalette,
+    badge: String,
+    title: String,
+    subtitle: String,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(p.card)
+            .border(1.dp, accent.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+            .clickable { onClick() }
+            .padding(14.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(accent.copy(alpha = 0.14f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(badge, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = accent)
+                }
+                Text(title, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+            }
+            Text(
+                text = subtitle,
+                fontSize = 12.sp,
+                color = p.textSub,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Text("进入 →", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = accent)
     }
 }
 
