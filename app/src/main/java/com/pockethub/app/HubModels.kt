@@ -101,7 +101,8 @@ data class HubConfig(
     val darkMode: Boolean = false,
     val selectedModel: String = "auto",
     val thinkingLevel: String = "off",
-    val chatMode: String = "平衡"
+    val chatMode: String = "平衡",
+    val fontScalePercent: Int = 100
 )
 
 object PromptPresets {
@@ -157,7 +158,8 @@ object HubStore {
             darkMode = sp.getBoolean("dark_mode", false),
             selectedModel = sp.getString("chat_selected_model", "auto") ?: "auto",
             thinkingLevel = sp.getString("chat_thinking_level", "off") ?: "off",
-            chatMode = sp.getString("chat_mode", "平衡") ?: "平衡"
+            chatMode = sp.getString("chat_mode", "平衡") ?: "平衡",
+            fontScalePercent = sp.getInt("font_scale_percent", 100).coerceIn(50, 150)
         )
     }
 
@@ -179,6 +181,7 @@ object HubStore {
             .putString("chat_selected_model", cfg.selectedModel)
             .putString("chat_thinking_level", cfg.thinkingLevel)
             .putString("chat_mode", cfg.chatMode)
+            .putInt("font_scale_percent", cfg.fontScalePercent.coerceIn(50, 150))
             .apply()
         notifyChanged()
     }
@@ -305,22 +308,43 @@ object HubStore {
     }
 
     fun loadClips(context: Context): List<ClipItem> {
-        val raw = context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString("lan_clips", null)
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val raw = sp.getString("lan_clips", null)
         if (raw.isNullOrBlank()) return emptyList()
+        val now = System.currentTimeMillis()
+        val ttlMs = 24L * 60L * 60L * 1000L
         val list = mutableListOf<ClipItem>()
+        var expiredAny = false
         runCatching {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
+                val ts = o.optLong("timestamp", 0L)
+                if (ts > 0L && now - ts >= ttlMs) {
+                    expiredAny = true
+                    continue
+                }
                 list.add(
                     ClipItem(
                         id = o.optString("id", UUID.randomUUID().toString().take(8)),
                         text = o.optString("text", ""),
                         source = o.optString("source", "局域网"),
-                        timestamp = o.optLong("timestamp", 0L)
+                        timestamp = ts
                     )
                 )
             }
+        }
+        if (expiredAny) {
+            val cleanArr = JSONArray()
+            list.forEach {
+                cleanArr.put(JSONObject().apply {
+                    put("id", it.id)
+                    put("text", it.text)
+                    put("source", it.source)
+                    put("timestamp", it.timestamp)
+                })
+            }
+            sp.edit().putString("lan_clips", cleanArr.toString()).apply()
         }
         return list
     }

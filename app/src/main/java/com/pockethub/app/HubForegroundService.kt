@@ -59,6 +59,8 @@ class HubForegroundService : Service() {
                     lastTempAlertMs = now
                     sendBatteryAlert("⚠️ 电池高温预警 ${bat.tempC}°C", "当前电量 ${bat.levelPct}%，建议暂时拔掉充电线防鼓包")
                 }
+                NetworkUtils.cleanupExpiredVaultFiles(applicationContext)
+                HubStore.loadClips(applicationContext)
                 delay(60_000L)
             }
         }

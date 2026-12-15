@@ -77,4 +77,18 @@ object NetworkUtils {
         val gb = mb / 1024.0
         return String.format(Locale.US, "%.2f GB", gb)
     }
+
+    fun cleanupExpiredVaultFiles(context: Context, maxAgeMs: Long = 24L * 60L * 60L * 1000L): Int {
+        var deleted = 0
+        runCatching {
+            val dir = getVaultDir(context)
+            val now = System.currentTimeMillis()
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && now - f.lastModified() >= maxAgeMs) {
+                    if (f.delete()) deleted++
+                }
+            }
+        }
+        return deleted
+    }
 }

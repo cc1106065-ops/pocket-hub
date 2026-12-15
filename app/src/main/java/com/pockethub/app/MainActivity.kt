@@ -64,6 +64,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -172,9 +175,18 @@ private fun PocketHubAppShell() {
         )
     }
 
-    MaterialTheme(colorScheme = scheme) {
-        Surface(modifier = Modifier.fillMaxSize(), color = p.bg) {
-            PocketHubRoot(cfg = cfg, tick = tick, p = p)
+    val baseDensity = LocalDensity.current
+    val customDensity = remember(baseDensity, cfg.fontScalePercent) {
+        Density(
+            density = baseDensity.density,
+            fontScale = baseDensity.fontScale * (cfg.fontScalePercent.coerceIn(50, 150) / 100f)
+        )
+    }
+    CompositionLocalProvider(LocalDensity provides customDensity) {
+        MaterialTheme(colorScheme = scheme) {
+            Surface(modifier = Modifier.fillMaxSize(), color = p.bg) {
+                PocketHubRoot(cfg = cfg, tick = tick, p = p)
+            }
         }
     }
 }
@@ -215,6 +227,7 @@ private fun PocketHubRoot(cfg: HubConfig, tick: Int, p: HubPalette) {
     }
 
     LaunchedEffect(Unit) {
+        NetworkUtils.cleanupExpiredVaultFiles(context)
         while (true) {
             battery = NetworkUtils.getBatteryStatus(context)
             delay(15_000L)
@@ -409,10 +422,10 @@ private fun HomeSelectorScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("极客中枢 PocketHub", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = p.textMain)
                 Text(
                     text = "v${BuildConfig.VERSION_NAME} · 电池 ${battery.tempC}°C",
-                    fontSize = 12.sp,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
                     color = if (isHot) p.red else p.cyan
                 )
             }
@@ -496,7 +509,7 @@ private fun HomeSelectorScreen(
             Column(modifier = Modifier.weight(1f)) {
                 Text("跨设备剪贴板", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.purple)
                 Text(
-                    text = "已存 $clipsCount 条 · 扫码或复制文本互传",
+                    text = "已存 $clipsCount 条 · 满 24 小时自动删除",
                     fontSize = 12.sp,
                     color = p.textSub,
                     maxLines = 1,
@@ -522,7 +535,7 @@ private fun HomeSelectorScreen(
             p = p,
             badge = "模式三",
             title = "局域网传文件",
-            subtitle = "扫码互传 · 传 APK 可直接安装",
+            subtitle = "扫码互传 · 满 24 小时自动删除 · APK 可直接安装",
             statusLine = if (cfg.fileEnabled) "运行中 · $fileCount 个文件 · 剩 ${NetworkUtils.formatBytes(availBytes)}"
             else "未启动 · $fileCount 个文件 · 剩 ${NetworkUtils.formatBytes(availBytes)}",
             accent = p.green,
@@ -2095,6 +2108,7 @@ private fun HubSettingsDialog(
     var autoInstall by remember { mutableStateOf(cfg.autoDownloadPromptInstall) }
     var darkMode by remember { mutableStateOf(cfg.darkMode) }
     var keepScreenOn by remember { mutableStateOf(cfg.keepScreenOnAi) }
+    var fontScalePct by remember { mutableIntStateOf(cfg.fontScalePercent.coerceIn(50, 150)) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2104,6 +2118,47 @@ private fun HubSettingsDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                // 全局字体缩放（50% ~ 150%，每档 5%）
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(p.cardInner)
+                        .border(1.dp, p.border, RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("全局字体大小", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                        Text("${fontScalePct}%", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f),
+                            enabled = fontScalePct > 50,
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                            onClick = { fontScalePct = (fontScalePct - 5).coerceAtLeast(50) }
+                        ) { Text("-5%", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                            onClick = { fontScalePct = 100 }
+                        ) { Text("100%", fontSize = 12.sp) }
+                        OutlinedButton(
+                            modifier = Modifier.weight(1f),
+                            enabled = fontScalePct < 150,
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                            onClick = { fontScalePct = (fontScalePct + 5).coerceAtMost(150) }
+                        ) { Text("+5%", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                    }
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("深色模式（关闭为清新白天模式）", fontSize = 13.sp)
                     Switch(checked = darkMode, onCheckedChange = { darkMode = it })
@@ -2162,7 +2217,8 @@ private fun HubSettingsDialog(
                         autoCheckUpdate = autoCheck,
                         autoDownloadPromptInstall = autoInstall,
                         darkMode = darkMode,
-                        keepScreenOnAi = keepScreenOn
+                        keepScreenOnAi = keepScreenOn,
+                        fontScalePercent = fontScalePct.coerceIn(50, 150)
                     )
                 )
             }) { Text("保存") }
