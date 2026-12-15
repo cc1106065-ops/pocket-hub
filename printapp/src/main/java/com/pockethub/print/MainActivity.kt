@@ -1106,6 +1106,8 @@ private fun DirectPrintRoot(
                     printStatusMsg,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
                     color = if (printStatusMsg.startsWith("❌")) pal.red else if (printStatusMsg.startsWith("✅")) pal.green else pal.amber
                 )
             }
