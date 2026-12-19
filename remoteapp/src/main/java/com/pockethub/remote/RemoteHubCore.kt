@@ -6,8 +6,15 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -82,6 +89,15 @@ internal object RemoteControlServer {
     private val sendExecutor = Executors.newSingleThreadExecutor()
     private val clients = CopyOnWriteArrayList<ClientSession>()
     private val statusListeners = CopyOnWriteArrayList<() -> Unit>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // 60Hz 鼠标移动合并缓冲区（防止高频触摸把 TCP 队列打爆导致卡顿）
+    private val moveLock = Any()
+    private var pendingRelDx = 0
+    private var pendingRelDy = 0
+    private var hasPendingAbs = false
+    private var pendingAbsNx = 0.5f
+    private var pendingAbsNy = 0.5f
 
     @Volatile var pcLockEnabled: Boolean = true
         private set
@@ -100,7 +116,9 @@ internal object RemoteControlServer {
     fun connectedCount(): Int = clients.size
     fun addStatusListener(cb: () -> Unit) { statusListeners.add(cb) }
     fun removeStatusListener(cb: () -> Unit) { statusListeners.remove(cb) }
-    private fun notifyStatus() { statusListeners.forEach { runCatching { it() } } }
+    private fun notifyStatus() {
+        mainHandler.post { statusListeners.forEach { runCatching { it() } } }
+    }
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -122,6 +140,44 @@ internal object RemoteControlServer {
 
         Thread({ runUdpDiscoveryLoop() }, "RemoteHub-UDP").start()
         Thread({ runHeartbeatLoop() }, "RemoteHub-Ping").start()
+        Thread({ runMouseFlushLoop60Hz() }, "RemoteHub-Mouse60Hz").start()
+    }
+
+    private fun runMouseFlushLoop60Hz() {
+        while (running.get()) {
+            runCatching { Thread.sleep(16L) }
+            if (!running.get()) break
+            flushPendingMouseMove()
+        }
+    }
+
+    fun flushPendingMouseMove() {
+        if (clients.isEmpty()) return
+        var dx = 0
+        var dy = 0
+        var sendAbs = false
+        var nx = 0.5f
+        var ny = 0.5f
+        synchronized(moveLock) {
+            if (hasPendingAbs) {
+                sendAbs = true
+                nx = pendingAbsNx
+                ny = pendingAbsNy
+                hasPendingAbs = false
+                pendingRelDx = 0
+                pendingRelDy = 0
+            } else if (pendingRelDx != 0 || pendingRelDy != 0) {
+                dx = pendingRelDx
+                dy = pendingRelDy
+                pendingRelDx = 0
+                pendingRelDy = 0
+            }
+        }
+        if (sendAbs) {
+            broadcastLine("{\"type\":\"mouse_move\",\"mode\":\"abs\",\"nx\":${"%.5f".format(java.util.Locale.US, nx)},\"ny\":${"%.5f".format(java.util.Locale.US, ny)}}")
+        } else if (dx != 0 || dy != 0) {
+            broadcastLine("{\"type\":\"mouse_move\",\"mode\":\"rel\",\"dx\":$dx,\"dy\":$dy}")
+        }
     }
 
     private fun handleNewClient(sock: Socket) {
@@ -230,64 +286,54 @@ internal object RemoteControlServer {
 
     fun sendScroll(wheelDelta: Int) {
         if (wheelDelta == 0 || clients.isEmpty()) return
-        broadcastLine(JSONObject().apply {
-            put("type", "scroll")
-            put("dy", wheelDelta)
-        }.toString())
+        broadcastLine("{\"type\":\"scroll\",\"dy\":$wheelDelta}")
     }
 
     fun sendMouseMoveRel(dx: Int, dy: Int) {
         if ((dx == 0 && dy == 0) || clients.isEmpty()) return
-        broadcastLine(JSONObject().apply {
-            put("type", "mouse_move")
-            put("mode", "rel")
-            put("dx", dx)
-            put("dy", dy)
-        }.toString())
+        synchronized(moveLock) {
+            pendingRelDx += dx
+            pendingRelDy += dy
+        }
     }
 
-    fun sendMouseMoveAbs(nx: Float, ny: Float) {
+    fun sendMouseMoveAbs(nx: Float, ny: Float, immediate: Boolean = false) {
         if (clients.isEmpty()) return
-        broadcastLine(JSONObject().apply {
-            put("type", "mouse_move")
-            put("mode", "abs")
-            put("nx", nx.toDouble())
-            put("ny", ny.toDouble())
-        }.toString())
+        if (immediate) {
+            synchronized(moveLock) {
+                hasPendingAbs = false
+                pendingRelDx = 0
+                pendingRelDy = 0
+            }
+            broadcastLine("{\"type\":\"mouse_move\",\"mode\":\"abs\",\"nx\":${"%.5f".format(java.util.Locale.US, nx)},\"ny\":${"%.5f".format(java.util.Locale.US, ny)}}")
+        } else {
+            synchronized(moveLock) {
+                hasPendingAbs = true
+                pendingAbsNx = nx
+                pendingAbsNy = ny
+            }
+        }
     }
 
     fun sendMouseBtn(btn: String, action: String) {
         if (clients.isEmpty()) return
-        broadcastLine(JSONObject().apply {
-            put("type", "mouse_btn")
-            put("btn", btn)
-            put("action", action)
-        }.toString())
+        flushPendingMouseMove()
+        broadcastLine("{\"type\":\"mouse_btn\",\"btn\":\"$btn\",\"action\":\"$action\"}")
     }
 
     fun sendStreamCmd(active: Boolean, mode: String) {
         if (clients.isEmpty()) return
-        broadcastLine(JSONObject().apply {
-            put("type", "stream_cmd")
-            put("active", active)
-            put("mode", mode)
-        }.toString())
+        broadcastLine("{\"type\":\"stream_cmd\",\"active\":$active,\"mode\":\"$mode\"}")
     }
 
     fun sendSysCmd(cmd: String) {
         if (clients.isEmpty()) return
-        broadcastLine(JSONObject().apply {
-            put("type", "sys_cmd")
-            put("cmd", cmd)
-        }.toString())
+        broadcastLine("{\"type\":\"sys_cmd\",\"cmd\":\"$cmd\"}")
     }
 
     fun sendRttPing() {
         if (clients.isEmpty()) return
-        broadcastLine(JSONObject().apply {
-            put("type", "rtt_ping")
-            put("ts", System.currentTimeMillis())
-        }.toString())
+        broadcastLine("{\"type\":\"rtt_ping\",\"ts\":${System.currentTimeMillis()}}")
     }
 
     private fun runHeartbeatLoop() {
@@ -352,20 +398,15 @@ internal object RemoteStreamServer {
 
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
-    private val listeners = CopyOnWriteArrayList<() -> Unit>()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
-    @Volatile var latestBitmap: Bitmap? = null
-        private set
-    @Volatile var cursorNormX: Float = 0.5f
-        private set
-    @Volatile var cursorNormY: Float = 0.5f
-        private set
-    @Volatile var currentFps: Int = 0
-        private set
-
-    fun addListener(cb: () -> Unit) { listeners.add(cb) }
-    fun removeListener(cb: () -> Unit) { listeners.remove(cb) }
-    private fun notifyListeners() { listeners.forEach { runCatching { it() } } }
+    // 直接供 Canvas 绘制阶段读取的 Compose State（零重组、纯 60 FPS GPU 绘制）
+    val latestImageState = mutableStateOf<ImageBitmap?>(null)
+    val cursorNormXState = mutableFloatStateOf(0.5f)
+    val cursorNormYState = mutableFloatStateOf(0.5f)
+    val currentFpsState = mutableIntStateOf(0)
+    val streamWidthState = mutableIntStateOf(16)
+    val streamHeightState = mutableIntStateOf(9)
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -385,41 +426,88 @@ internal object RemoteStreamServer {
 
     private fun handleStream(sock: Socket) {
         Thread({
-            val decodeOpts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
+            // 双缓冲复用 Bitmap，杜绝每秒 60 次 GC 卡顿
+            val pool = arrayOfNulls<Bitmap>(2)
+            var slot = 0
+            var jpegBuf = ByteArray(128 * 1024)
             var fpsCount = 0
             var fpsStart = System.currentTimeMillis()
             runCatching {
                 sock.tcpNoDelay = true
+                sock.receiveBufferSize = 64 * 1024
                 sock.soTimeout = 10_000
                 val dis = DataInputStream(sock.getInputStream())
+                val os = sock.getOutputStream()
                 while (running.get() && !sock.isClosed) {
                     val jpegLen = dis.readInt()
-                    dis.readUnsignedShort() // w
-                    dis.readUnsignedShort() // h
+                    val frameW = dis.readUnsignedShort()
+                    val frameH = dis.readUnsignedShort()
                     val curX = dis.readUnsignedShort()
                     val curY = dis.readUnsignedShort()
                     if (jpegLen <= 0 || jpegLen > 8 * 1024 * 1024) break
-                    val buf = ByteArray(jpegLen)
-                    dis.readFully(buf)
-                    val bmp = BitmapFactory.decodeByteArray(buf, 0, jpegLen, decodeOpts)
+                    if (jpegBuf.size < jpegLen) {
+                        jpegBuf = ByteArray(jpegLen + 32 * 1024)
+                    }
+                    dis.readFully(jpegBuf, 0, jpegLen)
+
+                    // 读完帧立刻回 1 字节 ACK，让电脑端并行抓下一帧（零积压 + 满速 60 FPS 流水线）
+                    runCatching {
+                        os.write(1)
+                        os.flush()
+                    }
+
+                    val opts = BitmapFactory.Options().apply {
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                        inMutable = true
+                        inSampleSize = 1
+                        val reuse = pool[slot]
+                        if (reuse != null && !reuse.isRecycled && reuse.width == frameW && reuse.height == frameH) {
+                            inBitmap = reuse
+                        }
+                    }
+
+                    val bmp = try {
+                        BitmapFactory.decodeByteArray(jpegBuf, 0, jpegLen, opts)
+                    } catch (_: Throwable) {
+                        // inBitmap 尺寸不匹配时安全回退
+                        val fallbackOpts = BitmapFactory.Options().apply {
+                            inPreferredConfig = Bitmap.Config.RGB_565
+                            inMutable = true
+                        }
+                        BitmapFactory.decodeByteArray(jpegBuf, 0, jpegLen, fallbackOpts)
+                    }
+
                     if (bmp != null) {
-                        latestBitmap = bmp
-                        cursorNormX = (curX / 10000f).coerceIn(0f, 1f)
-                        cursorNormY = (curY / 10000f).coerceIn(0f, 1f)
+                        pool[slot] = bmp
+                        slot = slot xor 1
+                        val imgBmp = bmp.asImageBitmap()
+                        val nx = (curX / 10000f).coerceIn(0f, 1f)
+                        val ny = (curY / 10000f).coerceIn(0f, 1f)
                         fpsCount++
                         val now = System.currentTimeMillis()
+                        var fpsUpdate = -1
                         if (now - fpsStart >= 1000L) {
-                            currentFps = fpsCount
+                            fpsUpdate = fpsCount
                             fpsCount = 0
                             fpsStart = now
                         }
-                        notifyListeners()
+                        mainHandler.post {
+                            latestImageState.value = imgBmp
+                            cursorNormXState.floatValue = nx
+                            cursorNormYState.floatValue = ny
+                            if (frameW > 0 && frameH > 0) {
+                                streamWidthState.intValue = frameW
+                                streamHeightState.intValue = frameH
+                            }
+                            if (fpsUpdate >= 0) {
+                                currentFpsState.intValue = fpsUpdate
+                            }
+                        }
                     }
                 }
             }
             runCatching { sock.close() }
-            currentFps = 0
-            notifyListeners()
+            mainHandler.post { currentFpsState.intValue = 0 }
         }, "RemoteHub-Stream-Read").start()
     }
 }
@@ -442,7 +530,7 @@ internal object RemoteSelfUpdater {
             try {
                 val conn = (URL(u).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 5000; readTimeout = 7000; instanceFollowRedirects = true; useCaches = false
-                    setRequestProperty("User-Agent", "RemoteControl-Updater/1.0")
+                    setRequestProperty("User-Agent", "RemoteControl-Updater/1.1")
                 }
                 if (conn.responseCode in 200..299) {
                     val body = conn.inputStream.bufferedReader().use { it.readText() }
@@ -466,7 +554,7 @@ internal object RemoteSelfUpdater {
             try {
                 val conn = (URL(u).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 8000; readTimeout = 20000; instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "RemoteControl-Updater/1.0")
+                    setRequestProperty("User-Agent", "RemoteControl-Updater/1.1")
                 }
                 if (conn.responseCode in 200..299) {
                     val total = conn.contentLengthLong

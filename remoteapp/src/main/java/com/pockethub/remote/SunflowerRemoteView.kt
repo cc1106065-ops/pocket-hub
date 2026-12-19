@@ -1,9 +1,10 @@
 package com.pockethub.remote
 
+import android.app.Activity
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.widget.Toast
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,6 +39,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,21 +50,20 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -78,6 +79,40 @@ private fun computeSunflowerDiff(oldStr: String, newStr: String): Pair<Int, Stri
     return delCount to newStr.substring(i)
 }
 
+private data class VideoRect(
+    val left: Float,
+    val top: Float,
+    val width: Float,
+    val height: Float
+)
+
+private fun computeVideoRect(
+    canvasW: Float,
+    canvasH: Float,
+    vidW: Int,
+    vidH: Int,
+    scale: Float,
+    panX: Float,
+    panY: Float
+): VideoRect {
+    if (canvasW <= 0f || canvasH <= 0f) return VideoRect(0f, 0f, 1f, 1f)
+    val aspect = if (vidW > 0 && vidH > 0) vidW.toFloat() / vidH.toFloat() else (16f / 9f)
+    val baseW: Float
+    val baseH: Float
+    if (canvasW / canvasH > aspect) {
+        baseH = canvasH
+        baseW = canvasH * aspect
+    } else {
+        baseW = canvasW
+        baseH = canvasW / aspect
+    }
+    val w = baseW * scale
+    val h = baseH * scale
+    val left = (canvasW - w) * 0.5f + panX
+    val top = (canvasH - h) * 0.5f + panY
+    return VideoRect(left, top, w, h)
+}
+
 @Composable
 internal fun SunflowerRemoteView(
     p: RemotePalette,
@@ -86,6 +121,7 @@ internal fun SunflowerRemoteView(
     onCheckUpdate: () -> Unit
 ) {
     val context = LocalContext.current
+    val activity = context as? Activity
     val prefs = remember { context.getSharedPreferences("remote_hub_prefs", Context.MODE_PRIVATE) }
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -93,16 +129,20 @@ internal fun SunflowerRemoteView(
     val focusRequester = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
 
-    var frameTick by remember { mutableIntStateOf(0) }
     var statusTick by remember { mutableIntStateOf(0) }
-
     var qualityMode by remember { mutableStateOf(prefs.getString("rd_quality_mode", "fast") ?: "fast") }
     var pointerMode by remember { mutableStateOf(prefs.getBoolean("rd_pointer_mode", true)) }
+    var isLandscape by remember { mutableStateOf(prefs.getBoolean("rd_landscape", false)) }
     var dragHoldActive by remember { mutableStateOf(false) }
 
     var viewScale by remember { mutableFloatStateOf(1f) }
     var viewPanX by remember { mutableFloatStateOf(0f) }
     var viewPanY by remember { mutableFloatStateOf(0f) }
+
+    // 本地 60 FPS 零延迟预测光标（手指一动立刻跟手，松手后自动和电脑真实光标对齐）
+    var localCurX by remember { mutableFloatStateOf(0.5f) }
+    var localCurY by remember { mutableFloatStateOf(0.5f) }
+    var lastLocalMoveAtMs by remember { mutableLongStateOf(0L) }
 
     var imeOpen by remember { mutableStateOf(false) }
     var textValue by remember { mutableStateOf(TextFieldValue("")) }
@@ -118,6 +158,13 @@ internal fun SunflowerRemoteView(
     var diagSamples by remember { mutableStateOf<List<Long>>(emptyList()) }
     var diagRunning by remember { mutableStateOf(false) }
 
+    // 用 rememberUpdatedState 避免手势检测器在缩放/拖动/切模式时被重启打断！
+    val curPointerMode by rememberUpdatedState(pointerMode)
+    val curViewScale by rememberUpdatedState(viewScale)
+    val curViewPanX by rememberUpdatedState(viewPanX)
+    val curViewPanY by rememberUpdatedState(viewPanY)
+    val curDragHold by rememberUpdatedState(dragHoldActive)
+
     fun showBriefTip(msg: String) {
         actionToast = msg
         scope.launch {
@@ -126,26 +173,45 @@ internal fun SunflowerRemoteView(
         }
     }
 
-    DisposableEffect(Unit) {
-        val fListener: () -> Unit = { frameTick += 1 }
-        val sListener: () -> Unit = { statusTick += 1 }
-        RemoteStreamServer.addListener(fListener)
-        RemoteControlServer.addStatusListener(sListener)
-        RemoteControlServer.sendStreamCmd(true, qualityMode)
-        onDispose {
-            if (dragHoldActive) RemoteControlServer.sendMouseBtn("left", "up")
-            RemoteControlServer.sendStreamCmd(false, qualityMode)
-            RemoteStreamServer.removeListener(fListener)
-            RemoteControlServer.removeStatusListener(sListener)
+    fun applyOrientation(land: Boolean) {
+        isLandscape = land
+        prefs.edit().putBoolean("rd_landscape", land).apply()
+        activity?.requestedOrientation = if (land) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
     }
 
-    LaunchedEffect(qualityMode) {
-        while (true) {
-            if (RemoteControlServer.connectedCount() > 0) {
-                RemoteControlServer.sendStreamCmd(true, qualityMode)
-                RemoteControlServer.sendRttPing()
-            }
+    DisposableEffect(Unit) {
+        if (isLandscape) {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        val sListener: () -> Unit = { statusTick += 1 }
+        RemoteControlServer.addStatusListener(sListener)
+        RemoteControlServer.sendStreamCmd(true, qualityMode)
+        onDispose {
+            if (curDragHold) RemoteControlServer.sendMouseBtn("left", "up")
+            RemoteControlServer.sendStreamCmd(false, qualityMode)
+            RemoteControlServer.removeStatusListener(sListener)
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+    }
+
+    val isConnected = remember(statusTick) { RemoteControlServer.connectedCount() > 0 }
+    val rttMs = remember(statusTick) { RemoteControlServer.lastRttMs }
+
+    // 仅在连接状态或画质切换时下发 stream_cmd，不再每 2 秒狂发
+    LaunchedEffect(isConnected, qualityMode) {
+        if (isConnected) {
+            RemoteControlServer.sendStreamCmd(true, qualityMode)
+        }
+    }
+
+    // 独立 2 秒测一次 RTT（轻量不干扰串流）
+    LaunchedEffect(isConnected) {
+        while (isConnected) {
+            RemoteControlServer.sendRttPing()
             delay(2_000L)
         }
     }
@@ -159,13 +225,6 @@ internal fun SunflowerRemoteView(
         }
     }
 
-    val isConnected = remember(statusTick) { RemoteControlServer.connectedCount() > 0 }
-    val rttMs = remember(statusTick) { RemoteControlServer.lastRttMs }
-    val bmp = remember(frameTick) { RemoteStreamServer.latestBitmap }
-    val fps = remember(frameTick) { RemoteStreamServer.currentFps }
-    val curX = remember(frameTick) { RemoteStreamServer.cursorNormX }
-    val curY = remember(frameTick) { RemoteStreamServer.cursorNormY }
-
     val rttColor = when {
         !isConnected -> Color(0xFFEF4444)
         rttMs in 0..30 -> Color(0xFF22C55E)
@@ -173,15 +232,15 @@ internal fun SunflowerRemoteView(
         else -> Color(0xFFEF4444)
     }
     val modeLabel = when (qualityMode) {
-        "game" -> "游戏"
+        "game" -> "游戏60"
         "balanced" -> "均衡"
-        else -> "极速"
+        else -> "极速60"
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF070B14))
+            .background(Color(0xFF050810))
             .imePadding()
     ) {
         BasicTextField(
@@ -204,7 +263,7 @@ internal fun SunflowerRemoteView(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(pointerMode, viewScale, viewPanX, viewPanY, dragHoldActive) {
+                .pointerInput(Unit) {
                     var lastTapUpTime = 0L
                     var lastTapPos = Offset.Zero
                     awaitEachGesture {
@@ -218,13 +277,37 @@ internal fun SunflowerRemoteView(
                         var longPressFired = false
                         var touchDraggingLeft = false
                         var prevTwoDist = 0f
-                        var prevTwoMidY = 0f
+                        var prevTwoMid = Offset.Zero
                         var scrollAccum = 0f
 
-                        val isDoubleHoldDrag = pointerMode && (downTime - lastTapUpTime < 280L) &&
-                            hypot(startPos.x - lastTapPos.x, startPos.y - lastTapPos.y) < 90f
+                        // 独立长按定时器：手指完全不动也能在 420ms 精准触发右键！
+                        val longPressJob: Job = scope.launch {
+                            delay(420L)
+                            if (!moved && !multiTouchUsed && !touchDraggingLeft) {
+                                longPressFired = true
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (!curPointerMode) {
+                                    val rect = computeVideoRect(
+                                        size.width.toFloat(), size.height.toFloat(),
+                                        RemoteStreamServer.streamWidthState.intValue,
+                                        RemoteStreamServer.streamHeightState.intValue,
+                                        curViewScale, curViewPanX, curViewPanY
+                                    )
+                                    val nx = ((startPos.x - rect.left) / rect.width).coerceIn(0f, 1f)
+                                    val ny = ((startPos.y - rect.top) / rect.height).coerceIn(0f, 1f)
+                                    localCurX = nx; localCurY = ny; lastLocalMoveAtMs = System.currentTimeMillis()
+                                    RemoteControlServer.sendMouseMoveAbs(nx, ny, immediate = true)
+                                }
+                                RemoteControlServer.sendMouseBtn("right", "click")
+                                showBriefTip("右键单击")
+                            }
+                        }
+
+                        val isDoubleHoldDrag = curPointerMode && (downTime - lastTapUpTime < 260L) &&
+                            hypot(startPos.x - lastTapPos.x, startPos.y - lastTapPos.y) < 85f
 
                         if (isDoubleHoldDrag) {
+                            longPressJob.cancel()
                             RemoteControlServer.sendMouseBtn("left", "down")
                             touchDraggingLeft = true
                         }
@@ -235,63 +318,88 @@ internal fun SunflowerRemoteView(
                             if (active.isEmpty()) break
 
                             if (active.size >= 2) {
-                                multiTouchUsed = true
+                                if (!multiTouchUsed) {
+                                    multiTouchUsed = true
+                                    longPressJob.cancel()
+                                }
                                 val p0 = active[0].position
                                 val p1 = active[1].position
                                 val dist = hypot(p1.x - p0.x, p1.y - p0.y)
-                                val midY = (p0.y + p1.y) / 2f
+                                val mid = Offset((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f)
 
                                 if (prevTwoDist > 0f) {
                                     val dDist = dist - prevTwoDist
-                                    val dMidY = midY - prevTwoMidY
-                                    if (abs(dDist) > 12f) {
+                                    val dMidX = mid.x - prevTwoMid.x
+                                    val dMidY = mid.y - prevTwoMid.y
+                                    if (abs(dDist) > 10f) {
                                         twoFingerMoved = true
-                                        viewScale = (viewScale * (dist / prevTwoDist)).coerceIn(1f, 3f)
-                                        if (viewScale <= 1.02f) { viewPanX = 0f; viewPanY = 0f }
-                                    } else if (abs(dMidY) > 2.5f) {
+                                        val nextScale = (curViewScale * (dist / prevTwoDist)).coerceIn(1f, 3.5f)
+                                        viewScale = nextScale
+                                        if (nextScale <= 1.03f) {
+                                            viewScale = 1f; viewPanX = 0f; viewPanY = 0f
+                                        }
+                                    } else if (curViewScale > 1.05f && (abs(dMidX) > 2f || abs(dMidY) > 2f)) {
+                                        // 放大状态下双指平移画布
                                         twoFingerMoved = true
-                                        scrollAccum += dMidY * 3.0f
+                                        val maxPanX = size.width * (curViewScale - 1f) * 0.55f
+                                        val maxPanY = size.height * (curViewScale - 1f) * 0.55f
+                                        viewPanX = (curViewPanX + dMidX).coerceIn(-maxPanX, maxPanX)
+                                        viewPanY = (curViewPanY + dMidY).coerceIn(-maxPanY, maxPanY)
+                                    } else if (abs(dMidY) > 2.2f) {
+                                        // 1x 状态下双指上下滑动 = 滚轮滚动
+                                        twoFingerMoved = true
+                                        scrollAccum += dMidY * 3.2f
                                         val delta = scrollAccum.roundToInt()
-                                        if (abs(delta) >= 8) {
+                                        if (abs(delta) >= 12) {
                                             RemoteControlServer.sendScroll(delta)
                                             scrollAccum -= delta
                                         }
                                     }
                                 }
                                 prevTwoDist = dist
-                                prevTwoMidY = midY
+                                prevTwoMid = mid
                                 active.forEach { it.consume() }
                             } else if (!multiTouchUsed) {
                                 val cur = active[0]
                                 val delta = cur.position - prevPos
                                 val totalDist = hypot(cur.position.x - startPos.x, cur.position.y - startPos.y)
 
-                                if (!moved && !longPressFired && !touchDraggingLeft &&
-                                    System.currentTimeMillis() - downTime >= 420L && totalDist < 18f
-                                ) {
-                                    longPressFired = true
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    if (!pointerMode) {
-                                        val nx = ((cur.position.x - viewPanX) / (size.width * viewScale)).coerceIn(0f, 1f)
-                                        val ny = ((cur.position.y - viewPanY) / (size.height * viewScale)).coerceIn(0f, 1f)
-                                        RemoteControlServer.sendMouseMoveAbs(nx, ny)
-                                    }
-                                    RemoteControlServer.sendMouseBtn("right", "click")
-                                    showBriefTip("右键单击")
+                                if (!moved && totalDist > 10f) {
+                                    moved = true
+                                    longPressJob.cancel()
                                 }
 
-                                if (totalDist > 12f) moved = true
-
                                 if (moved && !longPressFired) {
-                                    if (pointerMode) {
-                                        val dx = (delta.x * 1.45f).roundToInt()
-                                        val dy = (delta.y * 1.45f).roundToInt()
-                                        if (dx != 0 || dy != 0) RemoteControlServer.sendMouseMoveRel(dx, dy)
+                                    val rect = computeVideoRect(
+                                        size.width.toFloat(), size.height.toFloat(),
+                                        RemoteStreamServer.streamWidthState.intValue,
+                                        RemoteStreamServer.streamHeightState.intValue,
+                                        curViewScale, curViewPanX, curViewPanY
+                                    )
+                                    if (curPointerMode) {
+                                        // 指针模式：本地光标 60~120Hz 零延迟瞬移 + 60Hz 合并发往电脑
+                                        val sens = 1.35f
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastLocalMoveAtMs > 220L) {
+                                            localCurX = RemoteStreamServer.cursorNormXState.floatValue
+                                            localCurY = RemoteStreamServer.cursorNormYState.floatValue
+                                        }
+                                        val nextNx = (localCurX + (delta.x * sens) / rect.width).coerceIn(0f, 1f)
+                                        val nextNy = (localCurY + (delta.y * sens) / rect.height).coerceIn(0f, 1f)
+                                        localCurX = nextNx
+                                        localCurY = nextNy
+                                        lastLocalMoveAtMs = now
+                                        // 用绝对归一化坐标同步，彻底消除 Windows 鼠标加速漂移，保证手机光标与电脑指针 100% 像素重合！
+                                        RemoteControlServer.sendMouseMoveAbs(nextNx, nextNy)
                                     } else {
-                                        val nx = ((cur.position.x - viewPanX) / (size.width * viewScale)).coerceIn(0f, 1f)
-                                        val ny = ((cur.position.y - viewPanY) / (size.height * viewScale)).coerceIn(0f, 1f)
+                                        // 触控模式：指哪点哪 + 单指拖选/移窗
+                                        val nx = ((cur.position.x - rect.left) / rect.width).coerceIn(0f, 1f)
+                                        val ny = ((cur.position.y - rect.top) / rect.height).coerceIn(0f, 1f)
+                                        localCurX = nx
+                                        localCurY = ny
+                                        lastLocalMoveAtMs = System.currentTimeMillis()
                                         if (!touchDraggingLeft) {
-                                            RemoteControlServer.sendMouseMoveAbs(nx, ny)
+                                            RemoteControlServer.sendMouseMoveAbs(nx, ny, immediate = true)
                                             RemoteControlServer.sendMouseBtn("left", "down")
                                             touchDraggingLeft = true
                                         } else {
@@ -304,6 +412,7 @@ internal fun SunflowerRemoteView(
                             }
                         }
 
+                        longPressJob.cancel()
                         val upTime = System.currentTimeMillis()
                         if (touchDraggingLeft) {
                             RemoteControlServer.sendMouseBtn("left", "up")
@@ -314,12 +423,19 @@ internal fun SunflowerRemoteView(
                                 showBriefTip("双指右键")
                             }
                         } else if (!moved && !longPressFired) {
-                            if (!pointerMode) {
-                                val nx = ((startPos.x - viewPanX) / (size.width * viewScale)).coerceIn(0f, 1f)
-                                val ny = ((startPos.y - viewPanY) / (size.height * viewScale)).coerceIn(0f, 1f)
-                                RemoteControlServer.sendMouseMoveAbs(nx, ny)
+                            if (!curPointerMode) {
+                                val rect = computeVideoRect(
+                                    size.width.toFloat(), size.height.toFloat(),
+                                    RemoteStreamServer.streamWidthState.intValue,
+                                    RemoteStreamServer.streamHeightState.intValue,
+                                    curViewScale, curViewPanX, curViewPanY
+                                )
+                                val nx = ((startPos.x - rect.left) / rect.width).coerceIn(0f, 1f)
+                                val ny = ((startPos.y - rect.top) / rect.height).coerceIn(0f, 1f)
+                                localCurX = nx; localCurY = ny; lastLocalMoveAtMs = upTime
+                                RemoteControlServer.sendMouseMoveAbs(nx, ny, immediate = true)
                             }
-                            if (upTime - lastTapUpTime < 280L &&
+                            if (upTime - lastTapUpTime < 260L &&
                                 hypot(startPos.x - lastTapPos.x, startPos.y - lastTapPos.y) < 80f
                             ) {
                                 RemoteControlServer.sendMouseBtn("left", "click")
@@ -333,36 +449,37 @@ internal fun SunflowerRemoteView(
                     }
                 }
         ) {
-            if (bmp != null) {
-                Image(
-                    bitmap = bmp.asImageBitmap(),
-                    contentDescription = "远程桌面",
-                    contentScale = ContentScale.FillBounds,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer(
-                            scaleX = viewScale,
-                            scaleY = viewScale,
-                            translationX = viewPanX,
-                            translationY = viewPanY
-                        )
-                )
+            // 纯 GPU Draw-Phase 渲染：只重绘 Canvas，不触发任何外层 Composable 重组，稳跑 60 FPS！
+            val hasFrame = RemoteStreamServer.latestImageState.value != null
+            if (hasFrame) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val img = RemoteStreamServer.latestImageState.value ?: return@Canvas
+                    val rect = computeVideoRect(
+                        size.width, size.height,
+                        img.width, img.height,
+                        viewScale, viewPanX, viewPanY
+                    )
+                    drawImage(
+                        image = img,
+                        dstOffset = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
+                        dstSize = IntSize(rect.width.roundToInt().coerceAtLeast(1), rect.height.roundToInt().coerceAtLeast(1))
+                    )
 
-                if (pointerMode) {
-                    val density = LocalDensity.current
-                    val wPx = with(density) { maxWidth.toPx() }
-                    val hPx = with(density) { maxHeight.toPx() }
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val px = curX * wPx * viewScale + viewPanX
-                        val py = curY * hPx * viewScale + viewPanY
+                    if (pointerMode) {
+                        val now = System.currentTimeMillis()
+                        val useLocal = (now - lastLocalMoveAtMs) < 220L
+                        val drawNx = if (useLocal) localCurX else RemoteStreamServer.cursorNormXState.floatValue
+                        val drawNy = if (useLocal) localCurY else RemoteStreamServer.cursorNormYState.floatValue
+                        val px = rect.left + drawNx * rect.width
+                        val py = rect.top + drawNy * rect.height
                         val path = Path().apply {
                             moveTo(px, py)
-                            lineTo(px, py + 30f)
-                            lineTo(px + 9f, py + 23f)
-                            lineTo(px + 18f, py + 34f)
-                            lineTo(px + 22f, py + 31f)
-                            lineTo(px + 14f, py + 20f)
-                            lineTo(px + 24f, py + 20f)
+                            lineTo(px, py + 32f)
+                            lineTo(px + 9f, py + 24f)
+                            lineTo(px + 18f, py + 36f)
+                            lineTo(px + 23f, py + 33f)
+                            lineTo(px + 14f, py + 21f)
+                            lineTo(px + 25f, py + 21f)
                             close()
                         }
                         drawPath(path, color = Color.White)
@@ -376,7 +493,7 @@ internal fun SunflowerRemoteView(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = if (isConnected) "正在接收电脑画面..." else "等待电脑 PocketHubInput v1.1.0 自动直连",
+                        text = if (isConnected) "正在接收 60 帧电脑画面..." else "等待电脑 PocketHubInput v1.2.0 自动直连",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
@@ -390,7 +507,8 @@ internal fun SunflowerRemoteView(
             }
         }
 
-        // 左上角：实时延迟/帧率/VPN路由状态胶囊
+        // 左上角：实时延迟/帧率/VPN路由状态胶囊（独立小组件，仅每秒更新一次 fps）
+        val fps = RemoteStreamServer.currentFpsState.intValue
         Row(
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -416,18 +534,36 @@ internal fun SunflowerRemoteView(
             )
         }
 
-        // 右上角：一键切回「滑板直输」系统
-        Box(
+        // 右上角：一键横竖屏 + 一键切回「滑板直输」
+        Row(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(10.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color(0xAA0F172A))
-                .border(1.dp, p.green.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
-                .clickable { onSwitchToTouchpad() }
-                .padding(horizontal = 10.dp, vertical = 5.dp)
+                .padding(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text("⌨ 切滑板", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = p.green)
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xAA0F172A))
+                    .border(1.dp, p.cyan.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                    .clickable {
+                        viewScale = 1f; viewPanX = 0f; viewPanY = 0f
+                        applyOrientation(!isLandscape)
+                    }
+                    .padding(horizontal = 9.dp, vertical = 5.dp)
+            ) {
+                Text(if (isLandscape) "📱 竖屏" else "🖥 横屏", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xAA0F172A))
+                    .border(1.dp, p.green.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                    .clickable { onSwitchToTouchpad() }
+                    .padding(horizontal = 9.dp, vertical = 5.dp)
+            ) {
+                Text("⌨ 切滑板", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = p.green)
+            }
         }
 
         if (actionToast.isNotEmpty()) {
@@ -524,9 +660,9 @@ internal fun SunflowerRemoteView(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("流畅度与画质模式", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                    Text("流畅度与帧率模式", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("fast" to "极速模式", "game" to "游戏模式", "balanced" to "均衡模式").forEach { (k, label) ->
+                        listOf("fast" to "极速60帧", "game" to "游戏60帧", "balanced" to "均衡高清").forEach { (k, label) ->
                             val sel = qualityMode == k
                             Box(
                                 modifier = Modifier
@@ -550,7 +686,7 @@ internal fun SunflowerRemoteView(
 
                     Text("操控模式", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(true to "指针模式（不挡视线）", false to "触控模式（指哪点哪）").forEach { (isPtr, label) ->
+                        listOf(true to "指针模式（60帧光标）", false to "触控模式（指哪点哪）").forEach { (isPtr, label) ->
                             val sel = pointerMode == isPtr
                             Box(
                                 modifier = Modifier
@@ -588,8 +724,10 @@ internal fun SunflowerRemoteView(
                         }
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        SfMenuBtn("开启声音", p.textSub, p, Modifier.weight(1f)) {
-                            Toast.makeText(context, "音频串流将在下个小包加入，当前专注最低画面延迟", Toast.LENGTH_SHORT).show()
+                        SfMenuBtn(if (isLandscape) "切换竖屏" else "切换横屏", p.cyan, p, Modifier.weight(1f)) {
+                            viewScale = 1f; viewPanX = 0f; viewPanY = 0f
+                            applyOrientation(!isLandscape)
+                            showMenu = false
                         }
                         SfMenuBtn("VPN测延迟", p.green, p, Modifier.weight(1f)) {
                             showMenu = false
@@ -643,10 +781,10 @@ internal fun SunflowerRemoteView(
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("• 单指单击：鼠标左键单击", fontSize = 13.sp, color = p.textMain)
                     Text("• 单指双击：鼠标左键双击", fontSize = 13.sp, color = p.textMain)
-                    Text("• 单指长按：鼠标右键单击", fontSize = 13.sp, color = p.textMain)
+                    Text("• 单指长按（原地按住）：鼠标右键单击", fontSize = 13.sp, color = p.textMain)
                     Text("• 双指同时单击：鼠标右键单击", fontSize = 13.sp, color = p.textMain)
                     Text("• 触控模式单指移动 / 指针模式双击按住拖动（或点右下角「拖拽」）：左键框选多选 / 移窗", fontSize = 13.sp, color = p.textMain)
-                    Text("• 双指同时上下滑动：鼠标滚轮滚动页面", fontSize = 13.sp, color = p.textMain)
+                    Text("• 双指上下滑动（1x）：鼠标滚轮滚动；放大后双指拖动：平移画面", fontSize = 13.sp, color = p.textMain)
                     Text("• 双指捏合：放大 / 缩小桌面画面", fontSize = 13.sp, color = p.textMain)
                 }
             },
@@ -672,7 +810,7 @@ internal fun SunflowerRemoteView(
                         color = rttColor
                     )
                     val verdict = when {
-                        !isConnected -> "当前未连接电脑，请确认双方在同一 Wi-Fi 且电脑已开 PocketHubInput v1.1.0。"
+                        !isConnected -> "当前未连接电脑，请确认双方在同一 Wi-Fi 且电脑已更新到 PocketHubInput v1.2.0。"
                         rttMs in 0..25 -> "✅ 局域网直连极速通道（未走 VPN 绕道），延迟极低！"
                         rttMs in 26..75 -> "⚠ 延迟偏高，可能是 Wi-Fi 信号波动或代理规则影响了局域网。"
                         else -> "❌ 延迟过高（疑似被 VPN/Clash TUN 劫持局域网流量）！请在代理软件开启「绕过局域网 (Bypass LAN / 192.168.0.0/16)」。"

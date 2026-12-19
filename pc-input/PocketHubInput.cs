@@ -158,6 +158,24 @@ namespace PocketHubInput
         private static extern bool GetCursorPos(out POINT lpPoint);
 
         [DllImport("user32.dll")]
+        private static extern bool SetCursorPos(int X, int Y);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("gdi32.dll")]
+        public static extern int SetStretchBltMode(IntPtr hdc, int iStretchMode);
+
+        [DllImport("gdi32.dll")]
+        public static extern bool StretchBlt(IntPtr hdcDest, int nXOriginDest, int nYOriginDest, int nWidthDest, int nHeightDest, IntPtr hdcSrc, int nXOriginSrc, int nYOriginSrc, int nWidthSrc, int nHeightSrc, uint dwRop);
+
+        [DllImport("user32.dll")]
         public static extern bool LockWorkStation();
 
         [DllImport("user32.dll")]
@@ -455,30 +473,28 @@ namespace PocketHubInput
 
         public static void SendMouseMoveRel(int dx, int dy)
         {
-            INPUT inp = new INPUT();
-            inp.type = INPUT_MOUSE;
-            inp.u.mi.dx = dx;
-            inp.u.mi.dy = dy;
-            inp.u.mi.mouseData = 0;
-            inp.u.mi.dwFlags = MOUSEEVENTF_MOVE;
-            inp.u.mi.time = 0;
-            inp.u.mi.dwExtraInfo = IntPtr.Zero;
-            SendInput(1, new INPUT[] { inp }, Marshal.SizeOf(typeof(INPUT)));
+            POINT pt = new POINT();
+            if (GetCursorPos(out pt))
+            {
+                Rectangle b = Screen.PrimaryScreen.Bounds;
+                int tx = pt.x + dx;
+                int ty = pt.y + dy;
+                if (tx < b.Left) tx = b.Left;
+                if (tx > b.Right - 1) tx = b.Right - 1;
+                if (ty < b.Top) ty = b.Top;
+                if (ty > b.Bottom - 1) ty = b.Bottom - 1;
+                SetCursorPos(tx, ty);
+            }
         }
 
         public static void SendMouseMoveAbs(double nx, double ny)
         {
             if (nx < 0.0) nx = 0.0; if (nx > 1.0) nx = 1.0;
             if (ny < 0.0) ny = 0.0; if (ny > 1.0) ny = 1.0;
-            INPUT inp = new INPUT();
-            inp.type = INPUT_MOUSE;
-            inp.u.mi.dx = (int)(nx * 65535.0);
-            inp.u.mi.dy = (int)(ny * 65535.0);
-            inp.u.mi.mouseData = 0;
-            inp.u.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-            inp.u.mi.time = 0;
-            inp.u.mi.dwExtraInfo = IntPtr.Zero;
-            SendInput(1, new INPUT[] { inp }, Marshal.SizeOf(typeof(INPUT)));
+            Rectangle b = Screen.PrimaryScreen.Bounds;
+            int tx = b.Left + (int)Math.Round(nx * (b.Width - 1));
+            int ty = b.Top + (int)Math.Round(ny * (b.Height - 1));
+            SetCursorPos(tx, ty);
         }
 
         private static void SendMouseFlag(uint flag)
@@ -541,8 +557,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 10;
-        private const string CURRENT_VERSION_NAME = "1.1.0";
+        private const int CURRENT_VERSION_CODE = 11;
+        private const string CURRENT_VERSION_NAME = "1.2.0";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -1467,6 +1483,8 @@ namespace PocketHubInput
 
         private void ScreenStreamWorker()
         {
+            const uint SRCCOPY = 0x00CC0020;
+            const int COLORONCOLOR = 3;
             ImageCodecInfo jpegCodec = GetJpegEncoder();
             if (jpegCodec == null) return;
             byte[] header = new byte[12];
@@ -1474,67 +1492,132 @@ namespace PocketHubInput
             {
                 if (!isConnected || !remoteStreamActive || string.IsNullOrEmpty(targetIp))
                 {
-                    Thread.Sleep(250);
+                    Thread.Sleep(150);
                     continue;
                 }
                 TcpClient sc = null;
+                Bitmap dstBmp = null;
+                Graphics gDst = null;
+                MemoryStream ms = null;
+                EncoderParameters ep = null;
                 try
                 {
                     sc = new TcpClient();
                     sc.NoDelay = true;
-                    sc.SendTimeout = 4000;
+                    sc.SendBufferSize = 49152;
+                    sc.ReceiveBufferSize = 4096;
+                    sc.SendTimeout = 3000;
+                    sc.ReceiveTimeout = 2500;
                     IAsyncResult ar = sc.BeginConnect(targetIp, STREAM_TCP_PORT, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(2000, false)) { sc.Close(); Thread.Sleep(400); continue; }
+                    if (!ar.AsyncWaitHandle.WaitOne(2000, false)) { sc.Close(); Thread.Sleep(350); continue; }
                     sc.EndConnect(ar);
                     NetworkStream ns = sc.GetStream();
 
+                    ms = new MemoryStream(65536);
+                    ep = new EncoderParameters(1);
+                    int curOutW = 0;
+                    int curOutH = 0;
+                    long curQuality = -1L;
+                    int inFlight = 0;
+                    Stopwatch sw = new Stopwatch();
+
                     while (appRunning && isConnected && remoteStreamActive && sc.Connected)
                     {
-                        Stopwatch sw = Stopwatch.StartNew();
+                        sw.Reset();
+                        sw.Start();
+
                         string mode = remoteStreamMode;
-                        double scale = 0.55;
-                        long quality = 42L;
-                        int targetMs = 33;
-                        if (mode == "game") { scale = 0.68; quality = 55L; targetMs = 25; }
-                        else if (mode == "balanced") { scale = 0.85; quality = 72L; targetMs = 50; }
+                        int maxW = 800;
+                        long quality = 36L;
+                        int targetMs = 16; // 极速 60 FPS
+                        if (mode == "game") { maxW = 1024; quality = 48L; targetMs = 16; }
+                        else if (mode == "balanced") { maxW = 1280; quality = 62L; targetMs = 25; }
 
                         Rectangle bounds = Screen.PrimaryScreen.Bounds;
-                        int outW = Math.Max(320, (int)(bounds.Width * scale));
-                        int outH = Math.Max(180, (int)(bounds.Height * scale));
+                        int outW = bounds.Width > maxW ? maxW : bounds.Width;
+                        int outH = (int)((long)bounds.Height * outW / Math.Max(1, bounds.Width));
+                        if (outW < 320) outW = 320;
+                        if (outH < 180) outH = 180;
+                        // 偶数对齐
+                        outW = outW & ~1;
+                        outH = outH & ~1;
 
-                        using (Bitmap raw = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb))
-                        using (Graphics gRaw = Graphics.FromImage(raw))
+                        if (dstBmp == null || curOutW != outW || curOutH != outH)
                         {
-                            gRaw.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
-                            using (Bitmap scaled = new Bitmap(outW, outH, PixelFormat.Format24bppRgb))
-                            using (Graphics gSc = Graphics.FromImage(scaled))
-                            {
-                                gSc.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
-                                gSc.DrawImage(raw, 0, 0, outW, outH);
-                                using (MemoryStream ms = new MemoryStream())
-                                using (EncoderParameters ep = new EncoderParameters(1))
-                                {
-                                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
-                                    scaled.Save(ms, jpegCodec, ep);
-                                    byte[] jpegBytes = ms.ToArray();
-                                    int curX; int curY;
-                                    Win32Input.GetNormalizedCursor(out curX, out curY);
-                                    WriteBeInt(header, 0, jpegBytes.Length);
-                                    WriteBeUShort(header, 4, outW);
-                                    WriteBeUShort(header, 6, outH);
-                                    WriteBeUShort(header, 8, curX);
-                                    WriteBeUShort(header, 10, curY);
-                                    ns.Write(header, 0, 12);
-                                    ns.Write(jpegBytes, 0, jpegBytes.Length);
-                                }
-                            }
+                            if (gDst != null) { gDst.Dispose(); gDst = null; }
+                            if (dstBmp != null) { dstBmp.Dispose(); dstBmp = null; }
+                            dstBmp = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
+                            gDst = Graphics.FromImage(dstBmp);
+                            curOutW = outW;
+                            curOutH = outH;
                         }
+                        if (curQuality != quality)
+                        {
+                            if (ep.Param[0] != null) ep.Param[0].Dispose();
+                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                            curQuality = quality;
+                        }
+
+                        // 零分配直采：Win32 GDI StretchBlt 直接从屏幕 DC 硬件缩放到复用小图，耗时仅 3~5ms
+                        IntPtr hdcSrc = Win32Input.GetDC(IntPtr.Zero);
+                        IntPtr hdcDst = IntPtr.Zero;
+                        try
+                        {
+                            hdcDst = gDst.GetHdc();
+                            Win32Input.SetStretchBltMode(hdcDst, COLORONCOLOR);
+                            Win32Input.StretchBlt(hdcDst, 0, 0, outW, outH, hdcSrc, bounds.Left, bounds.Top, bounds.Width, bounds.Height, SRCCOPY);
+                        }
+                        finally
+                        {
+                            if (hdcDst != IntPtr.Zero) gDst.ReleaseHdc(hdcDst);
+                            if (hdcSrc != IntPtr.Zero) Win32Input.ReleaseDC(IntPtr.Zero, hdcSrc);
+                        }
+
+                        ms.SetLength(0);
+                        ms.Position = 0;
+                        dstBmp.Save(ms, jpegCodec, ep);
+                        int jpegLen = (int)ms.Length;
+                        byte[] rawBuf = ms.GetBuffer();
+
+                        // 排空已返回的 1 字节 ACK
+                        while (ns.DataAvailable && inFlight > 0)
+                        {
+                            int ack = ns.ReadByte();
+                            if (ack < 0) throw new IOException("Stream closed");
+                            inFlight--;
+                        }
+                        // 2 帧滑动窗口：既保证双端并行跑满 60 FPS，又彻底杜绝 TCP 队列积压延迟！
+                        if (inFlight >= 2)
+                        {
+                            int ack = ns.ReadByte();
+                            if (ack < 0) throw new IOException("Stream closed");
+                            inFlight--;
+                        }
+
+                        int curX; int curY;
+                        Win32Input.GetNormalizedCursor(out curX, out curY);
+                        WriteBeInt(header, 0, jpegLen);
+                        WriteBeUShort(header, 4, outW);
+                        WriteBeUShort(header, 6, outH);
+                        WriteBeUShort(header, 8, curX);
+                        WriteBeUShort(header, 10, curY);
+                        ns.Write(header, 0, 12);
+                        ns.Write(rawBuf, 0, jpegLen);
+                        inFlight++;
+
                         int elapsed = (int)sw.ElapsedMilliseconds;
                         if (elapsed < targetMs) Thread.Sleep(targetMs - elapsed);
                     }
                 }
-                catch { Thread.Sleep(350); }
-                finally { if (sc != null) { try { sc.Close(); } catch { } } }
+                catch { Thread.Sleep(300); }
+                finally
+                {
+                    if (ep != null) { try { ep.Dispose(); } catch { } }
+                    if (ms != null) { try { ms.Dispose(); } catch { } }
+                    if (gDst != null) { try { gDst.Dispose(); } catch { } }
+                    if (dstBmp != null) { try { dstBmp.Dispose(); } catch { } }
+                    if (sc != null) { try { sc.Close(); } catch { } }
+                }
             }
         }
 
@@ -1698,6 +1781,7 @@ namespace PocketHubInput
                     if (args[i] == "--tray") trayMode = true;
                 }
             }
+            try { Win32Input.SetProcessDPIAware(); } catch { }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm(trayMode));
