@@ -348,7 +348,7 @@ internal fun PcInputSyncScreen(
             } else {
                 Text(
                     text = when {
-                        !isConnected -> "等待电脑直连"
+                        !isConnected -> if (lanIp != "127.0.0.1") "等待连接 · $lanIp" else "请连接同一Wi-Fi"
                         lockEnabled && lockedTitle.isNotBlank() -> "锁定：$lockedTitle"
                         else -> "已直连电脑"
                     },

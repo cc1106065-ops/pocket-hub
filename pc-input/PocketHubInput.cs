@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -18,7 +20,13 @@ namespace PocketHubInput
     {
         private const uint INPUT_MOUSE = 0;
         private const uint INPUT_KEYBOARD = 1;
+        private const uint MOUSEEVENTF_MOVE = 0x0001;
+        private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+        private const uint MOUSEEVENTF_LEFTUP = 0x0004;
+        private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+        private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
         private const uint MOUSEEVENTF_WHEEL = 0x0800;
+        private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
         private const uint KEYEVENTF_UNICODE = 0x0004;
@@ -145,6 +153,12 @@ namespace PocketHubInput
 
         [DllImport("user32.dll")]
         private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        public static extern bool LockWorkStation();
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
@@ -415,6 +429,87 @@ namespace PocketHubInput
             SendInput(1, arr, Marshal.SizeOf(typeof(INPUT)));
         }
 
+        public static void GetNormalizedCursor(out int curX10000, out int curY10000)
+        {
+            curX10000 = 5000;
+            curY10000 = 5000;
+            try
+            {
+                POINT pt = new POINT();
+                if (GetCursorPos(out pt))
+                {
+                    Rectangle b = Screen.PrimaryScreen.Bounds;
+                    if (b.Width > 0 && b.Height > 0)
+                    {
+                        int nx = (int)(((double)(pt.x - b.Left) / b.Width) * 10000.0);
+                        int ny = (int)(((double)(pt.y - b.Top) / b.Height) * 10000.0);
+                        if (nx < 0) nx = 0; if (nx > 10000) nx = 10000;
+                        if (ny < 0) ny = 0; if (ny > 10000) ny = 10000;
+                        curX10000 = nx;
+                        curY10000 = ny;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static void SendMouseMoveRel(int dx, int dy)
+        {
+            INPUT inp = new INPUT();
+            inp.type = INPUT_MOUSE;
+            inp.u.mi.dx = dx;
+            inp.u.mi.dy = dy;
+            inp.u.mi.mouseData = 0;
+            inp.u.mi.dwFlags = MOUSEEVENTF_MOVE;
+            inp.u.mi.time = 0;
+            inp.u.mi.dwExtraInfo = IntPtr.Zero;
+            SendInput(1, new INPUT[] { inp }, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        public static void SendMouseMoveAbs(double nx, double ny)
+        {
+            if (nx < 0.0) nx = 0.0; if (nx > 1.0) nx = 1.0;
+            if (ny < 0.0) ny = 0.0; if (ny > 1.0) ny = 1.0;
+            INPUT inp = new INPUT();
+            inp.type = INPUT_MOUSE;
+            inp.u.mi.dx = (int)(nx * 65535.0);
+            inp.u.mi.dy = (int)(ny * 65535.0);
+            inp.u.mi.mouseData = 0;
+            inp.u.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+            inp.u.mi.time = 0;
+            inp.u.mi.dwExtraInfo = IntPtr.Zero;
+            SendInput(1, new INPUT[] { inp }, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        private static void SendMouseFlag(uint flag)
+        {
+            INPUT inp = new INPUT();
+            inp.type = INPUT_MOUSE;
+            inp.u.mi.dwFlags = flag;
+            inp.u.mi.dwExtraInfo = IntPtr.Zero;
+            SendInput(1, new INPUT[] { inp }, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        public static void SendMouseButton(string btn, string action)
+        {
+            bool isRight = (btn != null && btn.ToLowerInvariant() == "right");
+            uint downFlag = isRight ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
+            uint upFlag = isRight ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+            string act = (action ?? "click").ToLowerInvariant();
+            if (act == "down") SendMouseFlag(downFlag);
+            else if (act == "up") SendMouseFlag(upFlag);
+            else if (act == "dblclick")
+            {
+                SendMouseFlag(downFlag); Thread.Sleep(15); SendMouseFlag(upFlag);
+                Thread.Sleep(35);
+                SendMouseFlag(downFlag); Thread.Sleep(15); SendMouseFlag(upFlag);
+            }
+            else
+            {
+                SendMouseFlag(downFlag); Thread.Sleep(15); SendMouseFlag(upFlag);
+            }
+        }
+
         public static void SendSpecialKey(string code)
         {
             if (string.IsNullOrEmpty(code)) return;
@@ -446,9 +541,10 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 8;
-        private const string CURRENT_VERSION_NAME = "1.0.7";
+        private const int CURRENT_VERSION_CODE = 10;
+        private const string CURRENT_VERSION_NAME = "1.1.0";
         private const int DEFAULT_TCP_PORT = 8099;
+        private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
         private const string RUN_REG_PATH = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RUN_REG_NAME = "PocketHubInput";
@@ -472,6 +568,8 @@ namespace PocketHubInput
         private volatile bool syncPaused = false;
         private volatile bool isConnected = false;
         private volatile bool lockInputEnabled = true;
+        private volatile bool remoteStreamActive = false;
+        private volatile string remoteStreamMode = "fast";
         private volatile string targetIp = "";
         private volatile int targetPort = DEFAULT_TCP_PORT;
         private IntPtr selfHwnd = IntPtr.Zero;
@@ -883,6 +981,14 @@ namespace PocketHubInput
             clickMonitor.IsBackground = true;
             clickMonitor.Start();
 
+            Thread lanScanThread = new Thread(LanSubnetScannerWorker);
+            lanScanThread.IsBackground = true;
+            lanScanThread.Start();
+
+            Thread streamThread = new Thread(ScreenStreamWorker);
+            streamThread.IsBackground = true;
+            streamThread.Start();
+
             Thread updateThread = new Thread(new ThreadStart(delegate
             {
                 Thread.Sleep(5000);
@@ -945,13 +1051,16 @@ namespace PocketHubInput
             }
 
             byte[] probe = Encoding.UTF8.GetBytes("POCKETHUB_INPUT_DISCOVER");
-            IPEndPoint bcast = new IPEndPoint(IPAddress.Broadcast, UDP_DISCOVERY_PORT);
 
             while (appRunning)
             {
                 if (!isConnected)
                 {
-                    try { udp.Send(probe, probe.Length, bcast); } catch { }
+                    List<IPAddress> bcasts = GetLanBroadcastAddresses();
+                    for (int i = 0; i < bcasts.Count; i++)
+                    {
+                        try { udp.Send(probe, probe.Length, new IPEndPoint(bcasts[i], UDP_DISCOVERY_PORT)); } catch { }
+                    }
                 }
                 try
                 {
@@ -964,6 +1073,10 @@ namespace PocketHubInput
                         if (parts.Length >= 3)
                         {
                             string foundIp = parts[1].Trim();
+                            if (string.IsNullOrEmpty(foundIp) || foundIp == "127.0.0.1")
+                            {
+                                foundIp = remote.Address.ToString();
+                            }
                             int foundPort = DEFAULT_TCP_PORT;
                             int.TryParse(parts[2].Trim(), out foundPort);
                             if (!string.IsNullOrEmpty(foundIp) && foundIp != "127.0.0.1")
@@ -979,6 +1092,141 @@ namespace PocketHubInput
                 catch { }
             }
             try { udp.Close(); } catch { }
+        }
+
+        private static bool IsPrivateLanIp(byte[] b)
+        {
+            if (b == null || b.Length != 4) return false;
+            if (b[0] == 192 && b[1] == 168) return true;
+            if (b[0] == 10) return true;
+            if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
+            return false;
+        }
+
+        private static List<IPAddress> GetLanBroadcastAddresses()
+        {
+            List<IPAddress> list = new List<IPAddress>();
+            HashSet<string> seen = new HashSet<string>();
+            try
+            {
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    NetworkInterface nic = nics[i];
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    for (int j = 0; j < props.UnicastAddresses.Count; j++)
+                    {
+                        UnicastIPAddressInformation ua = props.UnicastAddresses[j];
+                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        byte[] ipBytes = ua.Address.GetAddressBytes();
+                        if (!IsPrivateLanIp(ipBytes)) continue;
+                        byte[] maskBytes = ua.IPv4Mask != null ? ua.IPv4Mask.GetAddressBytes() : new byte[] { 255, 255, 255, 0 };
+                        byte[] bcastBytes = new byte[4];
+                        for (int k = 0; k < 4; k++) bcastBytes[k] = (byte)(ipBytes[k] | (~maskBytes[k]));
+                        IPAddress bcastAddr = new IPAddress(bcastBytes);
+                        if (seen.Add(bcastAddr.ToString())) list.Add(bcastAddr);
+                    }
+                }
+            }
+            catch { }
+            if (seen.Add("255.255.255.255")) list.Add(IPAddress.Broadcast);
+            return list;
+        }
+
+        private static List<string> GetLanSubnetPrefixes()
+        {
+            List<string> prefixes = new List<string>();
+            HashSet<string> seen = new HashSet<string>();
+            try
+            {
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    NetworkInterface nic = nics[i];
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    string desc = (nic.Description ?? "").ToLowerInvariant();
+                    if (desc.Contains("clash") || desc.Contains("wintun") || desc.Contains("tap-") ||
+                        desc.Contains("vmware") || desc.Contains("virtualbox") || desc.Contains("hyper-v") ||
+                        desc.Contains("wsl") || desc.Contains("tailscale") || desc.Contains("zerotier")) continue;
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    for (int j = 0; j < props.UnicastAddresses.Count; j++)
+                    {
+                        UnicastIPAddressInformation ua = props.UnicastAddresses[j];
+                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        byte[] b = ua.Address.GetAddressBytes();
+                        if (!IsPrivateLanIp(b)) continue;
+                        string prefix = b[0] + "." + b[1] + "." + b[2] + ".";
+                        if (seen.Add(prefix)) prefixes.Add(prefix);
+                    }
+                }
+            }
+            catch { }
+            return prefixes;
+        }
+
+        // 当 UDP 广播被防火墙或代理(Clash/TUN)拦截时，自动并发扫描局域网 /24 网段的 8099 端口（<1秒）
+        private void LanSubnetScannerWorker()
+        {
+            while (appRunning)
+            {
+                Thread.Sleep(2500);
+                if (!appRunning || isConnected) continue;
+                List<string> prefixes = GetLanSubnetPrefixes();
+                for (int p = 0; p < prefixes.Count && appRunning && !isConnected; p++)
+                {
+                    string prefix = prefixes[p];
+                    for (int batchStart = 1; batchStart <= 254 && appRunning && !isConnected; batchStart += 32)
+                    {
+                        int batchEnd = Math.Min(254, batchStart + 31);
+                        List<TcpClient> probes = new List<TcpClient>();
+                        List<IAsyncResult> handles = new List<IAsyncResult>();
+                        List<string> ips = new List<string>();
+                        for (int host = batchStart; host <= batchEnd; host++)
+                        {
+                            string candidate = prefix + host;
+                            try
+                            {
+                                TcpClient c = new TcpClient();
+                                IAsyncResult ar = c.BeginConnect(candidate, DEFAULT_TCP_PORT, null, null);
+                                probes.Add(c);
+                                handles.Add(ar);
+                                ips.Add(candidate);
+                            }
+                            catch { }
+                        }
+                        Thread.Sleep(320);
+                        for (int idx = 0; idx < probes.Count; idx++)
+                        {
+                            TcpClient c = probes[idx];
+                            IAsyncResult ar = handles[idx];
+                            string candidate = ips[idx];
+                            bool hit = false;
+                            try
+                            {
+                                if (ar.IsCompleted)
+                                {
+                                    c.EndConnect(ar);
+                                    if (c.Connected) hit = true;
+                                }
+                            }
+                            catch { }
+                            try { c.Close(); } catch { }
+                            if (hit && !isConnected)
+                            {
+                                targetIp = candidate;
+                                targetPort = DEFAULT_TCP_PORT;
+                                SaveIpConfig(candidate);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         private void TcpClientWorker()
@@ -1020,7 +1268,7 @@ namespace PocketHubInput
                         activeWriter = writer;
                     }
                     isConnected = true;
-                    UpdateStatus("● 已直连手机 · 超低延迟同步中", Color.FromArgb(52, 211, 153));
+                    UpdateStatus("● 已直连手机 (" + ip + ")", Color.FromArgb(52, 211, 153));
                     UpdateLockUiAndNotify();
 
                     while (appRunning && client.Connected)
@@ -1104,6 +1352,64 @@ namespace PocketHubInput
                             int dy = obj.ContainsKey("dy") ? Convert.ToInt32(obj["dy"]) : 0;
                             Win32Input.SendMouseWheel(dy);
                         }
+                        else if (type == "rtt_ping")
+                        {
+                            long ts = obj.ContainsKey("ts") ? Convert.ToInt64(obj["ts"]) : 0;
+                            try { lock (tcpLock) { if (activeWriter != null) activeWriter.WriteLine("{\"type\":\"rtt_pong\",\"ts\":" + ts + "}"); } } catch { break; }
+                        }
+                        else if (type == "mouse_move")
+                        {
+                            if (syncPaused) continue;
+                            string mode = obj.ContainsKey("mode") ? Convert.ToString(obj["mode"]) : "rel";
+                            if (mode == "abs")
+                            {
+                                double nx = obj.ContainsKey("nx") ? Convert.ToDouble(obj["nx"]) : 0.5;
+                                double ny = obj.ContainsKey("ny") ? Convert.ToDouble(obj["ny"]) : 0.5;
+                                Win32Input.SendMouseMoveAbs(nx, ny);
+                            }
+                            else
+                            {
+                                int dx = obj.ContainsKey("dx") ? Convert.ToInt32(obj["dx"]) : 0;
+                                int dy = obj.ContainsKey("dy") ? Convert.ToInt32(obj["dy"]) : 0;
+                                Win32Input.SendMouseMoveRel(dx, dy);
+                            }
+                        }
+                        else if (type == "mouse_btn")
+                        {
+                            if (syncPaused) continue;
+                            string btn = obj.ContainsKey("btn") ? Convert.ToString(obj["btn"]) : "left";
+                            string action = obj.ContainsKey("action") ? Convert.ToString(obj["action"]) : "click";
+                            Win32Input.SendMouseButton(btn, action);
+                        }
+                        else if (type == "stream_cmd")
+                        {
+                            bool act = obj.ContainsKey("active") && Convert.ToBoolean(obj["active"]);
+                            string md = obj.ContainsKey("mode") ? Convert.ToString(obj["mode"]) : "fast";
+                            remoteStreamMode = string.IsNullOrEmpty(md) ? "fast" : md;
+                            remoteStreamActive = act;
+                        }
+                        else if (type == "sys_cmd")
+                        {
+                            string cmd = obj.ContainsKey("cmd") ? Convert.ToString(obj["cmd"]).ToUpperInvariant() : "";
+                            if (cmd == "SHOW_DESKTOP") Win32Input.SendSpecialKey("SHOW_DESKTOP");
+                            else if (cmd == "LOCK_PC") { try { Win32Input.LockWorkStation(); } catch { } }
+                            else if (cmd == "REBOOT_PC") { try { Process.Start("shutdown", "/r /t 3"); } catch { } }
+                            else if (cmd == "SHUTDOWN_PC") { try { Process.Start("shutdown", "/s /t 3"); } catch { } }
+                            else if (cmd == "SCREENSHOT_FULL")
+                            {
+                                SafeUi(delegate
+                                {
+                                    try
+                                    {
+                                        using (Bitmap bmp = Win32Input.CaptureFullScreenBitmap())
+                                        {
+                                            if (bmp != null) Clipboard.SetImage(bmp);
+                                        }
+                                    }
+                                    catch { }
+                                });
+                            }
+                        }
                         else if (type == "lock_cmd")
                         {
                             string action = obj.ContainsKey("action") ? Convert.ToString(obj["action"]) : "";
@@ -1132,6 +1438,103 @@ namespace PocketHubInput
                         Thread.Sleep(1200);
                     }
                 }
+            }
+        }
+
+        private static ImageCodecInfo GetJpegEncoder()
+        {
+            ImageCodecInfo[] codecs = ImageCodecInfo.GetImageEncoders();
+            for (int i = 0; i < codecs.Length; i++)
+            {
+                if (codecs[i].FormatID == ImageFormat.Jpeg.Guid) return codecs[i];
+            }
+            return null;
+        }
+
+        private static void WriteBeInt(byte[] buf, int off, int v)
+        {
+            buf[off] = (byte)((v >> 24) & 0xFF);
+            buf[off + 1] = (byte)((v >> 16) & 0xFF);
+            buf[off + 2] = (byte)((v >> 8) & 0xFF);
+            buf[off + 3] = (byte)(v & 0xFF);
+        }
+
+        private static void WriteBeUShort(byte[] buf, int off, int v)
+        {
+            buf[off] = (byte)((v >> 8) & 0xFF);
+            buf[off + 1] = (byte)(v & 0xFF);
+        }
+
+        private void ScreenStreamWorker()
+        {
+            ImageCodecInfo jpegCodec = GetJpegEncoder();
+            if (jpegCodec == null) return;
+            byte[] header = new byte[12];
+            while (appRunning)
+            {
+                if (!isConnected || !remoteStreamActive || string.IsNullOrEmpty(targetIp))
+                {
+                    Thread.Sleep(250);
+                    continue;
+                }
+                TcpClient sc = null;
+                try
+                {
+                    sc = new TcpClient();
+                    sc.NoDelay = true;
+                    sc.SendTimeout = 4000;
+                    IAsyncResult ar = sc.BeginConnect(targetIp, STREAM_TCP_PORT, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(2000, false)) { sc.Close(); Thread.Sleep(400); continue; }
+                    sc.EndConnect(ar);
+                    NetworkStream ns = sc.GetStream();
+
+                    while (appRunning && isConnected && remoteStreamActive && sc.Connected)
+                    {
+                        Stopwatch sw = Stopwatch.StartNew();
+                        string mode = remoteStreamMode;
+                        double scale = 0.55;
+                        long quality = 42L;
+                        int targetMs = 33;
+                        if (mode == "game") { scale = 0.68; quality = 55L; targetMs = 25; }
+                        else if (mode == "balanced") { scale = 0.85; quality = 72L; targetMs = 50; }
+
+                        Rectangle bounds = Screen.PrimaryScreen.Bounds;
+                        int outW = Math.Max(320, (int)(bounds.Width * scale));
+                        int outH = Math.Max(180, (int)(bounds.Height * scale));
+
+                        using (Bitmap raw = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb))
+                        using (Graphics gRaw = Graphics.FromImage(raw))
+                        {
+                            gRaw.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+                            using (Bitmap scaled = new Bitmap(outW, outH, PixelFormat.Format24bppRgb))
+                            using (Graphics gSc = Graphics.FromImage(scaled))
+                            {
+                                gSc.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                                gSc.DrawImage(raw, 0, 0, outW, outH);
+                                using (MemoryStream ms = new MemoryStream())
+                                using (EncoderParameters ep = new EncoderParameters(1))
+                                {
+                                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                                    scaled.Save(ms, jpegCodec, ep);
+                                    byte[] jpegBytes = ms.ToArray();
+                                    int curX; int curY;
+                                    Win32Input.GetNormalizedCursor(out curX, out curY);
+                                    WriteBeInt(header, 0, jpegBytes.Length);
+                                    WriteBeUShort(header, 4, outW);
+                                    WriteBeUShort(header, 6, outH);
+                                    WriteBeUShort(header, 8, curX);
+                                    WriteBeUShort(header, 10, curY);
+                                    ns.Write(header, 0, 12);
+                                    ns.Write(jpegBytes, 0, jpegBytes.Length);
+                                }
+                            }
+                        }
+                        int elapsed = (int)sw.ElapsedMilliseconds;
+                        if (elapsed < targetMs) Thread.Sleep(targetMs - elapsed);
+                    }
+                }
+                catch { Thread.Sleep(350); }
+                finally { if (sc != null) { try { sc.Close(); } catch { } } }
             }
         }
 

@@ -8,6 +8,8 @@ import java.io.OutputStreamWriter
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
@@ -68,8 +70,9 @@ object PcInputSyncServer {
 
         Thread({
             runCatching {
-                val ss = ServerSocket(TCP_PORT)
+                val ss = ServerSocket()
                 ss.reuseAddress = true
+                ss.bind(InetSocketAddress(TCP_PORT))
                 serverSocket = ss
                 while (running.get()) {
                     val sock = runCatching { ss.accept() }.getOrNull() ?: break
@@ -77,7 +80,8 @@ object PcInputSyncServer {
                 }
             }.onFailure { err ->
                 if (running.get()) {
-                    lastStatusNote = "端口占用或启动失败: ${err.message}"
+                    running.set(false)
+                    lastStatusNote = "端口启动失败: ${err.message}"
                     notifyStatus()
                 }
             }
@@ -229,11 +233,30 @@ object PcInputSyncServer {
         }
     }
 
+    private fun collectBroadcastTargets(): List<InetAddress> {
+        val targets = LinkedHashSet<InetAddress>()
+        runCatching {
+            val intfs = NetworkInterface.getNetworkInterfaces()
+            while (intfs.hasMoreElements()) {
+                val intf = intfs.nextElement()
+                val lname = intf.name.lowercase()
+                if (!intf.isUp || intf.isLoopback || lname.startsWith("tun") || lname.startsWith("ppp") || lname.startsWith("wg")) continue
+                intf.interfaceAddresses.forEach { ia ->
+                    ia.broadcast?.let { targets.add(it) }
+                }
+            }
+        }
+        runCatching { targets.add(InetAddress.getByName("255.255.255.255")) }
+        return targets.toList()
+    }
+
     private fun runUdpDiscoveryLoop() {
         runCatching {
-            val ds = DatagramSocket(UDP_DISCOVERY_PORT)
+            val ds = DatagramSocket(null)
+            ds.reuseAddress = true
             ds.broadcast = true
-            ds.soTimeout = 1_500
+            ds.bind(InetSocketAddress(UDP_DISCOVERY_PORT))
+            ds.soTimeout = 1_200
             udpSocket = ds
             val buf = ByteArray(256)
             while (running.get()) {
@@ -251,7 +274,11 @@ object PcInputSyncServer {
                     val ip = NetworkUtils.getLocalIpAddress()
                     if (ip != "127.0.0.1") {
                         val beacon = "POCKETHUB_INPUT_HOST|$ip|$TCP_PORT|${android.os.Build.MODEL}".toByteArray(Charsets.UTF_8)
-                        ds.send(DatagramPacket(beacon, beacon.size, InetAddress.getByName("255.255.255.255"), UDP_DISCOVERY_PORT))
+                        collectBroadcastTargets().forEach { bcast ->
+                            runCatching {
+                                ds.send(DatagramPacket(beacon, beacon.size, bcast, UDP_DISCOVERY_PORT))
+                            }
+                        }
                     }
                 }
             }
