@@ -19,6 +19,7 @@ namespace PocketHubInput
         private const uint INPUT_MOUSE = 0;
         private const uint INPUT_KEYBOARD = 1;
         private const uint MOUSEEVENTF_WHEEL = 0x0800;
+        private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
         private const uint KEYEVENTF_UNICODE = 0x0004;
 
@@ -141,6 +142,9 @@ namespace PocketHubInput
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [DllImport("user32.dll")]
+        private static extern uint MapVirtualKey(uint uCode, uint uMapType);
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
@@ -293,16 +297,54 @@ namespace PocketHubInput
             return GetForegroundWindow() == targetHwnd;
         }
 
+        private static bool IsExtendedKey(ushort vk)
+        {
+            return vk == VK_DELETE || vk == VK_LWIN || vk == VK_SNAPSHOT;
+        }
+
         private static INPUT MakeVk(ushort vk, bool keyUp)
         {
             INPUT inp = new INPUT();
             inp.type = INPUT_KEYBOARD;
             inp.u.ki.wVk = vk;
-            inp.u.ki.wScan = 0;
-            inp.u.ki.dwFlags = keyUp ? KEYEVENTF_KEYUP : 0;
+            inp.u.ki.wScan = (ushort)MapVirtualKey(vk, 0);
+            uint flags = keyUp ? KEYEVENTF_KEYUP : 0;
+            if (IsExtendedKey(vk)) flags |= KEYEVENTF_EXTENDEDKEY;
+            inp.u.ki.dwFlags = flags;
             inp.u.ki.time = 0;
             inp.u.ki.dwExtraInfo = IntPtr.Zero;
             return inp;
+        }
+
+        private static void SendKeyEvent(ushort vk, bool keyUp)
+        {
+            INPUT[] arr = new INPUT[] { MakeVk(vk, keyUp) };
+            SendInput(1, arr, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        private static void SendSingleVk(ushort vk)
+        {
+            SendKeyEvent(vk, false);
+            Thread.Sleep(15);
+            SendKeyEvent(vk, true);
+        }
+
+        private static void SendCombo(ushort[] modifiers, ushort key)
+        {
+            for (int i = 0; i < modifiers.Length; i++)
+            {
+                SendKeyEvent(modifiers[i], false);
+                Thread.Sleep(12);
+            }
+            SendKeyEvent(key, false);
+            Thread.Sleep(25);
+            SendKeyEvent(key, true);
+            Thread.Sleep(12);
+            for (int i = modifiers.Length - 1; i >= 0; i--)
+            {
+                SendKeyEvent(modifiers[i], true);
+                Thread.Sleep(10);
+            }
         }
 
         private static INPUT MakeUnicode(char ch, bool keyUp)
@@ -376,132 +418,36 @@ namespace PocketHubInput
         public static void SendSpecialKey(string code)
         {
             if (string.IsNullOrEmpty(code)) return;
-            List<INPUT> list = new List<INPUT>();
             string upper = code.ToUpperInvariant();
-            if (upper == "ENTER")
-            {
-                list.Add(MakeVk(VK_RETURN, false));
-                list.Add(MakeVk(VK_RETURN, true));
-            }
-            else if (upper == "BACKSPACE")
-            {
-                list.Add(MakeVk(VK_BACK, false));
-                list.Add(MakeVk(VK_BACK, true));
-            }
-            else if (upper == "TAB")
-            {
-                list.Add(MakeVk(VK_TAB, false));
-                list.Add(MakeVk(VK_TAB, true));
-            }
-            else if (upper == "ESC")
-            {
-                list.Add(MakeVk(VK_ESCAPE, false));
-                list.Add(MakeVk(VK_ESCAPE, true));
-            }
-            else if (upper == "SELECT_ALL")
-            {
-                list.Add(MakeVk(VK_CONTROL, false));
-                list.Add(MakeVk(VK_A, false));
-                list.Add(MakeVk(VK_A, true));
-                list.Add(MakeVk(VK_CONTROL, true));
-            }
-            else if (upper == "UNDO")
-            {
-                list.Add(MakeVk(VK_CONTROL, false));
-                list.Add(MakeVk(VK_Z, false));
-                list.Add(MakeVk(VK_Z, true));
-                list.Add(MakeVk(VK_CONTROL, true));
-            }
-            else if (upper == "COPY")
-            {
-                list.Add(MakeVk(VK_CONTROL, false));
-                list.Add(MakeVk(VK_C, false));
-                list.Add(MakeVk(VK_C, true));
-                list.Add(MakeVk(VK_CONTROL, true));
-            }
-            else if (upper == "PASTE")
-            {
-                list.Add(MakeVk(VK_CONTROL, false));
-                list.Add(MakeVk(VK_V, false));
-                list.Add(MakeVk(VK_V, true));
-                list.Add(MakeVk(VK_CONTROL, true));
-            }
-            else if (upper == "CUT")
-            {
-                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_X, false));
-                list.Add(MakeVk(VK_X, true)); list.Add(MakeVk(VK_CONTROL, true));
-            }
-            else if (upper == "REDO")
-            {
-                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_Y, false));
-                list.Add(MakeVk(VK_Y, true)); list.Add(MakeVk(VK_CONTROL, true));
-            }
-            else if (upper == "CTRL_ENTER")
-            {
-                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_RETURN, false));
-                list.Add(MakeVk(VK_RETURN, true)); list.Add(MakeVk(VK_CONTROL, true));
-            }
-            else if (upper == "DELETE")
-            {
-                list.Add(MakeVk(VK_DELETE, false)); list.Add(MakeVk(VK_DELETE, true));
-            }
-            else if (upper == "ZOOM_IN")
-            {
-                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_OEM_PLUS, false));
-                list.Add(MakeVk(VK_OEM_PLUS, true)); list.Add(MakeVk(VK_CONTROL, true));
-            }
-            else if (upper == "ZOOM_OUT")
-            {
-                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_OEM_MINUS, false));
-                list.Add(MakeVk(VK_OEM_MINUS, true)); list.Add(MakeVk(VK_CONTROL, true));
-            }
-            else if (upper == "ZOOM_RESET")
-            {
-                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_0, false));
-                list.Add(MakeVk(VK_0, true)); list.Add(MakeVk(VK_CONTROL, true));
-            }
-            else if (upper == "ALT_TAB")
-            {
-                list.Add(MakeVk(VK_MENU, false)); list.Add(MakeVk(VK_TAB, false));
-                list.Add(MakeVk(VK_TAB, true)); list.Add(MakeVk(VK_MENU, true));
-            }
-            else if (upper == "CTRL_TAB")
-            {
-                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_TAB, false));
-                list.Add(MakeVk(VK_TAB, true)); list.Add(MakeVk(VK_CONTROL, true));
-            }
-            else if (upper == "CLOSE_TAB")
-            {
-                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_W, false));
-                list.Add(MakeVk(VK_W, true)); list.Add(MakeVk(VK_CONTROL, true));
-            }
-            else if (upper == "SAVE")
-            {
-                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_S, false));
-                list.Add(MakeVk(VK_S, true)); list.Add(MakeVk(VK_CONTROL, true));
-            }
-            else if (upper == "REFRESH")
-            {
-                list.Add(MakeVk(VK_F5, false)); list.Add(MakeVk(VK_F5, true));
-            }
-            else if (upper == "SHOW_DESKTOP")
-            {
-                list.Add(MakeVk(VK_LWIN, false)); list.Add(MakeVk(VK_D, false));
-                list.Add(MakeVk(VK_D, true)); list.Add(MakeVk(VK_LWIN, true));
-            }
-            else if (upper == "SNIP_TOOL")
-            {
-                list.Add(MakeVk(VK_LWIN, false)); list.Add(MakeVk(VK_SHIFT, false)); list.Add(MakeVk(VK_S, false));
-                list.Add(MakeVk(VK_S, true)); list.Add(MakeVk(VK_SHIFT, true)); list.Add(MakeVk(VK_LWIN, true));
-            }
-            Dispatch(list);
+            if (upper == "ENTER") SendSingleVk(VK_RETURN);
+            else if (upper == "BACKSPACE") SendSingleVk(VK_BACK);
+            else if (upper == "TAB") SendSingleVk(VK_TAB);
+            else if (upper == "ESC") SendSingleVk(VK_ESCAPE);
+            else if (upper == "DELETE") SendSingleVk(VK_DELETE);
+            else if (upper == "REFRESH") SendSingleVk(VK_F5);
+            else if (upper == "SELECT_ALL") SendCombo(new ushort[] { VK_CONTROL }, VK_A);
+            else if (upper == "UNDO") SendCombo(new ushort[] { VK_CONTROL }, VK_Z);
+            else if (upper == "COPY") SendCombo(new ushort[] { VK_CONTROL }, VK_C);
+            else if (upper == "PASTE") SendCombo(new ushort[] { VK_CONTROL }, VK_V);
+            else if (upper == "CUT") SendCombo(new ushort[] { VK_CONTROL }, VK_X);
+            else if (upper == "REDO") SendCombo(new ushort[] { VK_CONTROL }, VK_Y);
+            else if (upper == "CTRL_ENTER") SendCombo(new ushort[] { VK_CONTROL }, VK_RETURN);
+            else if (upper == "ZOOM_IN") SendCombo(new ushort[] { VK_CONTROL }, VK_OEM_PLUS);
+            else if (upper == "ZOOM_OUT") SendCombo(new ushort[] { VK_CONTROL }, VK_OEM_MINUS);
+            else if (upper == "ZOOM_RESET") SendCombo(new ushort[] { VK_CONTROL }, VK_0);
+            else if (upper == "ALT_TAB") SendCombo(new ushort[] { VK_MENU }, VK_TAB);
+            else if (upper == "CTRL_TAB") SendCombo(new ushort[] { VK_CONTROL }, VK_TAB);
+            else if (upper == "CLOSE_TAB") SendCombo(new ushort[] { VK_CONTROL }, VK_W);
+            else if (upper == "SAVE") SendCombo(new ushort[] { VK_CONTROL }, VK_S);
+            else if (upper == "SHOW_DESKTOP") SendCombo(new ushort[] { VK_LWIN }, VK_D);
+            else if (upper == "SNIP_TOOL") SendCombo(new ushort[] { VK_LWIN, VK_SHIFT }, VK_S);
         }
     }
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 7;
-        private const string CURRENT_VERSION_NAME = "1.0.6";
+        private const int CURRENT_VERSION_CODE = 8;
+        private const string CURRENT_VERSION_NAME = "1.0.7";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int UDP_DISCOVERY_PORT = 18921;
         private const string RUN_REG_PATH = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -1144,7 +1090,8 @@ namespace PocketHubInput
                             }
                             else
                             {
-                                if (upper == "PASTE" || upper == "ENTER" || upper == "CTRL_ENTER" || upper == "BACKSPACE" || upper == "DELETE")
+                                IntPtr fgNow = Win32Input.GetForegroundWindow();
+                                if (fgNow == IntPtr.Zero || fgNow == selfHwnd)
                                 {
                                     EnsureLockedFocusBeforeTyping();
                                 }
