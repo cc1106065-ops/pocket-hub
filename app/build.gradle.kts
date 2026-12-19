@@ -12,12 +12,13 @@ android {
         applicationId = "com.pockethub.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 34
-        versionName = "1.9.6"
+        versionCode = 36
+        versionName = "1.9.8"
 
         ndk {
             abiFilters += listOf("armeabi-v7a")
         }
+        resourceConfigurations += listOf("zh", "zh-rCN", "en")
     }
 
     signingConfigs {
@@ -51,6 +52,12 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 }
 

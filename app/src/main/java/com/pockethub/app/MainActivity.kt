@@ -2319,6 +2319,7 @@ private fun HubSettingsDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                PcInputSettingsCard(p = p)
                 // 全局字体缩放（50% ~ 150%，每档 5%）
                 Column(
                     modifier = Modifier

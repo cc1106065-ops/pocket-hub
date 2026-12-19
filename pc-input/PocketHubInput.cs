@@ -26,6 +26,8 @@ namespace PocketHubInput
         private const ushort VK_TAB = 0x09;
         private const ushort VK_RETURN = 0x0D;
         private const ushort VK_CONTROL = 0x11;
+        private const ushort VK_MENU = 0x12;
+        private const ushort VK_SNAPSHOT = 0x2C;
         private const ushort VK_ESCAPE = 0x1B;
         private const ushort VK_A = 0x41;
         private const ushort VK_C = 0x43;
@@ -372,14 +374,21 @@ namespace PocketHubInput
                 list.Add(MakeVk(VK_V, true));
                 list.Add(MakeVk(VK_CONTROL, true));
             }
+            else if (upper == "SCREENSHOT_WINDOW")
+            {
+                list.Add(MakeVk(VK_MENU, false));
+                list.Add(MakeVk(VK_SNAPSHOT, false));
+                list.Add(MakeVk(VK_SNAPSHOT, true));
+                list.Add(MakeVk(VK_MENU, true));
+            }
             Dispatch(list);
         }
     }
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 4;
-        private const string CURRENT_VERSION_NAME = "1.0.3";
+        private const int CURRENT_VERSION_CODE = 5;
+        private const string CURRENT_VERSION_NAME = "1.0.4";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int UDP_DISCOVERY_PORT = 18921;
         private const string RUN_REG_PATH = @"Software\Microsoft\Windows\CurrentVersion\Run";
