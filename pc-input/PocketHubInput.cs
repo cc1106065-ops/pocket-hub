@@ -33,6 +33,18 @@ namespace PocketHubInput
         private const ushort VK_C = 0x43;
         private const ushort VK_V = 0x56;
         private const ushort VK_Z = 0x5A;
+        private const ushort VK_SHIFT = 0x10;
+        private const ushort VK_LWIN = 0x5B;
+        private const ushort VK_DELETE = 0x2E;
+        private const ushort VK_0 = 0x30;
+        private const ushort VK_D = 0x44;
+        private const ushort VK_S = 0x53;
+        private const ushort VK_W = 0x57;
+        private const ushort VK_X = 0x58;
+        private const ushort VK_Y = 0x59;
+        private const ushort VK_F5 = 0x74;
+        private const ushort VK_OEM_PLUS = 0xBB;
+        private const ushort VK_OEM_MINUS = 0xBD;
 
         private const int VK_LBUTTON = 0x01;
         private const int IDC_IBEAM = 32513;
@@ -132,6 +144,44 @@ namespace PocketHubInput
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
+        public static Bitmap CaptureWindowBitmap(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return null;
+            RECT r;
+            int hr = -1;
+            try { hr = DwmGetWindowAttribute(hWnd, 9, out r, Marshal.SizeOf(typeof(RECT))); } catch { }
+            if (hr != 0)
+            {
+                if (!GetWindowRect(hWnd, out r)) return null;
+            }
+            int w = r.right - r.left;
+            int h = r.bottom - r.top;
+            if (w <= 4 || h <= 4) return null;
+            Bitmap bmp = new Bitmap(w, h);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.CopyFromScreen(r.left, r.top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+            }
+            return bmp;
+        }
+
+        public static Bitmap CaptureFullScreenBitmap()
+        {
+            Rectangle bounds = Screen.PrimaryScreen.Bounds;
+            Bitmap bmp = new Bitmap(bounds.Width, bounds.Height);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+            }
+            return bmp;
+        }
 
         [DllImport("user32.dll")]
         public static extern bool IsWindow(IntPtr hWnd);
@@ -374,12 +424,73 @@ namespace PocketHubInput
                 list.Add(MakeVk(VK_V, true));
                 list.Add(MakeVk(VK_CONTROL, true));
             }
-            else if (upper == "SCREENSHOT_WINDOW")
+            else if (upper == "CUT")
             {
-                list.Add(MakeVk(VK_MENU, false));
-                list.Add(MakeVk(VK_SNAPSHOT, false));
-                list.Add(MakeVk(VK_SNAPSHOT, true));
-                list.Add(MakeVk(VK_MENU, true));
+                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_X, false));
+                list.Add(MakeVk(VK_X, true)); list.Add(MakeVk(VK_CONTROL, true));
+            }
+            else if (upper == "REDO")
+            {
+                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_Y, false));
+                list.Add(MakeVk(VK_Y, true)); list.Add(MakeVk(VK_CONTROL, true));
+            }
+            else if (upper == "CTRL_ENTER")
+            {
+                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_RETURN, false));
+                list.Add(MakeVk(VK_RETURN, true)); list.Add(MakeVk(VK_CONTROL, true));
+            }
+            else if (upper == "DELETE")
+            {
+                list.Add(MakeVk(VK_DELETE, false)); list.Add(MakeVk(VK_DELETE, true));
+            }
+            else if (upper == "ZOOM_IN")
+            {
+                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_OEM_PLUS, false));
+                list.Add(MakeVk(VK_OEM_PLUS, true)); list.Add(MakeVk(VK_CONTROL, true));
+            }
+            else if (upper == "ZOOM_OUT")
+            {
+                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_OEM_MINUS, false));
+                list.Add(MakeVk(VK_OEM_MINUS, true)); list.Add(MakeVk(VK_CONTROL, true));
+            }
+            else if (upper == "ZOOM_RESET")
+            {
+                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_0, false));
+                list.Add(MakeVk(VK_0, true)); list.Add(MakeVk(VK_CONTROL, true));
+            }
+            else if (upper == "ALT_TAB")
+            {
+                list.Add(MakeVk(VK_MENU, false)); list.Add(MakeVk(VK_TAB, false));
+                list.Add(MakeVk(VK_TAB, true)); list.Add(MakeVk(VK_MENU, true));
+            }
+            else if (upper == "CTRL_TAB")
+            {
+                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_TAB, false));
+                list.Add(MakeVk(VK_TAB, true)); list.Add(MakeVk(VK_CONTROL, true));
+            }
+            else if (upper == "CLOSE_TAB")
+            {
+                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_W, false));
+                list.Add(MakeVk(VK_W, true)); list.Add(MakeVk(VK_CONTROL, true));
+            }
+            else if (upper == "SAVE")
+            {
+                list.Add(MakeVk(VK_CONTROL, false)); list.Add(MakeVk(VK_S, false));
+                list.Add(MakeVk(VK_S, true)); list.Add(MakeVk(VK_CONTROL, true));
+            }
+            else if (upper == "REFRESH")
+            {
+                list.Add(MakeVk(VK_F5, false)); list.Add(MakeVk(VK_F5, true));
+            }
+            else if (upper == "SHOW_DESKTOP")
+            {
+                list.Add(MakeVk(VK_LWIN, false)); list.Add(MakeVk(VK_D, false));
+                list.Add(MakeVk(VK_D, true)); list.Add(MakeVk(VK_LWIN, true));
+            }
+            else if (upper == "SNIP_TOOL")
+            {
+                list.Add(MakeVk(VK_LWIN, false)); list.Add(MakeVk(VK_SHIFT, false)); list.Add(MakeVk(VK_S, false));
+                list.Add(MakeVk(VK_S, true)); list.Add(MakeVk(VK_SHIFT, true)); list.Add(MakeVk(VK_LWIN, true));
             }
             Dispatch(list);
         }
@@ -387,8 +498,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 5;
-        private const string CURRENT_VERSION_NAME = "1.0.4";
+        private const int CURRENT_VERSION_CODE = 6;
+        private const string CURRENT_VERSION_NAME = "1.0.5";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int UDP_DISCOVERY_PORT = 18921;
         private const string RUN_REG_PATH = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -997,11 +1108,46 @@ namespace PocketHubInput
                             if (syncPaused) continue;
                             string code = obj.ContainsKey("code") ? Convert.ToString(obj["code"]) : "";
                             string upper = code.ToUpperInvariant();
-                            if (upper == "PASTE" || upper == "ENTER" || upper == "BACKSPACE")
+                            if (upper == "SCREENSHOT_WINDOW")
                             {
-                                EnsureLockedFocusBeforeTyping();
+                                IntPtr fg = Win32Input.GetForegroundWindow();
+                                if (fg != IntPtr.Zero && fg != selfHwnd)
+                                {
+                                    SafeUi(delegate
+                                    {
+                                        try
+                                        {
+                                            using (Bitmap bmp = Win32Input.CaptureWindowBitmap(fg))
+                                            {
+                                                if (bmp != null) Clipboard.SetImage(bmp);
+                                            }
+                                        }
+                                        catch { }
+                                    });
+                                }
                             }
-                            Win32Input.SendSpecialKey(code);
+                            else if (upper == "SCREENSHOT_FULL")
+                            {
+                                SafeUi(delegate
+                                {
+                                    try
+                                    {
+                                        using (Bitmap bmp = Win32Input.CaptureFullScreenBitmap())
+                                        {
+                                            if (bmp != null) Clipboard.SetImage(bmp);
+                                        }
+                                    }
+                                    catch { }
+                                });
+                            }
+                            else
+                            {
+                                if (upper == "PASTE" || upper == "ENTER" || upper == "CTRL_ENTER" || upper == "BACKSPACE" || upper == "DELETE")
+                                {
+                                    EnsureLockedFocusBeforeTyping();
+                                }
+                                Win32Input.SendSpecialKey(code);
+                            }
                         }
                         else if (type == "scroll")
                         {
