@@ -1,12 +1,17 @@
 package com.pockethub.remote
 
 import android.content.Context
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -46,8 +51,10 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -73,6 +80,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 internal const val PC_INPUT_PREFS = "pockethub_pc_input_prefs"
@@ -184,6 +192,71 @@ private fun computeRealtimeDiff(oldStr: String, newStr: String): Pair<Int, Strin
     return delCount to insText
 }
 
+private fun triggerPadVibration(context: Context, enabled: Boolean, level: Int, strongBoost: Boolean = false) {
+    if (!enabled) return
+    runCatching {
+        @Suppress("DEPRECATION")
+        val vib = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+        if (!vib.hasVibrator()) return
+        val baseMs = when (level.coerceIn(0, 3)) {
+            0 -> 10L
+            1 -> 20L
+            2 -> 36L
+            else -> 58L
+        }
+        val baseAmp = when (level.coerceIn(0, 3)) {
+            0 -> 75
+            1 -> 140
+            2 -> 205
+            else -> 255
+        }
+        val ms = if (strongBoost) (baseMs + 18L).coerceAtMost(85L) else baseMs
+        val amp = if (strongBoost) (baseAmp + 40).coerceAtMost(255) else baseAmp
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            vib.vibrate(VibrationEffect.createOneShot(ms, amp))
+        } else {
+            @Suppress("DEPRECATION")
+            vib.vibrate(ms)
+        }
+    }
+}
+
+// 重叠安全最近中心命中算法：多按钮边缘微叠时按中心距离裁决（带 6px 迟滞防边界抖动），绝不误触双发
+private fun findNearestHitButton(
+    pos: Offset,
+    buttons: List<PadButtonItem>,
+    padWidthPx: Float,
+    padHeightPx: Float,
+    densityScale: Float,
+    currentId: String? = null
+): PadButtonItem? {
+    var best: PadButtonItem? = null
+    var bestScore = Float.MAX_VALUE
+    for (btn in buttons) {
+        val wPx = btn.widthDp * densityScale
+        val hPx = btn.heightDp * densityScale
+        val availW = (padWidthPx - wPx).coerceAtLeast(1f)
+        val availH = (padHeightPx - hPx).coerceAtLeast(1f)
+        val left = btn.xPct.coerceIn(0f, 1f) * availW
+        val top = btn.yPct.coerceIn(0f, 1f) * availH
+        val right = left + wPx
+        val bottom = top + hPx
+        if (pos.x in left..right && pos.y in top..bottom) {
+            val cx = left + wPx * 0.5f
+            val cy = top + hPx * 0.5f
+            var dist = hypot(pos.x - cx, pos.y - cy)
+            if (currentId != null && btn.id == currentId) {
+                dist = (dist - 6f).coerceAtLeast(0f)
+            }
+            if (dist < bestScore) {
+                bestScore = dist
+                best = btn
+            }
+        }
+    }
+    return best
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun TouchpadSyncView(
@@ -234,6 +307,13 @@ internal fun TouchpadSyncView(
     var naturalScroll by remember { mutableStateOf(prefs.getBoolean("natural_scroll", true)) }
     var autoClearIdle by remember { mutableStateOf(prefs.getBoolean("auto_clear_idle", true)) }
 
+    // 震动开关、震感强度（0轻柔/1清脆/2扎实/3强震）、按钮长按行为与判定时长
+    var vibrateEnabled by remember { mutableStateOf(prefs.getBoolean("pad_vibrate_enabled", true)) }
+    var vibrateLevel by remember { mutableIntStateOf(prefs.getInt("pad_vibrate_level", 1).coerceIn(0, 3)) }
+    var btnLongPressAction by remember { mutableStateOf(prefs.getString("pad_btn_lp_action", "SETTINGS") ?: "SETTINGS") }
+    var btnLongPressMs by remember { mutableIntStateOf(prefs.getInt("pad_btn_lp_ms", 480).coerceIn(300, 800)) }
+    var activeHoverButtonId by remember { mutableStateOf<String?>(null) }
+
     // 弹窗 & 排版模式状态
     var showPadSettings by remember { mutableStateOf(false) }
     var editLayoutMode by remember { mutableStateOf(false) }
@@ -272,10 +352,10 @@ internal fun TouchpadSyncView(
 
     val statusDotColor = if (isConnected) Color(0xFF22C55E) else Color(0xFFEF4444)
 
-    fun fireShortcutCode(code: String, prefix: String = "⚡ 已发") {
+    fun fireShortcutCode(code: String, prefix: String = "⚡ 已发", skipVibe: Boolean = false) {
         if (code == "NONE" || !syncEnabled) return
         val opt = shortcutByCode(code)
-        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        if (!skipVibe) triggerPadVibration(context, vibrateEnabled, vibrateLevel)
         RemoteControlServer.sendKey(opt.code)
         dragHint = if (isConnected) "$prefix → ${opt.shortLabel}" else "⚠ 未连电脑（${opt.shortLabel}）"
         scope.launch {
@@ -580,10 +660,17 @@ internal fun TouchpadSyncView(
                 )
             }
 
-            // 独立悬浮按钮（每个按钮独立位置、独立大小、长按或排版模式随时微调/删改）
+            // 独立悬浮按钮（支持摸到即震、滑到下一个立刻震动、边缘重叠不出错、长按进设置或连发）
+            val curButtonsState by rememberUpdatedState(buttons)
+            val curVibeEnabled by rememberUpdatedState(vibrateEnabled)
+            val curVibeLevel by rememberUpdatedState(vibrateLevel)
+            val curBtnLpAction by rememberUpdatedState(btnLongPressAction)
+            val curBtnLpMs by rememberUpdatedState(btnLongPressMs)
+
             buttons.forEach { btn ->
                 val opt = shortcutByCode(btn.code)
                 val accent = accentForShortcut(btn.code, p)
+                val isHovered = (!editLayoutMode && activeHoverButtonId == btn.id)
                 val btnWPx = with(density) { btn.widthDp.dp.toPx() }
                 val btnHPx = with(density) { btn.heightDp.dp.toPx() }
                 val availW = (padWidthPx - btnWPx).coerceAtLeast(1f)
@@ -601,10 +688,20 @@ internal fun TouchpadSyncView(
                     .width(btn.widthDp.dp)
                     .height(btn.heightDp.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(if (editLayoutMode) p.card.copy(alpha = 0.96f) else p.bg.copy(alpha = 0.86f))
+                    .background(
+                        when {
+                            editLayoutMode -> p.card.copy(alpha = 0.96f)
+                            isHovered -> accent.copy(alpha = 0.28f)
+                            else -> p.bg.copy(alpha = 0.86f)
+                        }
+                    )
                     .border(
-                        width = if (editLayoutMode) 1.6.dp else 1.dp,
-                        color = if (editLayoutMode) p.amber else accent.copy(alpha = 0.65f),
+                        width = if (editLayoutMode || isHovered) 2.dp else 1.dp,
+                        color = when {
+                            editLayoutMode -> p.amber
+                            isHovered -> Color.White
+                            else -> accent.copy(alpha = 0.65f)
+                        },
                         shape = RoundedCornerShape(10.dp)
                     )
 
@@ -629,10 +726,7 @@ internal fun TouchpadSyncView(
                         }
                         .clickable { editingButtonId = btn.id }
                 } else {
-                    baseMod.combinedClickable(
-                        onClick = { fireShortcutCode(btn.code, "⚡ 按钮") },
-                        onLongClick = { editingButtonId = btn.id }
-                    )
+                    baseMod
                 }
 
                 Box(
@@ -643,11 +737,89 @@ internal fun TouchpadSyncView(
                         text = opt.shortLabel,
                         fontSize = if (btn.widthDp < 46 || btn.heightDp < 32) 11.sp else 12.sp,
                         fontWeight = FontWeight.Bold,
-                        color = accent,
+                        color = if (isHovered) Color.White else accent,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+
+            // 统一滑动触感路由层（非排版模式下启用：摸到即震、滑到下一个即震、边缘微叠按最近中心裁决不串台）
+            if (!editLayoutMode) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(padWidthPx, padHeightPx, density.density) {
+                            awaitEachGesture {
+                                val firstDown = awaitFirstDown(requireUnconsumed = false)
+                                val hit0 = findNearestHitButton(
+                                    firstDown.position, curButtonsState, padWidthPx, padHeightPx, density.density
+                                )
+                                // 未落在任何按钮上：不消费事件，完全放行给下方滑板滚动/单击/双击/长按
+                                if (hit0 == null) return@awaitEachGesture
+
+                                firstDown.consume()
+                                var currentBtn: PadButtonItem? = hit0
+                                var longPressFired = false
+                                var lpJob: Job? = null
+
+                                fun armLongPress(btn: PadButtonItem) {
+                                    lpJob?.cancel()
+                                    val act = curBtnLpAction
+                                    if (act == "NONE") return
+                                    lpJob = scope.launch {
+                                        delay(curBtnLpMs.toLong())
+                                        longPressFired = true
+                                        triggerPadVibration(context, curVibeEnabled, curVibeLevel, strongBoost = true)
+                                        if (act == "SETTINGS") {
+                                            activeHoverButtonId = null
+                                            editingButtonId = btn.id
+                                        } else if (act == "REPEAT") {
+                                            while (true) {
+                                                fireShortcutCode(btn.code, "⚡ 连发", skipVibe = true)
+                                                delay(115L)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                activeHoverButtonId = hit0.id
+                                triggerPadVibration(context, curVibeEnabled, curVibeLevel)
+                                armLongPress(hit0)
+
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val active = event.changes.filter { it.pressed }
+                                    if (active.isEmpty()) break
+                                    val p0 = active[0]
+                                    p0.consume()
+                                    if (longPressFired && curBtnLpAction == "SETTINGS") continue
+
+                                    val nextHit = findNearestHitButton(
+                                        p0.position, curButtonsState, padWidthPx, padHeightPx, density.density, currentBtn?.id
+                                    )
+                                    if (nextHit?.id != currentBtn?.id) {
+                                        lpJob?.cancel()
+                                        lpJob = null
+                                        longPressFired = false
+                                        currentBtn = nextHit
+                                        activeHoverButtonId = nextHit?.id
+                                        if (nextHit != null) {
+                                            triggerPadVibration(context, curVibeEnabled, curVibeLevel)
+                                            armLongPress(nextHit)
+                                        }
+                                    }
+                                }
+
+                                lpJob?.cancel()
+                                activeHoverButtonId = null
+                                val finalBtn = currentBtn
+                                if (!longPressFired && finalBtn != null) {
+                                    fireShortcutCode(finalBtn.code, "⚡ 按钮", skipVibe = true)
+                                }
+                            }
+                        }
+                )
             }
         }
     }
@@ -831,6 +1003,88 @@ internal fun TouchpadSyncView(
                             valueRange = 150f..500f,
                             colors = SliderDefaults.colors(thumbColor = p.cyan, activeTrackColor = p.cyan)
                         )
+                    }
+
+                    // 震动反馈与震感强度设置
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("触摸/滑过按钮震动", fontSize = 13.sp, color = p.textMain)
+                        Switch(
+                            checked = vibrateEnabled,
+                            onCheckedChange = { on ->
+                                vibrateEnabled = on
+                                prefs.edit().putBoolean("pad_vibrate_enabled", on).apply()
+                                if (on) triggerPadVibration(context, true, vibrateLevel)
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = p.onAccent, checkedTrackColor = p.cyan)
+                        )
+                    }
+
+                    if (vibrateEnabled) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("震感强度（点击立即试震）", fontSize = 12.sp, color = p.textSub)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(0 to "轻柔", 1 to "清脆", 2 to "扎实", 3 to "强震").forEach { (lvl, lbl) ->
+                                    val sel = vibrateLevel == lvl
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (sel) p.cyan.copy(alpha = 0.22f) else p.cardInner)
+                                            .border(1.dp, if (sel) p.cyan else p.border, RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                vibrateLevel = lvl
+                                                prefs.edit().putInt("pad_vibrate_level", lvl).apply()
+                                                triggerPadVibration(context, true, lvl)
+                                            }
+                                            .padding(vertical = 7.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(lbl, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (sel) p.cyan else p.textMain)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 悬浮按钮长按设置
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("按钮长按设置", fontSize = 12.sp, color = p.textSub)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("SETTINGS" to "长按进设置", "REPEAT" to "长按连发", "NONE" to "关闭长按").forEach { (act, lbl) ->
+                                val sel = btnLongPressAction == act
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (sel) p.green.copy(alpha = 0.2f) else p.cardInner)
+                                        .border(1.dp, if (sel) p.green else p.border, RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            btnLongPressAction = act
+                                            prefs.edit().putString("pad_btn_lp_action", act).apply()
+                                        }
+                                        .padding(vertical = 7.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(lbl, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.green else p.textMain, maxLines = 1)
+                                }
+                            }
+                        }
+                        if (btnLongPressAction != "NONE") {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("按钮长按判定时间", fontSize = 12.sp, color = p.textMain)
+                                Text("${btnLongPressMs} ms", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.green)
+                            }
+                            Slider(
+                                value = btnLongPressMs.toFloat(),
+                                onValueChange = { v ->
+                                    val snapped = ((v / 20f).roundToInt() * 20).coerceIn(300, 800)
+                                    btnLongPressMs = snapped
+                                    prefs.edit().putInt("pad_btn_lp_ms", snapped).apply()
+                                },
+                                valueRange = 300f..800f,
+                                colors = SliderDefaults.colors(thumbColor = p.green, activeTrackColor = p.green)
+                            )
+                        }
                     }
 
                     // 上下滚动速度调节

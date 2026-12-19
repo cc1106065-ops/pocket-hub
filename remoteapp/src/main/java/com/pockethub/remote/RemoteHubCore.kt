@@ -174,7 +174,7 @@ internal object RemoteControlServer {
             }
         }
         if (sendAbs) {
-            broadcastLine("{\"type\":\"mouse_move\",\"mode\":\"abs\",\"nx\":${"%.5f".format(java.util.Locale.US, nx)},\"ny\":${"%.5f".format(java.util.Locale.US, ny)}}")
+            broadcastLine("{\"type\":\"mouse_move\",\"mode\":\"abs\",\"nx\":${String.format(java.util.Locale.US, "%.5f", nx)},\"ny\":${String.format(java.util.Locale.US, "%.5f", ny)}}")
         } else if (dx != 0 || dy != 0) {
             broadcastLine("{\"type\":\"mouse_move\",\"mode\":\"rel\",\"dx\":$dx,\"dy\":$dy}")
         }
@@ -305,7 +305,7 @@ internal object RemoteControlServer {
                 pendingRelDx = 0
                 pendingRelDy = 0
             }
-            broadcastLine("{\"type\":\"mouse_move\",\"mode\":\"abs\",\"nx\":${"%.5f".format(java.util.Locale.US, nx)},\"ny\":${"%.5f".format(java.util.Locale.US, ny)}}")
+            broadcastLine("{\"type\":\"mouse_move\",\"mode\":\"abs\",\"nx\":${String.format(java.util.Locale.US, "%.5f", nx)},\"ny\":${String.format(java.util.Locale.US, "%.5f", ny)}}")
         } else {
             synchronized(moveLock) {
                 hasPendingAbs = true

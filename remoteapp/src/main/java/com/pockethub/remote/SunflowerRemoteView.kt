@@ -3,7 +3,6 @@ package com.pockethub.remote
 import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
-import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -804,7 +803,7 @@ internal fun SunflowerRemoteView(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "实时 RTT：${if (rttMs >= 0) "${rttMs} ms" else "未测到"} · 实时帧率：${fps} fps",
+                        text = "实时 RTT：${if (rttMs >= 0) "${rttMs} ms" else "未测到"} · 实时帧率：${RemoteStreamServer.currentFpsState.intValue} fps",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         color = rttColor
