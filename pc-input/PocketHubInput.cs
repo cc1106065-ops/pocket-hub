@@ -32,6 +32,13 @@ namespace PocketHubInput
         private const ushort VK_V = 0x56;
         private const ushort VK_Z = 0x5A;
 
+        private const int VK_LBUTTON = 0x01;
+        private const int IDC_IBEAM = 32513;
+        private const int SW_RESTORE = 9;
+        private const int CURSOR_SHOWING = 0x00000001;
+
+        private static readonly IntPtr HCursorIBeam = LoadCursor(IntPtr.Zero, IDC_IBEAM);
+
         [StructLayout(LayoutKind.Sequential)]
         private struct INPUT
         {
@@ -79,8 +86,158 @@ namespace PocketHubInput
             public ushort wParamH;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int x;
+            public int y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int left;
+            public int top;
+            public int right;
+            public int bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct CURSORINFO
+        {
+            public int cbSize;
+            public int flags;
+            public IntPtr hCursor;
+            public POINT ptScreenPos;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GUITHREADINFO
+        {
+            public int cbSize;
+            public int flags;
+            public IntPtr hwndActive;
+            public IntPtr hwndFocus;
+            public IntPtr hwndCapture;
+            public IntPtr hwndMenuOwner;
+            public IntPtr hwndMoveSize;
+            public IntPtr hwndCaret;
+            public RECT rcCaret;
+        }
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorInfo(ref CURSORINFO pci);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr LoadCursor(IntPtr hInstance, int lpCursorName);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
+
+        public static bool IsLeftMouseDown()
+        {
+            return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        }
+
+        public static bool IsIBeamCursor()
+        {
+            CURSORINFO ci = new CURSORINFO();
+            ci.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
+            if (!GetCursorInfo(ref ci)) return false;
+            if ((ci.flags & CURSOR_SHOWING) == 0) return false;
+            return ci.hCursor == HCursorIBeam;
+        }
+
+        public static bool WindowHasCaret(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return false;
+            uint pid;
+            uint tid = GetWindowThreadProcessId(hWnd, out pid);
+            if (tid == 0) return false;
+            GUITHREADINFO gti = new GUITHREADINFO();
+            gti.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+            if (!GetGUIThreadInfo(tid, ref gti)) return false;
+            return gti.hwndCaret != IntPtr.Zero;
+        }
+
+        public static string GetWindowTitleShort(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return "";
+            StringBuilder sb = new StringBuilder(256);
+            GetWindowText(hWnd, sb, sb.Capacity);
+            string title = sb.ToString().Trim();
+            if (title.Length > 18) title = title.Substring(0, 18) + "...";
+            return title;
+        }
+
+        public static bool FocusWindow(IntPtr targetHwnd)
+        {
+            if (targetHwnd == IntPtr.Zero || !IsWindow(targetHwnd)) return false;
+            IntPtr fg = GetForegroundWindow();
+            if (fg == targetHwnd) return true;
+            if (IsIconic(targetHwnd))
+            {
+                ShowWindow(targetHwnd, SW_RESTORE);
+            }
+            uint curTid = GetCurrentThreadId();
+            uint pid1;
+            uint fgTid = GetWindowThreadProcessId(fg, out pid1);
+            uint pid2;
+            uint targetTid = GetWindowThreadProcessId(targetHwnd, out pid2);
+            bool a1 = false;
+            bool a2 = false;
+            try
+            {
+                if (fgTid != 0 && fgTid != curTid) a1 = AttachThreadInput(curTid, fgTid, true);
+                if (targetTid != 0 && targetTid != curTid && targetTid != fgTid) a2 = AttachThreadInput(curTid, targetTid, true);
+                BringWindowToTop(targetHwnd);
+                SetForegroundWindow(targetHwnd);
+            }
+            catch { }
+            finally
+            {
+                if (a2) AttachThreadInput(curTid, targetTid, false);
+                if (a1) AttachThreadInput(curTid, fgTid, false);
+            }
+            Thread.Sleep(25);
+            return GetForegroundWindow() == targetHwnd;
+        }
 
         private static INPUT MakeVk(ushort vk, bool keyUp)
         {
@@ -146,7 +303,6 @@ namespace PocketHubInput
             }
             Dispatch(list);
         }
-
 
         public static void SendMouseWheel(int wheelDelta)
         {
@@ -222,8 +378,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 3;
-        private const string CURRENT_VERSION_NAME = "1.0.2";
+        private const int CURRENT_VERSION_CODE = 4;
+        private const string CURRENT_VERSION_NAME = "1.0.3";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int UDP_DISCOVERY_PORT = 18921;
         private const string RUN_REG_PATH = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -235,10 +391,10 @@ namespace PocketHubInput
         private readonly bool startMinimized;
 
         private Label lblStatus;
-        private TextBox txtIp;
-        private Button btnConnect;
+        private Label lblLock;
         private Button btnPause;
         private Button btnUpdate;
+        private CheckBox chkLockInput;
         private CheckBox chkAutoStart;
         private CheckBox chkTopMost;
         private TextBox txtPreview;
@@ -247,9 +403,16 @@ namespace PocketHubInput
         private volatile bool appRunning = true;
         private volatile bool syncPaused = false;
         private volatile bool isConnected = false;
+        private volatile bool lockInputEnabled = true;
         private volatile string targetIp = "";
         private volatile int targetPort = DEFAULT_TCP_PORT;
+        private IntPtr selfHwnd = IntPtr.Zero;
+        private IntPtr lockedHwnd = IntPtr.Zero;
+        private string lockedTitle = "";
+        private readonly object lockTargetSync = new object();
+
         private TcpClient activeTcp;
+        private StreamWriter activeWriter;
         private readonly object tcpLock = new object();
         private bool forceExit = false;
 
@@ -262,7 +425,6 @@ namespace PocketHubInput
             InitUi();
             InitTray();
             LoadConfigAndAutoStart();
-            StartBackgroundWorkers();
 
             if (startMinimized)
             {
@@ -270,6 +432,13 @@ namespace PocketHubInput
                 this.ShowInTaskbar = false;
                 this.Opacity = 0;
             }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            selfHwnd = this.Handle;
+            StartBackgroundWorkers();
         }
 
         protected override void OnShown(EventArgs e)
@@ -286,7 +455,7 @@ namespace PocketHubInput
         private void InitUi()
         {
             this.Text = "极客中枢 · 电脑同步输入 v" + CURRENT_VERSION_NAME;
-            this.Size = new Size(386, 248);
+            this.Size = new Size(392, 286);
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
             this.MaximizeBox = false;
             this.StartPosition = FormStartPosition.CenterScreen;
@@ -296,42 +465,24 @@ namespace PocketHubInput
             this.TopMost = true;
 
             lblStatus = new Label();
-            lblStatus.Text = "正在自动搜索局域网内的极客中枢手机...";
-            lblStatus.Location = new Point(14, 12);
-            lblStatus.Size = new Size(356, 24);
+            lblStatus.Text = "○ 正在自动直连手机...";
+            lblStatus.Location = new Point(14, 10);
+            lblStatus.Size = new Size(350, 22);
             lblStatus.ForeColor = Color.FromArgb(251, 191, 36);
             lblStatus.Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
             this.Controls.Add(lblStatus);
 
-            Label lblIpTitle = new Label();
-            lblIpTitle.Text = "手机 IP:";
-            lblIpTitle.Visible = false; lblIpTitle.Location = new Point(14, 46);
-            lblIpTitle.Size = new Size(58, 24);
-            lblIpTitle.ForeColor = Color.FromArgb(148, 163, 184);
-            this.Controls.Add(lblIpTitle);
-
-            txtIp = new TextBox();
-            txtIp.Visible = false; txtIp.Location = new Point(74, 43);
-            txtIp.Size = new Size(192, 26);
-            txtIp.BackColor = Color.FromArgb(30, 41, 59);
-            txtIp.ForeColor = Color.White;
-            txtIp.BorderStyle = BorderStyle.FixedSingle;
-            this.Controls.Add(txtIp);
-
-            btnConnect = new Button();
-            btnConnect.Text = "连接 / 重连";
-            btnConnect.Visible = false; btnConnect.Location = new Point(274, 42);
-            btnConnect.Size = new Size(96, 28);
-            btnConnect.FlatStyle = FlatStyle.Flat;
-            btnConnect.BackColor = Color.FromArgb(2, 132, 199);
-            btnConnect.ForeColor = Color.White;
-            btnConnect.FlatAppearance.BorderSize = 0;
-            btnConnect.Click += delegate { ManualConnect(); };
-            this.Controls.Add(btnConnect);
+            lblLock = new Label();
+            lblLock.Text = "输入锁定：等待开始输入自动锁定目标窗口";
+            lblLock.Location = new Point(14, 34);
+            lblLock.Size = new Size(350, 20);
+            lblLock.ForeColor = Color.FromArgb(56, 189, 248);
+            lblLock.Font = new Font("Microsoft YaHei UI", 8.8f);
+            this.Controls.Add(lblLock);
 
             btnPause = new Button();
             btnPause.Text = "接收中（点此暂停）";
-            btnPause.Location = new Point(14, 44);
+            btnPause.Location = new Point(14, 60);
             btnPause.Size = new Size(172, 30);
             btnPause.FlatStyle = FlatStyle.Flat;
             btnPause.BackColor = Color.FromArgb(5, 150, 105);
@@ -342,7 +493,7 @@ namespace PocketHubInput
 
             btnUpdate = new Button();
             btnUpdate.Text = "检查新版本";
-            btnUpdate.Location = new Point(192, 44);
+            btnUpdate.Location = new Point(196, 60);
             btnUpdate.Size = new Size(166, 30);
             btnUpdate.FlatStyle = FlatStyle.Flat;
             btnUpdate.BackColor = Color.FromArgb(51, 65, 85);
@@ -351,9 +502,29 @@ namespace PocketHubInput
             btnUpdate.Click += delegate { CheckUpdateAsync(true); };
             this.Controls.Add(btnUpdate);
 
+            chkLockInput = new CheckBox();
+            chkLockInput.Text = "锁定输入窗口（仅点击新输入栏时切换）";
+            chkLockInput.Location = new Point(14, 98);
+            chkLockInput.Size = new Size(350, 24);
+            chkLockInput.Checked = true;
+            chkLockInput.ForeColor = Color.FromArgb(226, 232, 240);
+            chkLockInput.CheckedChanged += delegate
+            {
+                lockInputEnabled = chkLockInput.Checked;
+                if (!lockInputEnabled)
+                {
+                    ClearLockTarget();
+                }
+                else
+                {
+                    UpdateLockUiAndNotify();
+                }
+            };
+            this.Controls.Add(chkLockInput);
+
             chkAutoStart = new CheckBox();
             chkAutoStart.Text = "开机默认后台自启动";
-            chkAutoStart.Location = new Point(14, 82);
+            chkAutoStart.Location = new Point(14, 124);
             chkAutoStart.Size = new Size(180, 24);
             chkAutoStart.ForeColor = Color.FromArgb(226, 232, 240);
             chkAutoStart.CheckedChanged += delegate { ApplyAutoStartRegistry(chkAutoStart.Checked); };
@@ -361,7 +532,7 @@ namespace PocketHubInput
 
             chkTopMost = new CheckBox();
             chkTopMost.Text = "窗口置顶";
-            chkTopMost.Location = new Point(206, 82);
+            chkTopMost.Location = new Point(210, 124);
             chkTopMost.Size = new Size(120, 24);
             chkTopMost.Checked = true;
             chkTopMost.ForeColor = Color.FromArgb(226, 232, 240);
@@ -369,15 +540,15 @@ namespace PocketHubInput
             this.Controls.Add(chkTopMost);
 
             txtPreview = new TextBox();
-            txtPreview.Location = new Point(14, 112);
-            txtPreview.Size = new Size(344, 88);
+            txtPreview.Location = new Point(14, 154);
+            txtPreview.Size = new Size(348, 84);
             txtPreview.Multiline = true;
             txtPreview.ReadOnly = true;
             txtPreview.ScrollBars = ScrollBars.Vertical;
             txtPreview.BackColor = Color.FromArgb(30, 41, 59);
             txtPreview.ForeColor = Color.FromArgb(203, 213, 225);
             txtPreview.BorderStyle = BorderStyle.FixedSingle;
-            txtPreview.Text = "提示：鼠标点在电脑任意输入框（微信/浏览器/文档），手机打开「极客中枢 -> 电脑实时同步输入」，直接打字或用语音麦克风即可零延迟同步上屏。";
+            txtPreview.Text = "提示：手机开始输入即自动锁定当前输入窗口，点别的窗口看内容也不会误输；当你用鼠标点进另一个输入栏（I型光标）时自动切换目标。";
             this.Controls.Add(txtPreview);
         }
 
@@ -386,6 +557,7 @@ namespace PocketHubInput
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("显示窗口", null, delegate { ShowFromTray(); });
             menu.Items.Add("暂停 / 恢复同步", null, delegate { TogglePause(); });
+            menu.Items.Add("清除当前窗口锁定", null, delegate { ClearLockTarget(); });
             menu.Items.Add("检查更新", null, delegate { CheckUpdateAsync(true); });
             menu.Items.Add("退出程序", null, delegate { ExitApp(); });
 
@@ -444,6 +616,108 @@ namespace PocketHubInput
             }
         }
 
+        private void SetLockTarget(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero || hWnd == selfHwnd || !Win32Input.IsWindow(hWnd)) return;
+            string title = Win32Input.GetWindowTitleShort(hWnd);
+            if (string.IsNullOrEmpty(title)) title = "目标窗口";
+            bool changed = false;
+            lock (lockTargetSync)
+            {
+                if (lockedHwnd != hWnd || lockedTitle != title)
+                {
+                    lockedHwnd = hWnd;
+                    lockedTitle = title;
+                    changed = true;
+                }
+            }
+            if (changed)
+            {
+                UpdateLockUiAndNotify();
+            }
+        }
+
+        private void ClearLockTarget()
+        {
+            lock (lockTargetSync)
+            {
+                lockedHwnd = IntPtr.Zero;
+                lockedTitle = "";
+            }
+            UpdateLockUiAndNotify();
+        }
+
+        private void UpdateLockUiAndNotify()
+        {
+            bool enabled = lockInputEnabled;
+            string title;
+            IntPtr hwnd;
+            lock (lockTargetSync)
+            {
+                hwnd = lockedHwnd;
+                title = lockedTitle;
+            }
+            string uiText;
+            if (!enabled)
+            {
+                uiText = "输入锁定：已关闭（跟随当前窗口）";
+            }
+            else if (hwnd != IntPtr.Zero && Win32Input.IsWindow(hwnd))
+            {
+                uiText = "已锁定输入窗口：" + title;
+            }
+            else
+            {
+                uiText = "输入锁定：等待开始输入自动锁定目标窗口";
+            }
+            SafeUi(delegate { lblLock.Text = uiText; });
+            SendLockStateToPhone(enabled, (hwnd != IntPtr.Zero && Win32Input.IsWindow(hwnd)) ? title : "");
+        }
+
+        private void SendLockStateToPhone(bool enabled, string title)
+        {
+            try
+            {
+                JavaScriptSerializer json = new JavaScriptSerializer();
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["type"] = "lock_state";
+                payload["enabled"] = enabled;
+                payload["title"] = title ?? "";
+                string line = json.Serialize(payload);
+                lock (tcpLock)
+                {
+                    if (activeWriter != null)
+                    {
+                        activeWriter.WriteLine(line);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void EnsureLockedFocusBeforeTyping()
+        {
+            if (!lockInputEnabled) return;
+            IntPtr target;
+            lock (lockTargetSync)
+            {
+                target = lockedHwnd;
+            }
+            if (target == IntPtr.Zero || !Win32Input.IsWindow(target))
+            {
+                IntPtr fg = Win32Input.GetForegroundWindow();
+                if (fg != IntPtr.Zero && fg != selfHwnd)
+                {
+                    SetLockTarget(fg);
+                    target = fg;
+                }
+            }
+            if (target != IntPtr.Zero && Win32Input.IsWindow(target))
+            {
+                Win32Input.FocusWindow(target);
+            }
+        }
+
         private void LoadConfigAndAutoStart()
         {
             bool firstRun = !File.Exists(configPath);
@@ -455,7 +729,6 @@ namespace PocketHubInput
                     if (!string.IsNullOrEmpty(savedIp))
                     {
                         targetIp = savedIp;
-                        txtIp.Text = savedIp;
                     }
                 }
                 catch { }
@@ -511,37 +784,11 @@ namespace PocketHubInput
             try { File.WriteAllText(configPath, ip, Encoding.UTF8); } catch { }
         }
 
-        private void ManualConnect()
-        {
-            string raw = txtIp.Text.Trim();
-            if (string.IsNullOrEmpty(raw))
-            {
-                UpdateStatus("请输入手机 IP，或确保手机在同一 Wi-Fi 下自动发现", Color.FromArgb(251, 191, 36));
-                return;
-            }
-            string ip = raw;
-            int port = DEFAULT_TCP_PORT;
-            int colon = raw.IndexOf(':');
-            if (colon > 0)
-            {
-                ip = raw.Substring(0, colon).Trim();
-                int parsedPort;
-                if (int.TryParse(raw.Substring(colon + 1).Trim(), out parsedPort))
-                {
-                    port = parsedPort;
-                }
-            }
-            targetIp = ip;
-            targetPort = port;
-            SaveIpConfig(ip);
-            CloseActiveTcp();
-            UpdateStatus("正在连接 " + ip + ":" + port + "...", Color.FromArgb(56, 189, 248));
-        }
-
         private void CloseActiveTcp()
         {
             lock (tcpLock)
             {
+                activeWriter = null;
                 if (activeTcp != null)
                 {
                     try { activeTcp.Close(); } catch { }
@@ -550,8 +797,12 @@ namespace PocketHubInput
             }
         }
 
+        private bool workersStarted = false;
         private void StartBackgroundWorkers()
         {
+            if (workersStarted) return;
+            workersStarted = true;
+
             Thread udpThread = new Thread(UdpDiscoveryWorker);
             udpThread.IsBackground = true;
             udpThread.Start();
@@ -560,6 +811,10 @@ namespace PocketHubInput
             tcpThread.IsBackground = true;
             tcpThread.Start();
 
+            Thread clickMonitor = new Thread(InputBarClickMonitorWorker);
+            clickMonitor.IsBackground = true;
+            clickMonitor.Start();
+
             Thread updateThread = new Thread(new ThreadStart(delegate
             {
                 Thread.Sleep(5000);
@@ -567,6 +822,36 @@ namespace PocketHubInput
             }));
             updateThread.IsBackground = true;
             updateThread.Start();
+        }
+
+        // 监听鼠标左键点击：只有点进“输入栏”（I型光标或存在输入 Caret）时才自动切换锁定窗口；点别的界面看内容绝不切换
+        private void InputBarClickMonitorWorker()
+        {
+            bool wasDown = false;
+            while (appRunning)
+            {
+                try
+                {
+                    bool down = Win32Input.IsLeftMouseDown();
+                    if (down && !wasDown && lockInputEnabled)
+                    {
+                        bool ibeamAtClick = Win32Input.IsIBeamCursor();
+                        Thread.Sleep(70);
+                        IntPtr fg = Win32Input.GetForegroundWindow();
+                        if (fg != IntPtr.Zero && fg != selfHwnd)
+                        {
+                            bool hasCaret = Win32Input.WindowHasCaret(fg);
+                            if (ibeamAtClick || hasCaret)
+                            {
+                                SetLockTarget(fg);
+                            }
+                        }
+                    }
+                    wasDown = down;
+                }
+                catch { }
+                Thread.Sleep(35);
+            }
         }
 
         private void UdpDiscoveryWorker()
@@ -618,11 +903,7 @@ namespace PocketHubInput
                                 bool changed = (targetIp != foundIp || targetPort != foundPort);
                                 targetIp = foundIp;
                                 targetPort = foundPort;
-                                if (changed)
-                                {
-                                    SaveIpConfig(foundIp);
-                                    SafeUi(delegate { txtIp.Text = foundIp; });
-                                }
+                                if (changed) SaveIpConfig(foundIp);
                             }
                         }
                     }
@@ -659,15 +940,20 @@ namespace PocketHubInput
                     client.EndConnect(ar);
                     client.NoDelay = true;
 
-                    lock (tcpLock) { activeTcp = client; }
-                    isConnected = true;
-                    UpdateStatus("● 已直连手机 · 超低延迟同步中", Color.FromArgb(52, 211, 153));
-
                     NetworkStream stream = client.GetStream();
                     stream.ReadTimeout = 12000;
                     StreamReader reader = new StreamReader(stream, Encoding.UTF8);
                     StreamWriter writer = new StreamWriter(stream, new UTF8Encoding(false));
                     writer.AutoFlush = true;
+
+                    lock (tcpLock)
+                    {
+                        activeTcp = client;
+                        activeWriter = writer;
+                    }
+                    isConnected = true;
+                    UpdateStatus("● 已直连手机 · 超低延迟同步中", Color.FromArgb(52, 211, 153));
+                    UpdateLockUiAndNotify();
 
                     while (appRunning && client.Connected)
                     {
@@ -683,13 +969,14 @@ namespace PocketHubInput
                         string type = Convert.ToString(obj["type"]);
                         if (type == "ping")
                         {
-                            try { writer.WriteLine("{\"type\":\"pong\"}"); } catch { break; }
+                            try { lock (tcpLock) { if (activeWriter != null) activeWriter.WriteLine("{\"type\":\"pong\"}"); } } catch { break; }
                         }
                         else if (type == "diff")
                         {
                             if (syncPaused) continue;
                             int del = obj.ContainsKey("del") ? Convert.ToInt32(obj["del"]) : 0;
                             string ins = obj.ContainsKey("ins") ? Convert.ToString(obj["ins"]) : "";
+                            EnsureLockedFocusBeforeTyping();
                             Win32Input.ApplyDiff(del, ins);
                             if (!string.IsNullOrEmpty(ins))
                             {
@@ -700,6 +987,11 @@ namespace PocketHubInput
                         {
                             if (syncPaused) continue;
                             string code = obj.ContainsKey("code") ? Convert.ToString(obj["code"]) : "";
+                            string upper = code.ToUpperInvariant();
+                            if (upper == "PASTE" || upper == "ENTER" || upper == "BACKSPACE")
+                            {
+                                EnsureLockedFocusBeforeTyping();
+                            }
                             Win32Input.SendSpecialKey(code);
                         }
                         else if (type == "scroll")
@@ -708,12 +1000,24 @@ namespace PocketHubInput
                             int dy = obj.ContainsKey("dy") ? Convert.ToInt32(obj["dy"]) : 0;
                             Win32Input.SendMouseWheel(dy);
                         }
+                        else if (type == "lock_cmd")
+                        {
+                            string action = obj.ContainsKey("action") ? Convert.ToString(obj["action"]) : "";
+                            if (action == "toggle")
+                            {
+                                lockInputEnabled = !lockInputEnabled;
+                                SafeUi(delegate { chkLockInput.Checked = lockInputEnabled; });
+                                if (!lockInputEnabled) ClearLockTarget();
+                                else UpdateLockUiAndNotify();
+                            }
+                            else if (action == "clear")
+                            {
+                                ClearLockTarget();
+                            }
+                        }
                     }
                 }
-                catch
-                {
-                    // Auto reconnect silently
-                }
+                catch { }
                 finally
                 {
                     isConnected = false;

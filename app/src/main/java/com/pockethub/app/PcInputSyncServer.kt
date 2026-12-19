@@ -29,6 +29,14 @@ object PcInputSyncServer {
     var lastStatusNote: String = "等待电脑端连接"
         private set
 
+    @Volatile
+    var pcLockEnabled: Boolean = true
+        private set
+
+    @Volatile
+    var pcLockedTitle: String = ""
+        private set
+
     private class ClientSession(
         val socket: Socket,
         val remoteIp: String,
@@ -120,6 +128,13 @@ object PcInputSyncServer {
                         val line = reader.readLine() ?: break
                         if (line.contains("ping")) {
                             sendRawToSession(session, "{\"type\":\"pong\"}")
+                        } else if (line.contains("lock_state")) {
+                            runCatching {
+                                val obj = JSONObject(line)
+                                pcLockEnabled = obj.optBoolean("enabled", true)
+                                pcLockedTitle = obj.optString("title", "")
+                                notifyStatus()
+                            }
                         }
                     }
                 }
@@ -166,6 +181,15 @@ object PcInputSyncServer {
         val payload = JSONObject().apply {
             put("type", "key")
             put("code", keyCode)
+        }.toString()
+        broadcastLine(payload)
+    }
+
+    fun sendLockCmd(action: String) {
+        if (clients.isEmpty()) return
+        val payload = JSONObject().apply {
+            put("type", "lock_cmd")
+            put("action", action)
         }.toString()
         broadcastLine(payload)
     }

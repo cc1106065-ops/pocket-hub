@@ -122,6 +122,8 @@ internal fun PcInputSyncScreen(
 
     val connectedClients = remember(statusTick) { PcInputSyncServer.connectedClients() }
     val isConnected = connectedClients.isNotEmpty()
+    val lockEnabled = remember(statusTick) { PcInputSyncServer.pcLockEnabled }
+    val lockedTitle = remember(statusTick) { PcInputSyncServer.pcLockedTitle }
 
     Column(
         modifier = Modifier
@@ -162,7 +164,12 @@ internal fun PcInputSyncScreen(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (isConnected) "● 已直连电脑" else "○ 正在自动直连电脑...",
+                    text = when {
+                        !isConnected -> "○ 正在自动直连电脑..."
+                        !lockEnabled -> "● 已直连 · 自由跟随光标"
+                        lockedTitle.isNotEmpty() -> "🔒 已锁: $lockedTitle"
+                        else -> "🔒 已直连 · 输入自动锁窗"
+                    },
                     fontSize = 11.sp,
                     color = if (isConnected) p.green else p.amber,
                     maxLines = 1,
@@ -437,6 +444,26 @@ internal fun PcInputSyncScreen(
                             Text("慢速精细 0.4x", fontSize = 11.sp, color = p.textSub)
                             Text("极速翻页 5.0x", fontSize = 11.sp, color = p.textSub)
                         }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("锁定电脑输入窗口", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                            Text(
+                                text = if (lockEnabled) "看别的界面不误输，点新输入栏自动切换" else "关闭：跟随当前点击的任意窗口",
+                                fontSize = 11.sp,
+                                color = p.textSub
+                            )
+                        }
+                        Switch(
+                            checked = lockEnabled,
+                            onCheckedChange = { PcInputSyncServer.sendLockCmd("toggle") },
+                            colors = SwitchDefaults.colors(checkedThumbColor = p.onAccent, checkedTrackColor = p.cyan)
+                        )
                     }
 
                     Row(
