@@ -107,7 +107,6 @@ object PcInputSyncServer {
             lastStatusNote = "已连接电脑 ($ip)"
             notifyStatus()
 
-            // Send hello immediately
             sendRawToSession(session, JSONObject().apply {
                 put("type", "hello")
                 put("device", android.os.Build.MODEL ?: "Android")
@@ -171,6 +170,15 @@ object PcInputSyncServer {
         broadcastLine(payload)
     }
 
+    fun sendScroll(wheelDelta: Int) {
+        if (wheelDelta == 0 || clients.isEmpty()) return
+        val payload = JSONObject().apply {
+            put("type", "scroll")
+            put("dy", wheelDelta)
+        }.toString()
+        broadcastLine(payload)
+    }
+
     private fun broadcastLine(jsonLine: String) {
         val snapshot = clients.toList()
         if (snapshot.isEmpty()) return
@@ -205,7 +213,6 @@ object PcInputSyncServer {
             udpSocket = ds
             val buf = ByteArray(256)
             while (running.get()) {
-                // 1. Reply to PC discovery probes
                 runCatching {
                     val pkt = DatagramPacket(buf, buf.size)
                     ds.receive(pkt)
@@ -216,7 +223,6 @@ object PcInputSyncServer {
                         ds.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port))
                     }
                 }
-                // 2. Also send a periodic LAN broadcast beacon so PC finds us immediately
                 runCatching {
                     val ip = NetworkUtils.getLocalIpAddress()
                     if (ip != "127.0.0.1") {

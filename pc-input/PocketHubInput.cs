@@ -16,7 +16,9 @@ namespace PocketHubInput
 {
     internal static class Win32Input
     {
+        private const uint INPUT_MOUSE = 0;
         private const uint INPUT_KEYBOARD = 1;
+        private const uint MOUSEEVENTF_WHEEL = 0x0800;
         private const uint KEYEVENTF_KEYUP = 0x0002;
         private const uint KEYEVENTF_UNICODE = 0x0004;
 
@@ -145,6 +147,22 @@ namespace PocketHubInput
             Dispatch(list);
         }
 
+
+        public static void SendMouseWheel(int wheelDelta)
+        {
+            if (wheelDelta == 0) return;
+            INPUT inp = new INPUT();
+            inp.type = INPUT_MOUSE;
+            inp.u.mi.dx = 0;
+            inp.u.mi.dy = 0;
+            inp.u.mi.mouseData = unchecked((uint)wheelDelta);
+            inp.u.mi.dwFlags = MOUSEEVENTF_WHEEL;
+            inp.u.mi.time = 0;
+            inp.u.mi.dwExtraInfo = IntPtr.Zero;
+            INPUT[] arr = new INPUT[] { inp };
+            SendInput(1, arr, Marshal.SizeOf(typeof(INPUT)));
+        }
+
         public static void SendSpecialKey(string code)
         {
             if (string.IsNullOrEmpty(code)) return;
@@ -204,8 +222,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 2;
-        private const string CURRENT_VERSION_NAME = "1.0.1";
+        private const int CURRENT_VERSION_CODE = 3;
+        private const string CURRENT_VERSION_NAME = "1.0.2";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int UDP_DISCOVERY_PORT = 18921;
         private const string RUN_REG_PATH = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -683,6 +701,12 @@ namespace PocketHubInput
                             if (syncPaused) continue;
                             string code = obj.ContainsKey("code") ? Convert.ToString(obj["code"]) : "";
                             Win32Input.SendSpecialKey(code);
+                        }
+                        else if (type == "scroll")
+                        {
+                            if (syncPaused) continue;
+                            int dy = obj.ContainsKey("dy") ? Convert.ToInt32(obj["dy"]) : 0;
+                            Win32Input.SendMouseWheel(dy);
                         }
                     }
                 }
