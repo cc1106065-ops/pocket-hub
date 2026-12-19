@@ -359,6 +359,11 @@ private fun PocketHubRoot(cfg: HubConfig, tick: Int, p: HubPalette) {
             clips = clips,
             onBack = { currentScreen = 0 }
         )
+        5 -> PcInputSyncScreen(
+            p = p,
+            lanIp = lanIp,
+            onBack = { currentScreen = 0 }
+        )
 
     }
 
@@ -477,6 +482,30 @@ private fun HomeSelectorScreen(
                     color = p.cyan
                 )
             }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(p.card)
+                .border(1.8.dp, p.green.copy(alpha = 0.85f), RoundedCornerShape(14.dp))
+                .clickable { onEnterMode(5) }
+                .padding(14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("⌨ 电脑实时同步输入", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.green)
+                Text(
+                    text = "手机输入法/语音麦克风直输电脑光标 · 零确认超低延迟自动直连",
+                    fontSize = 12.sp,
+                    color = p.textSub,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text("进入 →", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.green)
         }
 
         Row(

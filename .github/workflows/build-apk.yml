@@ -1,4 +1,4 @@
-name: Build PocketHub, MonitorApp & DirectPrint APKs
+name: Build PocketHub, MonitorApp, DirectPrint & PC Input
 
 on:
   push:
@@ -37,6 +37,8 @@ jobs:
           CAM_NAME=$(grep -E 'versionName\s*=' camapp/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           PRINT_CODE=$(grep -E 'versionCode\s*=' printapp/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
           PRINT_NAME=$(grep -E 'versionName\s*=' printapp/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          PC_CODE=$(grep -E 'CURRENT_VERSION_CODE\s*=' pc-input/PocketHubInput.cs | head -n 1 | grep -oE '[0-9]+' || echo 1)
+          PC_NAME=$(grep -E 'CURRENT_VERSION_NAME\s*=' pc-input/PocketHubInput.cs | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || echo "1.0.0")
           cp app/build/outputs/apk/debug/app-debug.apk PocketHub.apk
           cp camapp/build/outputs/apk/debug/camapp-debug.apk MonitorApp.apk
           cp printapp/build/outputs/apk/debug/printapp-debug.apk DirectPrint.apk
@@ -51,7 +53,10 @@ jobs:
             "printVersionCode": ${PRINT_CODE},
             "printVersionName": "${PRINT_NAME}",
             "printApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/DirectPrint.apk",
-            "notes": "极客中枢 v${VER_NAME} + 监控软件 v${CAM_NAME} + 极速直打 v${PRINT_NAME}"
+            "pcInputVersionCode": ${PC_CODE},
+            "pcInputVersionName": "${PC_NAME}",
+            "pcInputExeUrl": "https://github.com/${{ github.repository }}/releases/latest/download/PocketHubInput.exe",
+            "notes": "极客中枢 v${VER_NAME} + 监控软件 v${CAM_NAME} + 极速直打 v${PRINT_NAME} + 电脑同步输入 v${PC_NAME}"
           }
           EOF
           cat version.json
@@ -70,10 +75,38 @@ jobs:
         with:
           tag_name: latest
           name: PocketHub Latest
-          body: "极客中枢 PocketHub + 独立监控软件 + 极速直打（Canon iP2780 USB 直打）自动构建最新版本。"
+          body: "极客中枢 PocketHub + 独立监控软件 + 极速直打 + Windows 电脑实时同步输入（PocketHubInput.exe）自动构建最新版本。"
           make_latest: true
           files: |
             PocketHub.apk
             MonitorApp.apk
             DirectPrint.apk
             version.json
+
+  build-pc-input:
+    runs-on: windows-latest
+    needs: build
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Compile PocketHubInput.exe (.NET 4.x Native WinForms)
+        shell: cmd
+        run: |
+          C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ /utf8output /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /out:PocketHubInput.exe pc-input\PocketHubInput.cs
+          dir PocketHubInput.exe
+
+      - name: Upload PC EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketHubInput-Windows-EXE
+          path: PocketHubInput.exe
+
+      - name: Attach PocketHubInput.exe to Latest Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: PocketHub Latest
+          make_latest: true
+          files: |
+            PocketHubInput.exe

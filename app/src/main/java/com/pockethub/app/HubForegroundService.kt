@@ -37,6 +37,7 @@ class HubForegroundService : Service() {
         apiServer = ApiRelayServer(applicationContext)
         fileServer = FileHubServer(applicationContext)
         glueEngine = GlueAutomationEngine(applicationContext)
+        PcInputSyncServer.start()
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PocketHub::KeepAlive").apply {
@@ -98,6 +99,7 @@ class HubForegroundService : Service() {
         if (cfg.apiEnabled) apiServer?.start(cfg.apiPort) else apiServer?.stop()
         if (cfg.fileEnabled) fileServer?.start(cfg.filePort) else fileServer?.stop()
         if (cfg.glueEnabled) glueEngine?.start() else glueEngine?.stop()
+        PcInputSyncServer.stop()
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIF_ID, buildNotification())

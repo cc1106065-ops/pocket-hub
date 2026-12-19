@@ -23,12 +23,14 @@ object NetworkUtils {
             var fallback: String? = null
             while (interfaces.hasMoreElements()) {
                 val intf = interfaces.nextElement()
-                if (!intf.isUp || intf.isLoopback) continue
+                val lname = intf.name.lowercase()
+                if (!intf.isUp || intf.isLoopback || lname.startsWith("tun") || lname.startsWith("ppp") || lname.startsWith("wg")) continue
                 val addrs = intf.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
                     if (!addr.isLoopbackAddress && addr is Inet4Address) {
                         val ip = addr.hostAddress ?: continue
+                        if (ip.startsWith("172.19.")) continue
                         if (intf.name.startsWith("wlan") || ip.startsWith("192.168.")) {
                             return ip
                         }
