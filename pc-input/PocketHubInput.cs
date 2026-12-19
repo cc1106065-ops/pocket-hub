@@ -154,10 +154,12 @@ namespace PocketHubInput
         public static Bitmap CaptureWindowBitmap(IntPtr hWnd)
         {
             if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return null;
-            RECT r;
+            RECT r = new RECT();
             int hr = -1;
             try { hr = DwmGetWindowAttribute(hWnd, 9, out r, Marshal.SizeOf(typeof(RECT))); } catch { }
-            if (hr != 0)
+            Rectangle screenBounds = Screen.PrimaryScreen.Bounds;
+            if (hr != 0 || (r.right - r.left) <= 4 || (r.bottom - r.top) <= 4 ||
+                r.right > screenBounds.Right + 64 || r.bottom > screenBounds.Bottom + 64)
             {
                 if (!GetWindowRect(hWnd, out r)) return null;
             }
@@ -498,8 +500,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 6;
-        private const string CURRENT_VERSION_NAME = "1.0.5";
+        private const int CURRENT_VERSION_CODE = 7;
+        private const string CURRENT_VERSION_NAME = "1.0.6";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int UDP_DISCOVERY_PORT = 18921;
         private const string RUN_REG_PATH = @"Software\Microsoft\Windows\CurrentVersion\Run";

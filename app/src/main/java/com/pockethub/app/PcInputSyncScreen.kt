@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,6 +42,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,7 +61,9 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -74,6 +78,7 @@ internal data class PcShortcutOption(
 )
 
 private val ALL_PC_SHORTCUTS = listOf(
+    PcShortcutOption("NONE", "关闭", "不触发任何操作（关闭）", "常用编辑"),
     PcShortcutOption("COPY", "复制", "复制 (Ctrl+C)", "常用编辑"),
     PcShortcutOption("PASTE", "粘贴", "粘贴 (Ctrl+V)", "常用编辑"),
     PcShortcutOption("SELECT_ALL", "全选", "全选 (Ctrl+A)", "常用编辑"),
@@ -101,16 +106,16 @@ private val ALL_PC_SHORTCUTS = listOf(
 )
 
 private val DEFAULT_SLOT_CODES = listOf(
-    "ZOOM_OUT",          // 0: 顶部左 (缩小 -)
-    "ZOOM_IN",           // 1: 顶部右 (放大 +)
-    "COPY",              // 2: 中行左 (复制)
-    "PASTE",             // 3: 中行右 (粘贴)
-    "SELECT_ALL",        // 4: 底行左 (全选)
-    "SCREENSHOT_WINDOW"  // 5: 底行右 (截窗复制)
+    "ZOOM_OUT",
+    "ZOOM_IN",
+    "COPY",
+    "PASTE",
+    "SELECT_ALL",
+    "SCREENSHOT_WINDOW"
 )
 
 private fun shortcutByCode(code: String): PcShortcutOption {
-    return ALL_PC_SHORTCUTS.firstOrNull { it.code == code } ?: ALL_PC_SHORTCUTS.first()
+    return ALL_PC_SHORTCUTS.firstOrNull { it.code == code } ?: ALL_PC_SHORTCUTS[1]
 }
 
 private fun computeRealtimeDiff(oldStr: String, newStr: String): Pair<Int, String> {
@@ -139,6 +144,7 @@ internal fun PcInputSyncScreen(
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
     val focusRequester = remember { FocusRequester() }
+    val scope = rememberCoroutineScope()
 
     var statusTick by remember { mutableIntStateOf(0) }
     var textValue by remember { mutableStateOf(TextFieldValue("")) }
@@ -146,7 +152,7 @@ internal fun PcInputSyncScreen(
     var imeOpen by remember { mutableStateOf(false) }
     var lastInputAtMs by remember { mutableLongStateOf(0L) }
 
-    // 6 个可长按自由替换的槽位（0/1=缩放行，2/3=复制粘贴行，4/5=全选截窗行）
+    // 6 个左侧自定义按钮槽位
     var slotCodes by remember {
         mutableStateOf(
             DEFAULT_SLOT_CODES.mapIndexed { idx, def ->
@@ -154,15 +160,26 @@ internal fun PcInputSyncScreen(
             }
         )
     }
-    var editingSlotIdx by remember { mutableIntStateOf(-1) }
 
-    val syncEnabled = remember { prefs.getBoolean("sync_enabled", true) }
-    val scrollSpeed = remember { prefs.getFloat("scroll_speed", 1.6f).coerceIn(0.4f, 5.0f) }
-    val naturalScroll = remember { prefs.getBoolean("natural_scroll", true) }
-    val autoClearIdle = remember { prefs.getBoolean("auto_clear_idle", true) }
+    // 触控板单击 / 双击 / 长按快捷键 & 双击判定时间（150ms ~ 500ms，默认 260ms）
+    var singleTapCode by remember { mutableStateOf(prefs.getString("pad_single_tap", "COPY") ?: "COPY") }
+    var doubleTapCode by remember { mutableStateOf(prefs.getString("pad_double_tap", "PASTE") ?: "PASTE") }
+    var longPressCode by remember { mutableStateOf(prefs.getString("pad_long_press", "SELECT_ALL") ?: "SELECT_ALL") }
+    var doubleTapMs by remember { mutableIntStateOf(prefs.getInt("pad_double_tap_ms", 260).coerceIn(150, 500)) }
 
+    // 实时生效的触控与同步参数
+    var syncEnabled by remember { mutableStateOf(prefs.getBoolean("sync_enabled", true)) }
+    var scrollSpeed by remember { mutableFloatStateOf(prefs.getFloat("scroll_speed", 1.6f).coerceIn(0.4f, 5.0f)) }
+    var naturalScroll by remember { mutableStateOf(prefs.getBoolean("natural_scroll", true)) }
+    var autoClearIdle by remember { mutableStateOf(prefs.getBoolean("auto_clear_idle", true)) }
+
+    // 弹窗状态：-1=无, 0..5=编辑左侧槽位, 10=编辑单击, 11=编辑双击, 12=编辑长按
+    var pickerTarget by remember { mutableIntStateOf(-1) }
+    var showPadSettings by remember { mutableStateOf(false) }
+
+    var pendingTapJob by remember { mutableStateOf<Job?>(null) }
     var isDragging by remember { mutableStateOf(false) }
-    var dragHint by remember { mutableStateOf("上下滑动滚动电脑页面") }
+    var dragHint by remember { mutableStateOf("上下滑动 · 单击/双击/长按触发指令") }
     var dragDirection by remember { mutableIntStateOf(0) }
 
     DisposableEffect(Unit) {
@@ -170,6 +187,7 @@ internal fun PcInputSyncScreen(
         val listener: () -> Unit = { statusTick += 1 }
         PcInputSyncServer.addStatusListener(listener)
         onDispose {
+            pendingTapJob?.cancel()
             PcInputSyncServer.removeStatusListener(listener)
         }
     }
@@ -190,9 +208,17 @@ internal fun PcInputSyncScreen(
 
     val statusDotColor = if (isConnected) Color(0xFF22C55E) else Color(0xFFEF4444)
 
-    fun fireSlot(idx: Int) {
-        val opt = shortcutByCode(slotCodes[idx])
+    fun fireShortcutCode(code: String, prefix: String = "") {
+        if (code == "NONE" || !syncEnabled) return
+        val opt = shortcutByCode(code)
         PcInputSyncServer.sendKey(opt.code)
+        if (prefix.isNotEmpty()) {
+            dragHint = "$prefix → ${opt.shortLabel}"
+            scope.launch {
+                delay(900L)
+                if (!isDragging) dragHint = "上下滑动 · 单击/双击/长按触发指令"
+            }
+        }
         if (opt.code == "SCREENSHOT_WINDOW" || opt.code == "SCREENSHOT_FULL") {
             Toast.makeText(context, "已发送：${opt.shortLabel}并复制", Toast.LENGTH_SHORT).show()
         }
@@ -206,7 +232,7 @@ internal fun PcInputSyncScreen(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // 顶部极简栏：左上角「⌨ 输入法」开关 | 中间状态 | 右上角红绿灯小点
+        // 顶部极简栏：左上角「⌨ 输入法」开关 | 中间状态 | 右上角「⚙ 设置」+ 红绿灯圆点
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -256,19 +282,37 @@ internal fun PcInputSyncScreen(
                     .padding(horizontal = 10.dp)
             )
 
-            Box(
-                modifier = Modifier
-                    .size(20.dp)
-                    .clip(CircleShape)
-                    .background(statusDotColor.copy(alpha = 0.22f)),
-                contentAlignment = Alignment.Center
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                // 绿灯旁边的小巧设置按钮
                 Box(
                     modifier = Modifier
-                        .size(11.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(p.card)
+                        .border(1.dp, p.border, RoundedCornerShape(9.dp))
+                        .clickable { showPadSettings = true }
+                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                ) {
+                    Text("⚙", fontSize = 14.sp, color = p.textMain)
+                }
+
+                // 红绿灯连接状态点
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
                         .clip(CircleShape)
-                        .background(statusDotColor)
-                )
+                        .background(statusDotColor.copy(alpha = 0.22f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(11.dp)
+                            .clip(CircleShape)
+                            .background(statusDotColor)
+                    )
+                }
             }
         }
 
@@ -294,7 +338,7 @@ internal fun PcInputSyncScreen(
                 .focusRequester(focusRequester)
         )
 
-        // 主体：满屏精致上下滚动滑板 + 正中间左侧悬浮（缩放行 + 2x2 可长按自定义快捷键）
+        // 主体：满屏精致上下滚动滑板（支持单击/双击自定义快捷指令 + 左侧 3x2 左手小按钮）
         val padBorderColor = when {
             isDragging -> p.cyan
             isConnected -> Color(0xFF22C55E).copy(alpha = 0.45f)
@@ -315,23 +359,51 @@ internal fun PcInputSyncScreen(
                 .clip(RoundedCornerShape(22.dp))
                 .background(padBrush)
                 .border(if (isDragging) 2.dp else 1.2.dp, padBorderColor, RoundedCornerShape(22.dp))
+                .pointerInput(singleTapCode, doubleTapCode, longPressCode, doubleTapMs, syncEnabled) {
+                    detectTapGestures(
+                        onLongPress = {
+                            if (!syncEnabled) return@detectTapGestures
+                            pendingTapJob?.cancel()
+                            pendingTapJob = null
+                            fireShortcutCode(longPressCode, "⚡ 长按")
+                        },
+                        onTap = {
+                            if (!syncEnabled) return@detectTapGestures
+                            if (pendingTapJob?.isActive == true) {
+                                pendingTapJob?.cancel()
+                                pendingTapJob = null
+                                fireShortcutCode(doubleTapCode, "⚡ 双击")
+                            } else if (doubleTapCode == "NONE") {
+                                fireShortcutCode(singleTapCode, "⚡ 单击")
+                            } else {
+                                pendingTapJob = scope.launch {
+                                    delay(doubleTapMs.toLong())
+                                    pendingTapJob = null
+                                    fireShortcutCode(singleTapCode, "⚡ 单击")
+                                }
+                            }
+                        }
+                    )
+                }
                 .pointerInput(scrollSpeed, naturalScroll, syncEnabled) {
                     var accum = 0f
                     detectVerticalDragGestures(
                         onDragStart = {
+                            pendingTapJob?.cancel()
+                            pendingTapJob = null
                             isDragging = true
                             accum = 0f
                         },
                         onDragEnd = {
                             isDragging = false
                             dragDirection = 0
-                            dragHint = "上下滑动滚动电脑页面"
+                            dragHint = "上下滑动 · 单击/双击/长按触发指令"
                             accum = 0f
                         },
                         onDragCancel = {
                             isDragging = false
                             dragDirection = 0
-                            dragHint = "上下滑动滚动电脑页面"
+                            dragHint = "上下滑动 · 单击/双击/长按触发指令"
                             accum = 0f
                         },
                         onVerticalDrag = { change, dragAmount ->
@@ -355,13 +427,13 @@ internal fun PcInputSyncScreen(
                     )
                 }
         ) {
-            // 右侧视觉滑槽指示
+            // 右侧视觉滑槽与单击/双击状态提示
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(9.dp),
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
-                    .padding(end = 26.dp)
+                    .padding(end = 20.dp)
             ) {
                 Text(
                     text = "▲",
@@ -389,13 +461,13 @@ internal fun PcInputSyncScreen(
                 Text(
                     text = dragHint,
                     fontSize = 11.sp,
-                    fontWeight = if (isDragging) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (isDragging) p.cyan else p.textSub
+                    fontWeight = if (isDragging || dragHint.startsWith("⚡")) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (isDragging || dragHint.startsWith("⚡")) p.cyan else p.textSub
                 )
                 Text(
-                    text = "长按左侧按钮可替换",
+                    text = "单:${shortcutByCode(singleTapCode).shortLabel} · 双:${shortcutByCode(doubleTapCode).shortLabel} · 长:${shortcutByCode(longPressCode).shortLabel}",
                     fontSize = 10.sp,
-                    color = p.textSub.copy(alpha = 0.62f)
+                    color = p.textSub.copy(alpha = 0.7f)
                 )
                 Text(
                     text = "▼",
@@ -405,10 +477,7 @@ internal fun PcInputSyncScreen(
                 )
             }
 
-            // 屏幕正中间左侧：左手拇指 3 行紧凑按钮区（全部支持长按自由替换快捷键）
-            // 第 0 行：－ / ＋（放大缩小）
-            // 第 1 行：复制 / 粘贴
-            // 第 2 行：全选 / 截窗
+            // 屏幕正中间左侧：左手拇指 3 行紧凑按钮区（全部支持长按自由替换）
             val accents = listOf(p.textMain, p.textMain, p.cyan, p.green, p.purple, p.amber)
             Column(
                 modifier = Modifier
@@ -426,16 +495,16 @@ internal fun PcInputSyncScreen(
                         accent = accents[0],
                         p = p,
                         heightDp = 30,
-                        onClick = { fireSlot(0) },
-                        onLongClick = { editingSlotIdx = 0 }
+                        onClick = { fireShortcutCode(slotCodes[0]) },
+                        onLongClick = { pickerTarget = 0 }
                     )
                     CompactLeftButton(
                         label = shortcutByCode(slotCodes[1]).shortLabel,
                         accent = accents[1],
                         p = p,
                         heightDp = 30,
-                        onClick = { fireSlot(1) },
-                        onLongClick = { editingSlotIdx = 1 }
+                        onClick = { fireShortcutCode(slotCodes[1]) },
+                        onLongClick = { pickerTarget = 1 }
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -444,16 +513,16 @@ internal fun PcInputSyncScreen(
                         accent = accents[2],
                         p = p,
                         heightDp = 36,
-                        onClick = { fireSlot(2) },
-                        onLongClick = { editingSlotIdx = 2 }
+                        onClick = { fireShortcutCode(slotCodes[2]) },
+                        onLongClick = { pickerTarget = 2 }
                     )
                     CompactLeftButton(
                         label = shortcutByCode(slotCodes[3]).shortLabel,
                         accent = accents[3],
                         p = p,
                         heightDp = 36,
-                        onClick = { fireSlot(3) },
-                        onLongClick = { editingSlotIdx = 3 }
+                        onClick = { fireShortcutCode(slotCodes[3]) },
+                        onLongClick = { pickerTarget = 3 }
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -462,38 +531,185 @@ internal fun PcInputSyncScreen(
                         accent = accents[4],
                         p = p,
                         heightDp = 36,
-                        onClick = { fireSlot(4) },
-                        onLongClick = { editingSlotIdx = 4 }
+                        onClick = { fireShortcutCode(slotCodes[4]) },
+                        onLongClick = { pickerTarget = 4 }
                     )
                     CompactLeftButton(
                         label = shortcutByCode(slotCodes[5]).shortLabel,
                         accent = accents[5],
                         p = p,
                         heightDp = 36,
-                        onClick = { fireSlot(5) },
-                        onLongClick = { editingSlotIdx = 5 }
+                        onClick = { fireShortcutCode(slotCodes[5]) },
+                        onLongClick = { pickerTarget = 5 }
                     )
                 }
             }
         }
     }
 
-    // 长按替换快捷键弹窗
-    if (editingSlotIdx in 0..5) {
-        val currentCode = slotCodes[editingSlotIdx]
+    // ⚙ 触控板快捷设置弹窗（点右上角绿灯旁 ⚙ 即开）
+    if (showPadSettings) {
         AlertDialog(
-            onDismissRequest = { editingSlotIdx = -1 },
+            onDismissRequest = { showPadSettings = false },
             containerColor = p.card,
             titleContentColor = p.textMain,
             textContentColor = p.textSub,
             title = {
-                Text(
-                    text = "替换按钮功能（当前：${shortcutByCode(currentCode).shortLabel}）",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = p.textMain
-                )
+                Text("触控手势与滚动设置", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.textMain)
             },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // 单击指令选择
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(p.cardInner)
+                            .border(1.dp, p.border, RoundedCornerShape(10.dp))
+                            .clickable { pickerTarget = 10 }
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("滑板单击指令", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                            Text("轻点滑板空白处触发", fontSize = 10.sp, color = p.textSub)
+                        }
+                        Text("${shortcutByCode(singleTapCode).shortLabel} ▸", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                    }
+
+                    // 双击指令选择
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(p.cardInner)
+                            .border(1.dp, p.border, RoundedCornerShape(10.dp))
+                            .clickable { pickerTarget = 11 }
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("滑板双击指令", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                            Text("连点两下滑板空白处触发", fontSize = 10.sp, color = p.textSub)
+                        }
+                        Text("${shortcutByCode(doubleTapCode).shortLabel} ▸", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.green)
+                    }
+
+                    // 长按指令选择
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(p.cardInner)
+                            .border(1.dp, p.border, RoundedCornerShape(10.dp))
+                            .clickable { pickerTarget = 12 }
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("滑板长按指令", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                            Text("长按滑板空白处触发", fontSize = 10.sp, color = p.textSub)
+                        }
+                        Text("${shortcutByCode(longPressCode).shortLabel} ▸", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.purple)
+                    }
+
+                    // 双击判定间隔调节（150ms ~ 500ms）
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("双击判定速度", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                            Text("${doubleTapMs} ms", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                        }
+                        Slider(
+                            value = doubleTapMs.toFloat(),
+                            onValueChange = { v ->
+                                doubleTapMs = ((v / 10f).roundToInt() * 10).coerceIn(150, 500)
+                                prefs.edit().putInt("pad_double_tap_ms", doubleTapMs).apply()
+                            },
+                            valueRange = 150f..500f,
+                            colors = SliderDefaults.colors(thumbColor = p.cyan, activeTrackColor = p.cyan)
+                        )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("快响应 150ms", fontSize = 10.sp, color = p.textSub)
+                            Text("推荐 260ms", fontSize = 10.sp, color = p.textSub)
+                            Text("宽松 500ms", fontSize = 10.sp, color = p.textSub)
+                        }
+                    }
+
+                    // 上下滚动速度调节
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("上下滑动速度", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.textMain)
+                            Text("${String.format(Locale.US, "%.1f", scrollSpeed)}x", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                        }
+                        Slider(
+                            value = scrollSpeed,
+                            onValueChange = { v ->
+                                scrollSpeed = (v * 10f).roundToInt() / 10f
+                                prefs.edit().putFloat("scroll_speed", scrollSpeed).apply()
+                            },
+                            valueRange = 0.4f..5.0f,
+                            colors = SliderDefaults.colors(thumbColor = p.cyan, activeTrackColor = p.cyan)
+                        )
+                    }
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("自然滚动（上滑下滚）", fontSize = 13.sp, color = p.textMain)
+                        Switch(
+                            checked = naturalScroll,
+                            onCheckedChange = { on ->
+                                naturalScroll = on
+                                prefs.edit().putBoolean("natural_scroll", on).apply()
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = p.onAccent, checkedTrackColor = p.cyan)
+                        )
+                    }
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("锁定电脑输入窗口", fontSize = 13.sp, color = p.textMain)
+                        Switch(
+                            checked = lockEnabled,
+                            onCheckedChange = { PcInputSyncServer.sendLockCmd("toggle") },
+                            colors = SwitchDefaults.colors(checkedThumbColor = p.onAccent, checkedTrackColor = p.cyan)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPadSettings = false }) {
+                    Text("完成", color = p.cyan, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    // 快捷键选择弹窗（左侧 6 个按钮长按 + 滑板单击/双击共用）
+    if (pickerTarget >= 0) {
+        val currentCode = when (pickerTarget) {
+            10 -> singleTapCode
+            11 -> doubleTapCode
+            12 -> longPressCode
+            else -> slotCodes.getOrElse(pickerTarget) { "COPY" }
+        }
+        val titleText = when (pickerTarget) {
+            10 -> "选择「滑板单击」指令"
+            11 -> "选择「滑板双击」指令"
+            12 -> "选择「滑板长按」指令"
+            else -> "替换按钮（当前：${shortcutByCode(currentCode).shortLabel}）"
+        }
+        AlertDialog(
+            onDismissRequest = { pickerTarget = -1 },
+            containerColor = p.card,
+            titleContentColor = p.textMain,
+            textContentColor = p.textSub,
+            title = { Text(titleText, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.textMain) },
             text = {
                 Column(
                     modifier = Modifier
@@ -519,11 +735,27 @@ internal fun PcInputSyncScreen(
                                     .background(if (selected) p.cyan.copy(alpha = 0.16f) else p.cardInner)
                                     .border(1.dp, if (selected) p.cyan else p.border, RoundedCornerShape(8.dp))
                                     .clickable {
-                                        val next = slotCodes.toMutableList()
-                                        next[editingSlotIdx] = opt.code
-                                        slotCodes = next
-                                        prefs.edit().putString("slot_code_$editingSlotIdx", opt.code).apply()
-                                        editingSlotIdx = -1
+                                        when (pickerTarget) {
+                                            10 -> {
+                                                singleTapCode = opt.code
+                                                prefs.edit().putString("pad_single_tap", opt.code).apply()
+                                            }
+                                            11 -> {
+                                                doubleTapCode = opt.code
+                                                prefs.edit().putString("pad_double_tap", opt.code).apply()
+                                            }
+                                            12 -> {
+                                                longPressCode = opt.code
+                                                prefs.edit().putString("pad_long_press", opt.code).apply()
+                                            }
+                                            else -> {
+                                                val next = slotCodes.toMutableList()
+                                                next[pickerTarget] = opt.code
+                                                slotCodes = next
+                                                prefs.edit().putString("slot_code_$pickerTarget", opt.code).apply()
+                                            }
+                                        }
+                                        pickerTarget = -1
                                     }
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -537,7 +769,7 @@ internal fun PcInputSyncScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { editingSlotIdx = -1 }) {
+                TextButton(onClick = { pickerTarget = -1 }) {
                     Text("取消", color = p.textSub)
                 }
             }
