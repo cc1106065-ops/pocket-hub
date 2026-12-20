@@ -27,6 +27,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -48,6 +50,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -129,7 +132,15 @@ internal fun SunflowerRemoteView(
     val scope = rememberCoroutineScope()
 
     var statusTick by remember { mutableIntStateOf(0) }
-    var qualityMode by remember { mutableStateOf(prefs.getString("rd_quality_mode", "fast") ?: "fast") }
+    var qualityMode by remember {
+        mutableStateOf(
+            when (val saved = prefs.getString("rd_quality_mode", "720p") ?: "720p") {
+                "1080p", "720p", "360p", "240p" -> saved
+                else -> "720p"
+            }
+        )
+    }
+    var cursorScale by remember { mutableFloatStateOf(prefs.getFloat("rd_cursor_scale", 0.55f).coerceIn(0.35f, 1.4f)) }
     var pointerMode by remember { mutableStateOf(prefs.getBoolean("rd_pointer_mode", true)) }
     var isLandscape by remember { mutableStateOf(prefs.getBoolean("rd_landscape", false)) }
     var dragHoldActive by remember { mutableStateOf(false) }
@@ -231,9 +242,11 @@ internal fun SunflowerRemoteView(
         else -> Color(0xFFEF4444)
     }
     val modeLabel = when (qualityMode) {
-        "game" -> "游戏60"
-        "balanced" -> "均衡"
-        else -> "极速60"
+        "1080p" -> "1080P"
+        "720p" -> "720P"
+        "360p" -> "360P"
+        "240p" -> "240P"
+        else -> "720P"
     }
 
     Box(
@@ -461,7 +474,8 @@ internal fun SunflowerRemoteView(
                     drawImage(
                         image = img,
                         dstOffset = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
-                        dstSize = IntSize(rect.width.roundToInt().coerceAtLeast(1), rect.height.roundToInt().coerceAtLeast(1))
+                        dstSize = IntSize(rect.width.roundToInt().coerceAtLeast(1), rect.height.roundToInt().coerceAtLeast(1)),
+                        filterQuality = FilterQuality.Medium
                     )
 
                     if (pointerMode) {
@@ -471,18 +485,19 @@ internal fun SunflowerRemoteView(
                         val drawNy = if (useLocal) localCurY else RemoteStreamServer.cursorNormYState.floatValue
                         val px = rect.left + drawNx * rect.width
                         val py = rect.top + drawNy * rect.height
+                        val s = cursorScale
                         val path = Path().apply {
                             moveTo(px, py)
-                            lineTo(px, py + 32f)
-                            lineTo(px + 9f, py + 24f)
-                            lineTo(px + 18f, py + 36f)
-                            lineTo(px + 23f, py + 33f)
-                            lineTo(px + 14f, py + 21f)
-                            lineTo(px + 25f, py + 21f)
+                            lineTo(px, py + 28f * s)
+                            lineTo(px + 7.5f * s, py + 21f * s)
+                            lineTo(px + 14.5f * s, py + 32f * s)
+                            lineTo(px + 19f * s, py + 29.5f * s)
+                            lineTo(px + 12f * s, py + 18.5f * s)
+                            lineTo(px + 21f * s, py + 18.5f * s)
                             close()
                         }
                         drawPath(path, color = Color.White)
-                        drawPath(path, color = Color.Black, style = Stroke(width = 2.5f))
+                        drawPath(path, color = Color.Black, style = Stroke(width = (2.0f * s).coerceIn(1.2f, 2.8f)))
                     }
                 }
             } else {
@@ -492,7 +507,7 @@ internal fun SunflowerRemoteView(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = if (isConnected) "正在接收 60 帧电脑画面..." else "等待电脑 PocketHubInput v1.2.0 自动直连",
+                        text = if (isConnected) "正在接收 60 帧电脑画面..." else "等待电脑 PocketHubInput v1.3.0 自动直连",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
@@ -659,21 +674,21 @@ internal fun SunflowerRemoteView(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("流畅度与帧率模式", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("fast" to "极速60帧", "game" to "游戏60帧", "balanced" to "均衡高清").forEach { (k, label) ->
+                    Text("画面分辨率（四档 60 帧）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        listOf("1080p" to "1080P", "720p" to "720P", "360p" to "360P", "240p" to "240P").forEach { (k, label) ->
                             val sel = qualityMode == k
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(if (sel) p.cyan.copy(alpha = 0.2f) else p.cardInner)
+                                    .background(if (sel) p.cyan.copy(alpha = 0.22f) else p.cardInner)
                                     .border(1.dp, if (sel) p.cyan else p.border, RoundedCornerShape(8.dp))
                                     .clickable {
                                         qualityMode = k
                                         prefs.edit().putString("rd_quality_mode", k).apply()
                                         RemoteControlServer.sendStreamCmd(true, k)
-                                        showBriefTip("已切换：$label")
+                                        showBriefTip("已切换清晰度：$label")
                                     }
                                     .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center
@@ -682,6 +697,39 @@ internal fun SunflowerRemoteView(
                             }
                         }
                     }
+
+                    Text("光标指针大小（当前 ${(cursorScale * 100).roundToInt()}%）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        listOf(0.4f to "极小", 0.55f to "小(默认)", 0.8f to "中", 1.1f to "大").forEach { (sc, lbl) ->
+                            val sel = abs(cursorScale - sc) < 0.06f
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (sel) p.amber.copy(alpha = 0.22f) else p.cardInner)
+                                    .border(1.dp, if (sel) p.amber else p.border, RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        cursorScale = sc
+                                        prefs.edit().putFloat("rd_cursor_scale", sc).apply()
+                                        showBriefTip("光标大小：$lbl")
+                                    }
+                                    .padding(vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(lbl, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.amber else p.textMain, maxLines = 1)
+                            }
+                        }
+                    }
+                    Slider(
+                        value = cursorScale,
+                        onValueChange = { v ->
+                            val sVal = (v * 20f).roundToInt() / 20f
+                            cursorScale = sVal.coerceIn(0.35f, 1.4f)
+                            prefs.edit().putFloat("rd_cursor_scale", cursorScale).apply()
+                        },
+                        valueRange = 0.35f..1.4f,
+                        colors = SliderDefaults.colors(thumbColor = p.amber, activeTrackColor = p.amber)
+                    )
 
                     Text("操控模式", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -809,7 +857,7 @@ internal fun SunflowerRemoteView(
                         color = rttColor
                     )
                     val verdict = when {
-                        !isConnected -> "当前未连接电脑，请确认双方在同一 Wi-Fi 且电脑已更新到 PocketHubInput v1.2.0。"
+                        !isConnected -> "当前未连接电脑，请确认双方在同一 Wi-Fi 且电脑已更新到 PocketHubInput v1.3.0。"
                         rttMs in 0..25 -> "✅ 局域网直连极速通道（未走 VPN 绕道），延迟极低！"
                         rttMs in 26..75 -> "⚠ 延迟偏高，可能是 Wi-Fi 信号波动或代理规则影响了局域网。"
                         else -> "❌ 延迟过高（疑似被 VPN/Clash TUN 劫持局域网流量）！请在代理软件开启「绕过局域网 (Bypass LAN / 192.168.0.0/16)」。"

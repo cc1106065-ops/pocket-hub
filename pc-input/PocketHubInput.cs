@@ -175,6 +175,12 @@ namespace PocketHubInput
         [DllImport("gdi32.dll")]
         public static extern bool StretchBlt(IntPtr hdcDest, int nXOriginDest, int nYOriginDest, int nWidthDest, int nHeightDest, IntPtr hdcSrc, int nXOriginSrc, int nYOriginSrc, int nWidthSrc, int nHeightSrc, uint dwRop);
 
+        [DllImport("gdi32.dll")]
+        public static extern bool BitBlt(IntPtr hdcDest, int nXOriginDest, int nYOriginDest, int nWidth, int nHeight, IntPtr hdcSrc, int nXOriginSrc, int nYOriginSrc, uint dwRop);
+
+        [DllImport("gdi32.dll")]
+        public static extern bool SetBrushOrgEx(IntPtr hdc, int nXOrg, int nYOrg, IntPtr lppt);
+
         [DllImport("user32.dll")]
         public static extern bool LockWorkStation();
 
@@ -557,8 +563,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 11;
-        private const string CURRENT_VERSION_NAME = "1.2.0";
+        private const int CURRENT_VERSION_CODE = 12;
+        private const string CURRENT_VERSION_NAME = "1.3.0";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -1504,7 +1510,7 @@ namespace PocketHubInput
                 {
                     sc = new TcpClient();
                     sc.NoDelay = true;
-                    sc.SendBufferSize = 49152;
+                    sc.SendBufferSize = 262144;
                     sc.ReceiveBufferSize = 4096;
                     sc.SendTimeout = 3000;
                     sc.ReceiveTimeout = 2500;
@@ -1527,11 +1533,13 @@ namespace PocketHubInput
                         sw.Start();
 
                         string mode = remoteStreamMode;
-                        int maxW = 800;
-                        long quality = 36L;
-                        int targetMs = 16; // 极速 60 FPS
-                        if (mode == "game") { maxW = 1024; quality = 48L; targetMs = 16; }
-                        else if (mode == "balanced") { maxW = 1280; quality = 62L; targetMs = 25; }
+                        int maxW = 1280;
+                        long quality = 74L;
+                        int targetMs = 16; // 60 FPS
+                        if (mode == "1080p") { maxW = 1920; quality = 80L; targetMs = 16; }
+                        else if (mode == "720p" || mode == "balanced" || mode == "game") { maxW = 1280; quality = 74L; targetMs = 16; }
+                        else if (mode == "360p" || mode == "fast") { maxW = 640; quality = 60L; targetMs = 16; }
+                        else if (mode == "240p") { maxW = 426; quality = 52L; targetMs = 16; }
 
                         Rectangle bounds = Screen.PrimaryScreen.Bounds;
                         int outW = bounds.Width > maxW ? maxW : bounds.Width;
@@ -1558,14 +1566,22 @@ namespace PocketHubInput
                             curQuality = quality;
                         }
 
-                        // 零分配直采：Win32 GDI StretchBlt 直接从屏幕 DC 硬件缩放到复用小图，耗时仅 3~5ms
+                        // 零分配直采：1080P 等原尺寸直接 BitBlt 1:1 零缩放模糊，缩放档用 HALFTONE 锐利抗锯齿
                         IntPtr hdcSrc = Win32Input.GetDC(IntPtr.Zero);
                         IntPtr hdcDst = IntPtr.Zero;
                         try
                         {
                             hdcDst = gDst.GetHdc();
-                            Win32Input.SetStretchBltMode(hdcDst, COLORONCOLOR);
-                            Win32Input.StretchBlt(hdcDst, 0, 0, outW, outH, hdcSrc, bounds.Left, bounds.Top, bounds.Width, bounds.Height, SRCCOPY);
+                            if (outW == bounds.Width && outH == bounds.Height)
+                            {
+                                Win32Input.BitBlt(hdcDst, 0, 0, outW, outH, hdcSrc, bounds.Left, bounds.Top, SRCCOPY);
+                            }
+                            else
+                            {
+                                Win32Input.SetStretchBltMode(hdcDst, 4); // HALFTONE 清晰锐利
+                                Win32Input.SetBrushOrgEx(hdcDst, 0, 0, IntPtr.Zero);
+                                Win32Input.StretchBlt(hdcDst, 0, 0, outW, outH, hdcSrc, bounds.Left, bounds.Top, bounds.Width, bounds.Height, SRCCOPY);
+                            }
                         }
                         finally
                         {

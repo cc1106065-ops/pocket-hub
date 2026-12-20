@@ -434,7 +434,7 @@ internal object RemoteStreamServer {
             var fpsStart = System.currentTimeMillis()
             runCatching {
                 sock.tcpNoDelay = true
-                sock.receiveBufferSize = 64 * 1024
+                sock.receiveBufferSize = 256 * 1024
                 sock.soTimeout = 10_000
                 val dis = DataInputStream(sock.getInputStream())
                 val os = sock.getOutputStream()
@@ -457,7 +457,7 @@ internal object RemoteStreamServer {
                     }
 
                     val opts = BitmapFactory.Options().apply {
-                        inPreferredConfig = Bitmap.Config.RGB_565
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
                         inMutable = true
                         inSampleSize = 1
                         val reuse = pool[slot]
@@ -471,7 +471,7 @@ internal object RemoteStreamServer {
                     } catch (_: Throwable) {
                         // inBitmap 尺寸不匹配时安全回退
                         val fallbackOpts = BitmapFactory.Options().apply {
-                            inPreferredConfig = Bitmap.Config.RGB_565
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
                             inMutable = true
                         }
                         BitmapFactory.decodeByteArray(jpegBuf, 0, jpegLen, fallbackOpts)
