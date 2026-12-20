@@ -29,7 +29,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var sensorManager: SensorManager? = null
     private var accelSensor: Sensor? = null
     private var lastShakeAtMs: Long = 0L
+    private var lastSensorCheckMs: Long = 0L
     private var onShakeTriggered: (() -> Unit)? = null
+
+    @Volatile
+    private var shakeThresholdG: Float = 2.55f
+
+    internal fun reloadShakeConfig() {
+        val prefs = getSharedPreferences("remote_hub_prefs", Context.MODE_PRIVATE)
+        shakeThresholdG = prefs.getFloat("shake_switch_g", 2.55f).coerceIn(1.8f, 3.6f)
+    }
 
     @Suppress("DEPRECATION")
     private fun vibrateMaxSwitch(toSunflower: Boolean) {
@@ -41,7 +50,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             }
             if (vibrator == null || !vibrator.hasVibrator()) return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                // 满格最大马达强度（255）：切控屏=双次强震，切滑板=单次长强震，隔着手机壳也能瞬间感知
                 val effect = if (toSunflower) {
                     VibrationEffect.createWaveform(longArrayOf(0, 150, 55, 150), intArrayOf(0, 255, 0, 255), -1)
                 } else {
@@ -61,6 +69,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        reloadShakeConfig()
         RemoteControlServer.start()
         RemoteStreamServer.start()
         CloudSyncManager.init(this)
@@ -147,6 +156,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onResume() {
         super.onResume()
+        reloadShakeConfig()
         accelSensor?.let { sensor ->
             sensorManager?.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
         }
@@ -159,12 +169,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onSensorChanged(event: SensorEvent?) {
         if (event?.sensor?.type != Sensor.TYPE_ACCELEROMETER) return
+        val now = System.currentTimeMillis()
+        if (now - lastSensorCheckMs < 90L) return
+        lastSensorCheckMs = now
         val gx = event.values[0] / SensorManager.GRAVITY_EARTH
         val gy = event.values[1] / SensorManager.GRAVITY_EARTH
         val gz = event.values[2] / SensorManager.GRAVITY_EARTH
         val gForce = sqrt((gx * gx + gy * gy + gz * gz).toDouble()).toFloat()
-        if (gForce > 2.55f) {
-            val now = System.currentTimeMillis()
+        if (gForce > shakeThresholdG) {
             if (now - lastShakeAtMs > 1200L) {
                 lastShakeAtMs = now
                 runOnUiThread { onShakeTriggered?.invoke() }
