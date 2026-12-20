@@ -774,8 +774,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 27;
-        private const string CURRENT_VERSION_NAME = "1.9.0";
+        private const int CURRENT_VERSION_CODE = 28;
+        private const string CURRENT_VERSION_NAME = "1.9.1";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -783,6 +783,9 @@ namespace PocketHubInput
         private const string RUN_REG_NAME = "PocketHubInput";
         private const string VERSION_JSON_MIRROR = "https://gh-proxy.com/https://github.com/cc1106065-ops/pocket-hub/releases/latest/download/version.json";
         private const string VERSION_JSON_DIRECT = "https://github.com/cc1106065-ops/pocket-hub/releases/latest/download/version.json";
+        private const string LEGACY_VERSION_JSON_MIRROR = "https://gh-proxy.com/https://github.com/cc1106065-ops/retro-clock/releases/latest/download/version.json";
+        private const string LEGACY_VERSION_JSON_MIRROR2 = "https://ghfast.top/https://github.com/cc1106065-ops/retro-clock/releases/latest/download/version.json";
+        private const string LEGACY_VERSION_JSON_DIRECT = "https://github.com/cc1106065-ops/retro-clock/releases/latest/download/version.json";
 
         private readonly string configPath;
         private readonly bool startMinimized;
@@ -1859,7 +1862,17 @@ namespace PocketHubInput
                     if (obj == null || !obj.ContainsKey("type")) continue;
 
                     string type = Convert.ToString(obj["type"]);
-                    if (type == "ping")
+                    if (type == "hello")
+                    {
+                        bool isLegacyOta = obj.ContainsKey("legacy_ota") && Convert.ToBoolean(obj["legacy_ota"]);
+                        if (isLegacyOta)
+                        {
+                            int phoneVer = obj.ContainsKey("verCode") ? Convert.ToInt32(obj["verCode"]) : 0;
+                            int httpPort = obj.ContainsKey("httpPort") ? Convert.ToInt32(obj["httpPort"]) : 8765;
+                            CheckAndPushLegacyPhoneUpdateAsync(session.Ip, httpPort, phoneVer);
+                        }
+                    }
+                    else if (type == "ping")
                     {
                         if (!session.TrySendLine("{\"type\":\"pong\"}")) break;
                     }
@@ -2606,6 +2619,88 @@ namespace PocketHubInput
             }));
             t.IsBackground = true;
             t.Start();
+        }
+
+        private readonly HashSet<string> legacyOtaCheckedKeys = new HashSet<string>();
+
+        // 电脑端作为代理：帮 Android 2.3.5 老手机代查/代下 GitHub 最新包并走局域网 HTTP 推送安装
+        private void CheckAndPushLegacyPhoneUpdateAsync(string phoneIp, int httpPort, int phoneVerCode)
+        {
+            if (string.IsNullOrEmpty(phoneIp) || phoneVerCode <= 0) return;
+            string dedupKey = phoneIp + "|" + phoneVerCode;
+            lock (legacyOtaCheckedKeys)
+            {
+                if (!legacyOtaCheckedKeys.Add(dedupKey)) return;
+            }
+            Thread t = new Thread(new ThreadStart(delegate
+            {
+                try
+                {
+                    Thread.Sleep(2500);
+                    ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls;
+                    string body = DownloadStringWithFallback(LEGACY_VERSION_JSON_MIRROR, LEGACY_VERSION_JSON_MIRROR2);
+                    if (string.IsNullOrEmpty(body))
+                    {
+                        body = DownloadStringWithFallback(LEGACY_VERSION_JSON_DIRECT, LEGACY_VERSION_JSON_MIRROR);
+                    }
+                    if (string.IsNullOrEmpty(body)) return;
+
+                    JavaScriptSerializer json = new JavaScriptSerializer();
+                    Dictionary<string, object> obj = json.Deserialize<Dictionary<string, object>>(body);
+                    if (obj == null || !obj.ContainsKey("versionCode")) return;
+
+                    int remoteCode = Convert.ToInt32(obj["versionCode"]);
+                    string apkUrl = obj.ContainsKey("apkUrl") ? Convert.ToString(obj["apkUrl"]) : "";
+                    if (remoteCode <= phoneVerCode || string.IsNullOrEmpty(apkUrl)) return;
+
+                    byte[] apkBytes = DownloadBytesWithFallback(
+                        "https://gh-proxy.com/" + apkUrl,
+                        "https://ghfast.top/" + apkUrl,
+                        apkUrl
+                    );
+                    if (apkBytes == null || apkBytes.Length < 4096) return;
+
+                    string uploadUrl = "http://" + phoneIp + ":" + httpPort + "/ota_upload";
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(uploadUrl);
+                    req.Method = "POST";
+                    req.ContentType = "application/vnd.android.package-archive";
+                    req.ContentLength = apkBytes.Length;
+                    req.Timeout = 10000;
+                    using (Stream reqStream = req.GetRequestStream())
+                    {
+                        reqStream.Write(apkBytes, 0, apkBytes.Length);
+                    }
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    {
+                        if (resp.StatusCode == HttpStatusCode.OK)
+                        {
+                            AppendPreview("[已向老手机 " + phoneIp + " 推送自动更新 v" + remoteCode + "]\r\n");
+                        }
+                    }
+                }
+                catch { }
+            }));
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private static byte[] DownloadBytesWithFallback(string url1, string url2, string url3)
+        {
+            string[] urls = new string[] { url1, url2, url3 };
+            for (int i = 0; i < urls.Length; i++)
+            {
+                try
+                {
+                    using (WebClient wc = new WebClient())
+                    {
+                        wc.Headers.Add("User-Agent", "PocketHubInput/1.0");
+                        byte[] data = wc.DownloadData(urls[i]);
+                        if (data != null && data.Length > 4096) return data;
+                    }
+                }
+                catch { }
+            }
+            return null;
         }
 
         private static string DownloadStringWithFallback(string url1, string url2)
