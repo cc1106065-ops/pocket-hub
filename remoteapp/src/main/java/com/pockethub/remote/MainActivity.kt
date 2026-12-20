@@ -5,8 +5,11 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Build
 import android.os.Bundle
-import android.view.HapticFeedbackConstants
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -27,6 +30,33 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var accelSensor: Sensor? = null
     private var lastShakeAtMs: Long = 0L
     private var onShakeTriggered: (() -> Unit)? = null
+
+    @Suppress("DEPRECATION")
+    private fun vibrateMaxSwitch(toSunflower: Boolean) {
+        runCatching {
+            val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            if (vibrator == null || !vibrator.hasVibrator()) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                // 满格最大马达强度（255）：切控屏=双次强震，切滑板=单次长强震，隔着手机壳也能瞬间感知
+                val effect = if (toSunflower) {
+                    VibrationEffect.createWaveform(longArrayOf(0, 150, 55, 150), intArrayOf(0, 255, 0, 255), -1)
+                } else {
+                    VibrationEffect.createOneShot(240L, 255)
+                }
+                vibrator.vibrate(effect)
+            } else {
+                if (toSunflower) {
+                    vibrator.vibrate(longArrayOf(0, 160, 60, 160), -1)
+                } else {
+                    vibrator.vibrate(250L)
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -53,11 +83,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 prefs.edit().putInt("active_system", target).apply()
             }
 
-            // 摇一摇快速在「极速滑板」与「向日葵控屏」之间双向切换
+            // 摇一摇快速在「极速滑板」与「向日葵控屏」之间双向切换（配满格强震动反馈）
             onShakeTriggered = {
                 if (prefs.getBoolean("shake_switch_enabled", true)) {
                     val next = if (activeSystem == 0) 1 else 0
-                    window.decorView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    vibrateMaxSwitch(next == 1)
                     switchSystem(next)
                     val tip = if (next == 1) "📳 已摇一摇切至：向日葵控屏" else "📳 已摇一摇切至：极速滑板"
                     Toast.makeText(this@MainActivity, tip, Toast.LENGTH_SHORT).show()

@@ -633,7 +633,7 @@ internal fun SunflowerRemoteView(
                         image = img,
                         dstOffset = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
                         dstSize = IntSize(rect.width.roundToInt().coerceAtLeast(1), rect.height.roundToInt().coerceAtLeast(1)),
-                        filterQuality = FilterQuality.Medium
+                        filterQuality = FilterQuality.Low
                     )
 
                     if (pointerMode) {
@@ -783,7 +783,7 @@ internal fun SunflowerRemoteView(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = if (isConnected) "正在接收 60 帧电脑画面..." else "等待电脑 PocketHubInput v1.6.2 自动直连",
+                        text = if (isConnected) "正在接收 60 帧电脑画面..." else "等待电脑 PocketHubInput v1.7.0 自动直连",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
@@ -812,7 +812,7 @@ internal fun SunflowerRemoteView(
         ) {
             Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(rttColor))
             Text(
-                text = if (!isConnected) "--" else if (rttMs >= 0) "${rttMs}ms" else "0ms",
+                text = if (!isConnected) "--" else "${if (rttMs >= 0) rttMs else 0}ms · ${RemoteStreamServer.currentFpsState.intValue}fps",
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
                 color = Color.White

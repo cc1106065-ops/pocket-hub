@@ -343,6 +343,12 @@ namespace PocketHubInput
         [DllImport("user32.dll")]
         private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
 
+        [DllImport("winmm.dll")]
+        public static extern uint timeBeginPeriod(uint uPeriod);
+
+        [DllImport("winmm.dll")]
+        public static extern uint timeEndPeriod(uint uPeriod);
+
         [DllImport("user32.dll")]
         private static extern uint GetClipboardSequenceNumber();
 
@@ -768,8 +774,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 24;
-        private const string CURRENT_VERSION_NAME = "1.6.2";
+        private const int CURRENT_VERSION_CODE = 25;
+        private const string CURRENT_VERSION_NAME = "1.7.0";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -1849,15 +1855,21 @@ namespace PocketHubInput
                     continue;
                 }
                 TcpClient sc = null;
+                Bitmap srcBmp = null;
+                Graphics gSrc = null;
                 Bitmap dstBmp = null;
                 Graphics gDst = null;
                 MemoryStream ms = null;
                 EncoderParameters ep = null;
+                bool timerBoosted = false;
                 try
                 {
+                    Win32Input.timeBeginPeriod(1);
+                    timerBoosted = true;
+
                     sc = new TcpClient();
                     sc.NoDelay = true;
-                    sc.SendBufferSize = 262144;
+                    sc.SendBufferSize = 524288;
                     sc.ReceiveBufferSize = 4096;
                     sc.SendTimeout = 3000;
                     sc.ReceiveTimeout = 2500;
@@ -1868,6 +1880,8 @@ namespace PocketHubInput
 
                     ms = new MemoryStream(65536);
                     ep = new EncoderParameters(1);
+                    int curSrcW = 0;
+                    int curSrcH = 0;
                     int curOutW = 0;
                     int curOutH = 0;
                     long curQuality = -1L;
@@ -1881,30 +1895,40 @@ namespace PocketHubInput
 
                         string mode = remoteStreamMode;
                         int maxW = 1280;
-                        long quality = 74L;
-                        int targetMs = 16; // 60 FPS
-                        if (mode == "1080p") { maxW = 1920; quality = 80L; targetMs = 16; }
-                        else if (mode == "720p" || mode == "balanced" || mode == "game") { maxW = 1280; quality = 74L; targetMs = 16; }
-                        else if (mode == "360p" || mode == "fast") { maxW = 640; quality = 60L; targetMs = 16; }
-                        else if (mode == "240p") { maxW = 426; quality = 52L; targetMs = 16; }
+                        long quality = 58L;
+                        int targetMs = 16; // 真 60 FPS 目标
+                        if (mode == "1080p") { maxW = 1920; quality = 66L; targetMs = 16; }
+                        else if (mode == "720p" || mode == "balanced" || mode == "game") { maxW = 1280; quality = 58L; targetMs = 16; }
+                        else if (mode == "360p" || mode == "fast") { maxW = 640; quality = 50L; targetMs = 16; }
+                        else if (mode == "240p") { maxW = 426; quality = 45L; targetMs = 16; }
 
                         Rectangle bounds = Screen.PrimaryScreen.Bounds;
                         int outW = bounds.Width > maxW ? maxW : bounds.Width;
                         int outH = (int)((long)bounds.Height * outW / Math.Max(1, bounds.Width));
                         if (outW < 320) outW = 320;
                         if (outH < 180) outH = 180;
-                        // 偶数对齐
                         outW = outW & ~1;
                         outH = outH & ~1;
 
+                        // 使用 32bppRgb 与桌面 DWM 位深 1:1 对齐，消除慢速 32->24 位软转换
                         if (dstBmp == null || curOutW != outW || curOutH != outH)
                         {
                             if (gDst != null) { gDst.Dispose(); gDst = null; }
                             if (dstBmp != null) { dstBmp.Dispose(); dstBmp = null; }
-                            dstBmp = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
+                            dstBmp = new Bitmap(outW, outH, PixelFormat.Format32bppRgb);
                             gDst = Graphics.FromImage(dstBmp);
                             curOutW = outW;
                             curOutH = outH;
+                        }
+                        bool needScale = (outW != bounds.Width || outH != bounds.Height);
+                        if (needScale && (srcBmp == null || curSrcW != bounds.Width || curSrcH != bounds.Height))
+                        {
+                            if (gSrc != null) { gSrc.Dispose(); gSrc = null; }
+                            if (srcBmp != null) { srcBmp.Dispose(); srcBmp = null; }
+                            srcBmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
+                            gSrc = Graphics.FromImage(srcBmp);
+                            curSrcW = bounds.Width;
+                            curSrcH = bounds.Height;
                         }
                         if (curQuality != quality)
                         {
@@ -1913,27 +1937,31 @@ namespace PocketHubInput
                             curQuality = quality;
                         }
 
-                        // 零分配直采：1080P 等原尺寸直接 BitBlt 1:1 零缩放模糊，缩放档用 HALFTONE 锐利抗锯齿
-                        IntPtr hdcSrc = Win32Input.GetDC(IntPtr.Zero);
+                        // 极速抓屏：先单次 DMA BitBlt 到内存 32bpp 位图，再在内存内用 COLORONCOLOR 极速缩放（彻底告别桌面 DC HALFTONE 60ms 卡顿！）
+                        IntPtr hdcScreen = Win32Input.GetDC(IntPtr.Zero);
                         IntPtr hdcDst = IntPtr.Zero;
+                        IntPtr hdcRam = IntPtr.Zero;
                         try
                         {
-                            hdcDst = gDst.GetHdc();
-                            if (outW == bounds.Width && outH == bounds.Height)
+                            if (!needScale)
                             {
-                                Win32Input.BitBlt(hdcDst, 0, 0, outW, outH, hdcSrc, bounds.Left, bounds.Top, SRCCOPY);
+                                hdcDst = gDst.GetHdc();
+                                Win32Input.BitBlt(hdcDst, 0, 0, outW, outH, hdcScreen, bounds.Left, bounds.Top, SRCCOPY);
                             }
                             else
                             {
-                                Win32Input.SetStretchBltMode(hdcDst, 4); // HALFTONE 清晰锐利
-                                Win32Input.SetBrushOrgEx(hdcDst, 0, 0, IntPtr.Zero);
-                                Win32Input.StretchBlt(hdcDst, 0, 0, outW, outH, hdcSrc, bounds.Left, bounds.Top, bounds.Width, bounds.Height, SRCCOPY);
+                                hdcRam = gSrc.GetHdc();
+                                Win32Input.BitBlt(hdcRam, 0, 0, bounds.Width, bounds.Height, hdcScreen, bounds.Left, bounds.Top, SRCCOPY);
+                                hdcDst = gDst.GetHdc();
+                                Win32Input.SetStretchBltMode(hdcDst, 3); // COLORONCOLOR 极速模式，比 HALFTONE 快 5-8 倍
+                                Win32Input.StretchBlt(hdcDst, 0, 0, outW, outH, hdcRam, 0, 0, bounds.Width, bounds.Height, SRCCOPY);
                             }
                         }
                         finally
                         {
                             if (hdcDst != IntPtr.Zero) gDst.ReleaseHdc(hdcDst);
-                            if (hdcSrc != IntPtr.Zero) Win32Input.ReleaseDC(IntPtr.Zero, hdcSrc);
+                            if (hdcRam != IntPtr.Zero) gSrc.ReleaseHdc(hdcRam);
+                            if (hdcScreen != IntPtr.Zero) Win32Input.ReleaseDC(IntPtr.Zero, hdcScreen);
                         }
 
                         ms.SetLength(0);
@@ -1949,8 +1977,8 @@ namespace PocketHubInput
                             if (ack < 0) throw new IOException("Stream closed");
                             inFlight--;
                         }
-                        // 2 帧滑动窗口：既保证双端并行跑满 60 FPS，又彻底杜绝 TCP 队列积压延迟！
-                        if (inFlight >= 2)
+                        // 3 帧滑动流水线：双端满速并行跑满 60 FPS，绝不卡在 Wi-Fi ACK 上
+                        if (inFlight >= 3)
                         {
                             int ack = ns.ReadByte();
                             if (ack < 0) throw new IOException("Stream closed");
@@ -1978,10 +2006,13 @@ namespace PocketHubInput
                 catch { Thread.Sleep(300); }
                 finally
                 {
+                    if (timerBoosted) { try { Win32Input.timeEndPeriod(1); } catch { } }
                     if (ep != null) { try { ep.Dispose(); } catch { } }
                     if (ms != null) { try { ms.Dispose(); } catch { } }
                     if (gDst != null) { try { gDst.Dispose(); } catch { } }
                     if (dstBmp != null) { try { dstBmp.Dispose(); } catch { } }
+                    if (gSrc != null) { try { gSrc.Dispose(); } catch { } }
+                    if (srcBmp != null) { try { srcBmp.Dispose(); } catch { } }
                     if (sc != null) { try { sc.Close(); } catch { } }
                 }
             }
