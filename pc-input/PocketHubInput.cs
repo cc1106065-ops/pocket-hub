@@ -887,7 +887,6 @@ namespace PocketHubInput
     {
         private const uint CALLBACK_NULL = 0x00000000;
         private const uint WHDR_DONE = 0x00000001;
-        private const uint WHDR_PREPARED = 0x00000002;
         private const int SLOT_COUNT = 12;
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -967,6 +966,13 @@ namespace PocketHubInput
         private bool disposed = false;
         private readonly int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
 
+        // Real-time DSP voice optimizer state (for Lenovo A278t / legacy phone mics)
+        private float hpPrevX = 0f;
+        private float hpPrevY = 0f;
+        private float agcGain = 1.6f;
+        private float gateGain = 1.0f;
+        private int silenceFrames = 0;
+
         public static int FindVirtualCableDeviceId(out string deviceName)
         {
             deviceName = "";
@@ -1011,7 +1017,7 @@ namespace PocketHubInput
             if (deviceId < 0) return false;
             if (sampleRate < 8000 || sampleRate > 48000) sampleRate = 16000;
             WAVEFORMATEX fmt = new WAVEFORMATEX();
-            fmt.wFormatTag = 1; // WAVE_FORMAT_PCM
+            fmt.wFormatTag = 1;
             fmt.nChannels = 1;
             fmt.nSamplesPerSec = (uint)sampleRate;
             fmt.wBitsPerSample = 16;
@@ -1024,14 +1030,78 @@ namespace PocketHubInput
             if (res != 0 || handle == IntPtr.Zero) return false;
             hWaveOut = handle;
             disposed = false;
+            hpPrevX = 0f;
+            hpPrevY = 0f;
+            agcGain = 1.6f;
+            gateGain = 1.0f;
+            silenceFrames = 0;
             return true;
+        }
+
+        private void OptimizeVoicePcmInPlace(byte[] data, int count)
+        {
+            int samples = count / 2;
+            if (samples <= 0) return;
+
+            double sumSq = 0.0;
+            float[] fbuf = new float[samples];
+            const float hpAlpha = 0.96f;
+            for (int i = 0; i < samples; i++)
+            {
+                short s = (short)((data[i * 2] & 0xFF) | (data[i * 2 + 1] << 8));
+                float x = (float)s;
+                float y = hpAlpha * (hpPrevY + x - hpPrevX);
+                hpPrevX = x;
+                hpPrevY = y;
+                fbuf[i] = y;
+                sumSq += (double)y * (double)y;
+            }
+            float rms = (float)Math.Sqrt(sumSq / samples);
+
+            if (rms < 150f)
+            {
+                silenceFrames++;
+                if (silenceFrames > 5)
+                {
+                    gateGain = gateGain * 0.72f + 0.06f * 0.28f;
+                }
+            }
+            else
+            {
+                silenceFrames = 0;
+                gateGain = gateGain * 0.40f + 1.0f * 0.60f;
+                float desired = 5200f / Math.Max(rms, 300f);
+                if (desired < 0.65f) desired = 0.65f;
+                if (desired > 3.6f) desired = 3.6f;
+                float rate = (desired < agcGain) ? 0.35f : 0.14f;
+                agcGain = agcGain + (desired - agcGain) * rate;
+            }
+
+            float totalGain = agcGain * gateGain;
+            for (int i = 0; i < samples; i++)
+            {
+                float v = fbuf[i] * totalGain;
+                if (v > 24000f)
+                {
+                    v = 24000f + (v - 24000f) * 0.25f;
+                    if (v > 32000f) v = 32000f;
+                }
+                else if (v < -24000f)
+                {
+                    v = -24000f + (v + 24000f) * 0.25f;
+                    if (v < -32000f) v = -32000f;
+                }
+                int iv = (int)v;
+                data[i * 2] = (byte)(iv & 0xFF);
+                data[i * 2 + 1] = (byte)((iv >> 8) & 0xFF);
+            }
         }
 
         public void WritePcm(byte[] data, int count)
         {
             if (hWaveOut == IntPtr.Zero || data == null || count <= 0) return;
+            OptimizeVoicePcmInPlace(data, count);
 
-            // 1. Reclaim any finished slots first
             for (int i = 0; i < SLOT_COUNT; i++)
             {
                 WaveSlot s = slots[i];
@@ -1046,7 +1116,6 @@ namespace PocketHubInput
                 }
             }
 
-            // 2. Pick a free slot (brief wait if all 12 slots full)
             int chosen = -1;
             for (int attempt = 0; attempt < 6 && chosen < 0; attempt++)
             {
@@ -1162,8 +1231,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 35;
-        private const string CURRENT_VERSION_NAME = "1.9.8";
+        private const int CURRENT_VERSION_CODE = 36;
+        private const string CURRENT_VERSION_NAME = "1.9.9";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -1183,6 +1252,8 @@ namespace PocketHubInput
         private Label lblLock;
         private Button btnPause;
         private Button btnUpdate;
+        private Button btnVirtualMic;
+        private volatile bool installingVbCable = false;
         private CheckBox chkLockInput;
         private CheckBox chkAutoStart;
         private CheckBox chkTopMost;
@@ -1385,7 +1456,7 @@ namespace PocketHubInput
         private void InitUi()
         {
             this.Text = "极客中枢 · 电脑同步输入 v" + CURRENT_VERSION_NAME;
-            this.Size = new Size(392, 286);
+            this.Size = new Size(392, 326);
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
             this.MaximizeBox = false;
             this.StartPosition = FormStartPosition.CenterScreen;
@@ -1469,8 +1540,19 @@ namespace PocketHubInput
             chkTopMost.CheckedChanged += delegate { this.TopMost = chkTopMost.Checked; };
             this.Controls.Add(chkTopMost);
 
+            btnVirtualMic = new Button();
+            btnVirtualMic.Text = "检测虚拟声卡状态...";
+            btnVirtualMic.Location = new Point(14, 152);
+            btnVirtualMic.Size = new Size(348, 32);
+            btnVirtualMic.FlatStyle = FlatStyle.Flat;
+            btnVirtualMic.BackColor = Color.FromArgb(14, 116, 144);
+            btnVirtualMic.ForeColor = Color.White;
+            btnVirtualMic.FlatAppearance.BorderSize = 0;
+            btnVirtualMic.Click += delegate { OnVirtualMicButtonClick(); };
+            this.Controls.Add(btnVirtualMic);
+
             txtPreview = new TextBox();
-            txtPreview.Location = new Point(14, 154);
+            txtPreview.Location = new Point(14, 192);
             txtPreview.Size = new Size(348, 84);
             txtPreview.Multiline = true;
             txtPreview.ReadOnly = true;
@@ -2363,13 +2445,12 @@ namespace PocketHubInput
                         if (reqActive)
                         {
                             phoneMicManualActive = true;
-                            liveMicAppName = "手机手动开麦";
+                            liveMicAppName = "语音转文字";
                             UpdateLiveMicState();
                         }
                         else
                         {
                             phoneMicManualActive = false;
-                            // If user explicitly pressed Stop on phone, stop active stream even if PC app still holds handle
                             StopLiveMicStream(true);
                         }
                     }
@@ -3211,24 +3292,23 @@ namespace PocketHubInput
 
         private static string ExtractFriendlyMicAppName(string regSubKeyName)
         {
-            if (string.IsNullOrEmpty(regSubKeyName)) return "电脑应用";
+            if (string.IsNullOrEmpty(regSubKeyName)) return "语音转文字";
             try
             {
-                // NonPackaged keys look like C:#Program Files#Google#Chrome#Application#chrome.exe
                 string s = regSubKeyName.Replace('#', '/');
                 int slash = s.LastIndexOf('/');
                 if (slash >= 0 && slash + 1 < s.Length) s = s.Substring(slash + 1);
                 if (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) s = s.Substring(0, s.Length - 4);
                 int under = s.IndexOf('_');
                 if (under > 0) s = s.Substring(0, under);
-                if (s.Equals("chrome", StringComparison.OrdinalIgnoreCase)) return "Chrome";
-                if (s.Equals("msedge", StringComparison.OrdinalIgnoreCase)) return "Edge";
-                if (s.Equals("wechat", StringComparison.OrdinalIgnoreCase)) return "微信";
-                if (s.Equals("qq", StringComparison.OrdinalIgnoreCase)) return "QQ";
+                if (s.Equals("chrome", StringComparison.OrdinalIgnoreCase)) return "Chrome 语音转文字";
+                if (s.Equals("msedge", StringComparison.OrdinalIgnoreCase)) return "Edge 语音转文字";
+                if (s.Equals("wechat", StringComparison.OrdinalIgnoreCase)) return "微信语音";
+                if (s.Equals("qq", StringComparison.OrdinalIgnoreCase)) return "QQ语音";
                 if (s.Length > 14) s = s.Substring(0, 14);
                 return s;
             }
-            catch { return "电脑应用"; }
+            catch { return "语音转文字"; }
         }
 
         private void CloseActiveMicTcp()
@@ -3245,14 +3325,205 @@ namespace PocketHubInput
             }
         }
 
+        private void RefreshVirtualMicButtonUi()
+        {
+            SafeUi(delegate
+            {
+                if (btnVirtualMic == null || btnVirtualMic.IsDisposed) return;
+                if (installingVbCable)
+                {
+                    btnVirtualMic.Text = "正在下载并启动 VB-Cable 虚拟声卡安装...";
+                    btnVirtualMic.BackColor = Color.FromArgb(180, 83, 9);
+                    return;
+                }
+                string cname;
+                int devId = VirtualMicPlayer.FindVirtualCableDeviceId(out cname);
+                if (devId < 0)
+                {
+                    btnVirtualMic.Text = "一键安装虚拟声卡（让手机变电脑麦克风）";
+                    btnVirtualMic.BackColor = Color.FromArgb(217, 119, 6);
+                }
+                else if (liveMicStreaming)
+                {
+                    btnVirtualMic.Text = "● 手机语音转文字收音中（降噪+AGC · 点此停止）";
+                    btnVirtualMic.BackColor = Color.FromArgb(220, 38, 38);
+                }
+                else
+                {
+                    btnVirtualMic.Text = "虚拟声卡已就绪（点此弹起手机语音收音）";
+                    btnVirtualMic.BackColor = Color.FromArgb(14, 116, 144);
+                }
+            });
+        }
+
+        private void OnVirtualMicButtonClick()
+        {
+            if (installingVbCable) return;
+            string cname;
+            int devId = VirtualMicPlayer.FindVirtualCableDeviceId(out cname);
+            if (devId < 0)
+            {
+                InstallVbCableOneClickAsync();
+                return;
+            }
+            if (liveMicStreaming)
+            {
+                phoneMicManualActive = false;
+                StopLiveMicStream(true);
+            }
+            else
+            {
+                if (GetActiveSessionsSnapshot().Count == 0)
+                {
+                    MessageBox.Show("尚未检测到已连接的手机，请先在手机打开极速远控并保持同一 Wi-Fi。", "手机虚拟麦克风");
+                    return;
+                }
+                phoneMicManualActive = true;
+                liveMicAppName = "语音转文字";
+                UpdateLiveMicState();
+            }
+        }
+
+        private void InstallVbCableOneClickAsync()
+        {
+            installingVbCable = true;
+            RefreshVirtualMicButtonUi();
+            AppendPreview("[一键安装虚拟声卡] 正在从官方下载 VB-Cable 驱动包...\r\n");
+            Thread t = new Thread(new ThreadStart(delegate
+            {
+                try
+                {
+                    ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls;
+                    string zipUrl = "";
+                    try
+                    {
+                        using (WebClient wc = new WebClient())
+                        {
+                            wc.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+                            string html = wc.DownloadString("https://vb-audio.com/Cable/");
+                            int idx = html.IndexOf("VBCABLE_Driver_Pack", StringComparison.OrdinalIgnoreCase);
+                            if (idx > 0)
+                            {
+                                int hrefStart = html.LastIndexOf("http", idx, StringComparison.OrdinalIgnoreCase);
+                                int hrefEnd = html.IndexOf(".zip", idx, StringComparison.OrdinalIgnoreCase);
+                                if (hrefStart >= 0 && hrefEnd > hrefStart && (hrefEnd - hrefStart) < 160)
+                                {
+                                    zipUrl = html.Substring(hrefStart, hrefEnd - hrefStart + 4);
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+
+                    string[] candidates = new string[]
+                    {
+                        zipUrl,
+                        "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip",
+                        "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip",
+                        "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip"
+                    };
+
+                    string tmpZip = Path.Combine(Path.GetTempPath(), "VBCABLE_Driver_Pack.zip");
+                    string extractDir = Path.Combine(Path.GetTempPath(), "pockethub_vbcable");
+                    bool downloaded = false;
+                    for (int i = 0; i < candidates.Length; i++)
+                    {
+                        if (string.IsNullOrEmpty(candidates[i])) continue;
+                        try
+                        {
+                            using (WebClient wc = new WebClient())
+                            {
+                                wc.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+                                wc.DownloadFile(candidates[i], tmpZip);
+                                if (File.Exists(tmpZip) && new FileInfo(tmpZip).Length > 200000)
+                                {
+                                    downloaded = true;
+                                    break;
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+
+                    if (!downloaded)
+                    {
+                        AppendPreview("[一键安装虚拟声卡] 自动下载失败，正在为你打开官网手动下载页...\r\n");
+                        try { Process.Start("https://vb-audio.com/Cable/"); } catch { }
+                        SafeUi(delegate { MessageBox.Show("网络暂时无法直连官方下载地址，已为你打开 VB-Cable 官网页面，下载解压后右键以管理员身份运行 VBCABLE_Setup_x64.exe 即可。", "一键安装虚拟声卡"); });
+                        return;
+                    }
+
+                    AppendPreview("[一键安装虚拟声卡] 下载完成，正在解压并启动管理员安装向导...\r\n");
+                    if (Directory.Exists(extractDir))
+                    {
+                        try { Directory.Delete(extractDir, true); } catch { }
+                    }
+                    Directory.CreateDirectory(extractDir);
+
+                    ProcessStartInfo ps = new ProcessStartInfo();
+                    ps.FileName = "powershell";
+                    ps.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -Path '" + tmpZip + "' -DestinationPath '" + extractDir + "' -Force\"";
+                    ps.UseShellExecute = false;
+                    ps.CreateNoWindow = true;
+                    using (Process p = Process.Start(ps))
+                    {
+                        p.WaitForExit(15000);
+                    }
+
+                    string setupExe = Path.Combine(extractDir, Environment.Is64BitOperatingSystem ? "VBCABLE_Setup_x64.exe" : "VBCABLE_Setup.exe");
+                    if (!File.Exists(setupExe))
+                    {
+                        string[] found = Directory.GetFiles(extractDir, "VBCABLE_Setup*.exe", SearchOption.AllDirectories);
+                        for (int i = 0; i < found.Length; i++)
+                        {
+                            if (Environment.Is64BitOperatingSystem && found[i].IndexOf("x64", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                setupExe = found[i];
+                                break;
+                            }
+                            setupExe = found[i];
+                        }
+                    }
+
+                    if (!File.Exists(setupExe))
+                    {
+                        AppendPreview("[一键安装虚拟声卡] 未在压缩包中找到安装程序，请前往官网下载。\r\n");
+                        try { Process.Start("https://vb-audio.com/Cable/"); } catch { }
+                        return;
+                    }
+
+                    ProcessStartInfo runSetup = new ProcessStartInfo();
+                    runSetup.FileName = setupExe;
+                    runSetup.WorkingDirectory = Path.GetDirectoryName(setupExe);
+                    runSetup.UseShellExecute = true;
+                    runSetup.Verb = "runas";
+                    Process.Start(runSetup);
+
+                    AppendPreview("[一键安装虚拟声卡] 已启动安装程序！请点击 Install Driver，装完后重启电脑即可自动生效。\r\n");
+                }
+                catch (Exception ex)
+                {
+                    AppendPreview("[一键安装虚拟声卡异常: " + ex.Message + "]\r\n");
+                }
+                finally
+                {
+                    installingVbCable = false;
+                    RefreshVirtualMicButtonUi();
+                }
+            }));
+            t.IsBackground = true;
+            t.Start();
+        }
+
         private void StopLiveMicStream(bool notifyPhones)
         {
             liveMicStreaming = false;
             CloseActiveMicTcp();
             if (notifyPhones)
             {
-                BroadcastLineToAllPhones("{"type":"mic_stream_cmd","active":false,"app":""}");
+                BroadcastLineToAllPhones("{\"type\":\"mic_stream_cmd\",\"active\":false,\"app\":\"\"}");
             }
+            RefreshVirtualMicButtonUi();
         }
 
         private void UpdateLiveMicState()
@@ -3270,15 +3541,15 @@ namespace PocketHubInput
                     if (!warnedNoVbCable)
                     {
                         warnedNoVbCable = true;
-                        AppendPreview("[虚拟麦克风提示] 未检测到 VB-Cable 虚拟声卡（CABLE Input），请先安装免费官方 VB-Cable 后重启电脑即可把手机变成电脑麦克风！
-");
+                        AppendPreview("[虚拟麦克风提示] 未检测到 VB-Cable 虚拟声卡，请直接点击上方橙色按钮「一键安装虚拟声卡」即可自动安装！\r\n");
                     }
-                    BroadcastLineToAllPhones("{"type":"mic_stream_status","ok":false,"msg":"电脑未装 VB-Cable 虚拟声卡"}");
+                    BroadcastLineToAllPhones("{\"type\":\"mic_stream_status\",\"ok\":false,\"msg\":\"请在电脑端点「一键安装虚拟声卡」\"}");
+                    RefreshVirtualMicButtonUi();
                     return;
                 }
 
                 liveMicStreaming = true;
-                string app = string.IsNullOrEmpty(liveMicAppName) ? "电脑麦克风" : liveMicAppName;
+                string app = string.IsNullOrEmpty(liveMicAppName) ? "语音转文字" : liveMicAppName;
                 JavaScriptSerializer js = new JavaScriptSerializer();
                 Dictionary<string, object> cmd = new Dictionary<string, object>();
                 cmd["type"] = "mic_stream_cmd";
@@ -3286,8 +3557,8 @@ namespace PocketHubInput
                 cmd["app"] = app;
                 BroadcastLineToAllPhones(js.Serialize(cmd));
 
-                AppendPreview("[手机虚拟麦克风已自动开启 -> " + app + " (" + cableName + ")]
-");
+                RefreshVirtualMicButtonUi();
+                AppendPreview("[手机虚拟麦克风已开启(降噪+AGC优化) -> " + app + " (" + cableName + ")]\r\n");
                 string targetPhoneIp = sessions[0].Ip;
                 Thread t = new Thread(new ThreadStart(delegate { MicStreamReceiverWorker(targetPhoneIp, devId); }));
                 t.IsBackground = true;
@@ -3295,15 +3566,16 @@ namespace PocketHubInput
             }
             else if (!shouldBeActive && liveMicStreaming)
             {
-                AppendPreview("[电脑麦克风已关闭，手机收音自动停止]
-");
+                AppendPreview("[电脑麦克风已关闭，手机收音自动停止]\r\n");
                 StopLiveMicStream(true);
             }
         }
 
         private void PcMicUsageMonitorWorker()
         {
+            RefreshVirtualMicButtonUi();
             bool lastDetected = false;
+            int uiTick = 0;
             while (appRunning)
             {
                 try
@@ -3326,11 +3598,12 @@ namespace PocketHubInput
                     }
                     else if (nowInUse && !liveMicStreaming && GetActiveSessionsSnapshot().Count > 0)
                     {
-                        // Phone connected after PC mic was already opened
                         UpdateLiveMicState();
                     }
                 }
                 catch { }
+                uiTick++;
+                if (uiTick % 12 == 0) RefreshVirtualMicButtonUi();
                 Thread.Sleep(350);
             }
         }
@@ -3390,13 +3663,12 @@ namespace PocketHubInput
 
                         if (!player.Open(waveOutDevId, sampleRate))
                         {
-                            AppendPreview("[虚拟麦克风打开失败，设备 ID=" + waveOutDevId + "]
-");
+                            AppendPreview("[虚拟麦克风打开失败，设备 ID=" + waveOutDevId + "]\r\n");
                             Thread.Sleep(500);
                             continue;
                         }
 
-                        byte[] pcmBuf = new byte[1280]; // 40ms @ 16kHz 16-bit mono
+                        byte[] pcmBuf = new byte[1280];
                         while (appRunning && liveMicStreaming && tc.Connected)
                         {
                             int n = ns.Read(pcmBuf, 0, pcmBuf.Length);
