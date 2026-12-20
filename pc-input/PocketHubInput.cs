@@ -1573,8 +1573,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 45;
-        private const string CURRENT_VERSION_NAME = "1.9.18";
+        private const int CURRENT_VERSION_CODE = 46;
+        private const string CURRENT_VERSION_NAME = "1.9.19";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -2790,9 +2790,9 @@ namespace PocketHubInput
                                         VirtualMicPlayer p = activeMicPlayer;
                                         int preMs = (p != null) ? p.FlushPreRoll(secSnap) : 0;
                                         lastFlushedPreRollMs = preMs;
-                                        if (preMs > 0) AppendPreview("[豆包录音已就绪 · 已智能去静音并补录前 " + preMs + "ms 语音]\r\n");
+                                        if (p == null) AppendPreview("[提示：当前无预录音频，请确认已勾选“麦克风常驻热待机”且手机已连接]\r\n");
+                                        else if (preMs > 0) AppendPreview("[豆包录音已就绪 · 已智能去静音并补录前 " + preMs + "ms 语音]\r\n");
                                         else AppendPreview("[豆包录音已就绪 · 前段无声，已保持 0 延迟实时收音]\r\n");
-                                        else AppendPreview("[提示：当前无预录音频，请确认已勾选“麦克风常驻热待机”且手机已连接]\r\n");
                                     }
                                     catch { }
                                 }));
