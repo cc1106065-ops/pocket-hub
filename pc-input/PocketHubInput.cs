@@ -1573,8 +1573,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 47;
-        private const string CURRENT_VERSION_NAME = "1.9.20";
+        private const int CURRENT_VERSION_CODE = 48;
+        private const string CURRENT_VERSION_NAME = "1.9.21";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -1620,6 +1620,8 @@ namespace PocketHubInput
         private volatile VirtualMicPlayer activeMicPlayer = null;
         private volatile bool voiceCtrlWinActive = false;
         private volatile int lastFlushedPreRollMs = 0;
+        private IntPtr lastVoiceBoundHwnd = IntPtr.Zero;
+        private volatile bool rebindingDoubaoVoice = false;
         private string voiceHotkeyMode = "doubao_ralt";
         private const string APP_REG_PATH = @"Software\PocketHubInput";
         private static readonly string[] VOICE_HOTKEY_KEYS = new string[]
@@ -2774,6 +2776,11 @@ namespace PocketHubInput
                     bool doubaoVisNow = Win32Input.IsDoubaoVoiceVisible();
                     if (doubaoVisNow && !wasDoubaoVis)
                     {
+                        IntPtr fgStart = Win32Input.GetForegroundWindow();
+                        if (fgStart != IntPtr.Zero && fgStart != selfHwnd && !Win32Input.IsIgnoredLockWindow(fgStart))
+                        {
+                            lastVoiceBoundHwnd = fgStart;
+                        }
                         long nowTick = Environment.TickCount & 0x7FFFFFFF;
                         if (Math.Abs(nowTick - lastAutoPreRollMs) > 800)
                         {
@@ -2809,23 +2816,67 @@ namespace PocketHubInput
                     }
                     wasDoubaoVis = doubaoVisNow;
 
-                    // 2. Monitor mouse click to switch lock ONLY when clicking a real blinking cursor / editable box
+                    // 2. Monitor mouse click: switch lock on editable cursor AND seamlessly rebind active Doubao voice!
                     bool down = Win32Input.IsLeftMouseDown();
-                    if (down && !wasDown && lockInputEnabled)
+                    if (down && !wasDown)
                     {
                         bool ibeamAtClick = Win32Input.IsIBeamCursor();
                         // Wait briefly for click release / focus settle (max 180ms)
                         for (int w = 0; w < 6 && Win32Input.IsLeftMouseDown(); w++) Thread.Sleep(25);
                         Thread.Sleep(85);
                         IntPtr fg = Win32Input.GetForegroundWindow();
-                        if (fg != IntPtr.Zero && fg != selfHwnd)
+                        if (fg != IntPtr.Zero && fg != selfHwnd && !Win32Input.IsIgnoredLockWindow(fg))
                         {
                             bool hasCaret = Win32Input.WindowHasCaret(fg);
                             bool isEditable = hasCaret || Win32Input.IsFocusedEditableControl();
                             if (ibeamAtClick || isEditable)
                             {
                                 UnpinViewWindow();
-                                SetLockTarget(fg);
+                                if (lockInputEnabled)
+                                {
+                                    SetLockTarget(fg);
+                                }
+                                // Seamless Doubao voice handoff: if Doubao is currently listening on another window,
+                                // cleanly stop old TSF session and re-open it on the new window automatically!
+                                if (Win32Input.IsDoubaoVoiceVisible() && fg != lastVoiceBoundHwnd && !rebindingDoubaoVoice)
+                                {
+                                    rebindingDoubaoVoice = true;
+                                    lastVoiceBoundHwnd = fg;
+                                    IntPtr targetWin = fg;
+                                    Thread rt = new Thread(new ThreadStart(delegate
+                                    {
+                                        try
+                                        {
+                                            lock (win32InputLock)
+                                            {
+                                                Win32Input.TriggerDoubaoVoiceDirect(false);
+                                            }
+                                            for (int waitIdx = 0; waitIdx < 16 && Win32Input.IsDoubaoVoiceVisible(); waitIdx++)
+                                            {
+                                                Thread.Sleep(25);
+                                            }
+                                            Thread.Sleep(55);
+                                            lock (win32InputLock)
+                                            {
+                                                if (Win32Input.IsWindow(targetWin))
+                                                {
+                                                    Win32Input.FocusWindow(targetWin);
+                                                    Thread.Sleep(45);
+                                                    Win32Input.TriggerDoubaoVoiceDirect(true);
+                                                }
+                                            }
+                                            string winName = Win32Input.GetWindowTitleShort(targetWin);
+                                            AppendPreview("[语音无缝接力 -> 已自动切换并重连豆包到: " + winName + "]\r\n");
+                                        }
+                                        catch { }
+                                        finally
+                                        {
+                                            rebindingDoubaoVoice = false;
+                                        }
+                                    }));
+                                    rt.IsBackground = true;
+                                    rt.Start();
+                                }
                             }
                             else
                             {
