@@ -104,6 +104,7 @@ internal object RemoteControlServer {
     @Volatile var pcLockedTitle: String = ""
         private set
     @Volatile var lastRttMs: Long = -1L
+    @Volatile var onProfileDataReceived: ((String) -> Unit)? = null
         private set
 
     private class ClientSession(
@@ -219,6 +220,8 @@ internal object RemoteControlServer {
                                 pcLockedTitle = obj.optString("title", "")
                                 notifyStatus()
                             }
+                        } else if (line.contains("\"profile_data\"")) {
+                            onProfileDataReceived?.invoke(line)
                         }
                     }
                 }
@@ -334,6 +337,21 @@ internal object RemoteControlServer {
     fun sendRttPing() {
         if (clients.isEmpty()) return
         broadcastLine("{\"type\":\"rtt_ping\",\"ts\":${System.currentTimeMillis()}}")
+    }
+
+    fun sendProfilePush(updatedAt: Long, rawB64: String, force: Boolean = false) {
+        if (clients.isEmpty()) return
+        broadcastLine(JSONObject().apply {
+            put("type", "profile_push")
+            put("updatedAt", updatedAt)
+            put("force", force)
+            put("raw", rawB64)
+        }.toString())
+    }
+
+    fun sendProfilePull(sinceTs: Long) {
+        if (clients.isEmpty()) return
+        broadcastLine("{\"type\":\"profile_pull\",\"since\":$sinceTs}")
     }
 
     private fun runHeartbeatLoop() {

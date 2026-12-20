@@ -22,6 +22,7 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         RemoteControlServer.start()
         RemoteStreamServer.start()
+        CloudSyncManager.init(this)
 
         setContent {
             val prefs = remember { getSharedPreferences("remote_hub_prefs", Context.MODE_PRIVATE) }

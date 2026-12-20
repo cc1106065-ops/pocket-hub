@@ -616,8 +616,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 19;
-        private const string CURRENT_VERSION_NAME = "1.5.4";
+        private const int CURRENT_VERSION_CODE = 21;
+        private const string CURRENT_VERSION_NAME = "1.5.6";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -655,6 +655,51 @@ namespace PocketHubInput
         private TcpClient activeTcp;
         private StreamWriter activeWriter;
         private readonly object tcpLock = new object();
+        private readonly object profileSyncLock = new object();
+        private long savedProfileUpdatedAt = 0;
+        private string savedProfileRaw = "";
+        private string ProfileSyncFilePath()
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PocketHubInput");
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            return Path.Combine(dir, "sync_profile.dat");
+        }
+        private void LoadSavedProfileSync()
+        {
+            try
+            {
+                lock (profileSyncLock)
+                {
+                    string p = ProfileSyncFilePath();
+                    if (!File.Exists(p)) return;
+                    string[] lines = File.ReadAllLines(p, Encoding.UTF8);
+                    if (lines.Length >= 2)
+                    {
+                        long ts;
+                        if (long.TryParse(lines[0].Trim(), out ts))
+                        {
+                            savedProfileUpdatedAt = ts;
+                            savedProfileRaw = lines[1].Trim();
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+        private void SaveProfileSync(long ts, string rawB64, bool force)
+        {
+            try
+            {
+                lock (profileSyncLock)
+                {
+                    if (!force && ts <= savedProfileUpdatedAt) return;
+                    savedProfileUpdatedAt = ts;
+                    savedProfileRaw = rawB64;
+                    File.WriteAllLines(ProfileSyncFilePath(), new string[] { ts.ToString(), rawB64 }, Encoding.UTF8);
+                }
+            }
+            catch { }
+        }
         private bool forceExit = false;
 
         public MainForm(bool trayMode)
@@ -1436,6 +1481,35 @@ namespace PocketHubInput
                         {
                             long ts = obj.ContainsKey("ts") ? Convert.ToInt64(obj["ts"]) : 0;
                             try { lock (tcpLock) { if (activeWriter != null) activeWriter.WriteLine("{\"type\":\"rtt_pong\",\"ts\":" + ts + "}"); } } catch { break; }
+                        }
+                        else if (type == "profile_push")
+                        {
+                            long ts = obj.ContainsKey("updatedAt") ? Convert.ToInt64(obj["updatedAt"]) : 0;
+                            bool force = obj.ContainsKey("force") && Convert.ToBoolean(obj["force"]);
+                            string rawB64 = obj.ContainsKey("raw") ? Convert.ToString(obj["raw"]) : "";
+                            if (ts > 0 && !string.IsNullOrEmpty(rawB64))
+                            {
+                                SaveProfileSync(ts, rawB64, force);
+                            }
+                        }
+                        else if (type == "profile_pull")
+                        {
+                            long since = obj.ContainsKey("since") ? Convert.ToInt64(obj["since"]) : 0;
+                            if (savedProfileUpdatedAt == 0) LoadSavedProfileSync();
+                            string respRaw = "";
+                            long respTs = 0;
+                            lock (profileSyncLock)
+                            {
+                                if (savedProfileUpdatedAt > since && !string.IsNullOrEmpty(savedProfileRaw))
+                                {
+                                    respTs = savedProfileUpdatedAt;
+                                    respRaw = savedProfileRaw;
+                                }
+                            }
+                            if (respTs > 0 && !string.IsNullOrEmpty(respRaw))
+                            {
+                                try { lock (tcpLock) { if (activeWriter != null) activeWriter.WriteLine("{\"type\":\"profile_data\",\"updatedAt\":" + respTs + ",\"raw\":\"" + respRaw + "\"}"); } } catch { break; }
+                            }
                         }
                         else if (type == "mouse_move")
                         {

@@ -120,6 +120,17 @@ internal fun VoiceDockPanel(
     val curVibeLevel by rememberUpdatedState(vibrateLevel)
     val curIsConnected by rememberUpdatedState(isConnected)
 
+    val cloudSyncTick = CloudSyncManager.syncVersionTick.intValue
+    LaunchedEffect(cloudSyncTick) {
+        if (cloudSyncTick <= 0) return@LaunchedEffect
+        styleMode = prefs.getString("voice_style_mode", "CIRCLE") ?: "CIRCLE"
+        tapToggleMode = prefs.getBoolean("voice_tap_toggle", true)
+        autoEnter = prefs.getBoolean("voice_auto_enter", false)
+        engine = prefs.getString("voice_engine", "CLOUD") ?: "CLOUD"
+        apiUrl = prefs.getString("voice_api_url", "https://api.siliconflow.cn/v1/audio/transcriptions") ?: "https://api.siliconflow.cn/v1/audio/transcriptions"
+        apiModel = prefs.getString("voice_api_model", "FunAudioLLM/SenseVoiceSmall") ?: "FunAudioLLM/SenseVoiceSmall"
+    }
+
     DisposableEffect(Unit) {
         onDispose { VoiceAsrEngine.release() }
     }

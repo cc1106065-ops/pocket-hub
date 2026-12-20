@@ -1,6 +1,8 @@
 package com.pockethub.remote
 
+import android.app.Activity
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -35,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
@@ -385,6 +388,7 @@ internal fun TouchpadSyncView(
     var dragDirection by remember { mutableIntStateOf(0) }
 
     DisposableEffect(Unit) {
+        (context as? Activity)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         RemoteControlServer.start()
         val listener: () -> Unit = { statusTick += 1 }
         RemoteControlServer.addStatusListener(listener)
@@ -392,6 +396,29 @@ internal fun TouchpadSyncView(
             pendingTapJob?.cancel()
             RemoteControlServer.removeStatusListener(listener)
         }
+    }
+
+    val cloudSyncTick = CloudSyncManager.syncVersionTick.intValue
+    LaunchedEffect(cloudSyncTick) {
+        if (cloudSyncTick <= 0) return@LaunchedEffect
+        buttons = if (prefs.contains(KEY_PAD_BUTTONS)) loadPadButtons(prefs.getString(KEY_PAD_BUTTONS, "")) else defaultPadButtons()
+        singleTapCode = prefs.getString("pad_single_tap", "COPY") ?: "COPY"
+        doubleTapCode = prefs.getString("pad_double_tap", "PASTE") ?: "PASTE"
+        longPressCode = prefs.getString("pad_long_press", "SELECT_ALL") ?: "SELECT_ALL"
+        doubleTapMs = prefs.getInt("pad_double_tap_ms", 260).coerceIn(150, 500)
+        afterDoubleTapCode = prefs.getString("pad_after_double_tap", "ENTER") ?: "ENTER"
+        afterDoubleTapWindowMs = prefs.getInt("pad_after_double_tap_ms", 1000).coerceIn(300, 3000)
+        syncEnabled = prefs.getBoolean("sync_enabled", true)
+        scrollSpeed = prefs.getFloat("scroll_speed", 1.6f).coerceIn(0.4f, 5.0f)
+        naturalScroll = prefs.getBoolean("natural_scroll", true)
+        autoClearIdle = prefs.getBoolean("auto_clear_idle", true)
+        vibrateEnabled = prefs.getBoolean("pad_vibrate_enabled", true)
+        vibrateLevel = prefs.getInt("pad_vibrate_level", 1).coerceIn(0, 3)
+        btnLongPressAction = prefs.getString("pad_btn_lp_action_v2", "NONE") ?: "NONE"
+        autoFocusOnScroll = prefs.getBoolean("pad_auto_focus_scroll", true)
+        voiceMode = prefs.getBoolean("pad_voice_mode", false)
+        voiceHeightPct = prefs.getFloat("pad_voice_height_pct", 0.46f).coerceIn(0.28f, 0.72f)
+        btnLongPressMs = prefs.getInt("pad_btn_lp_ms", 480).coerceIn(300, 800)
     }
 
     LaunchedEffect(lastInputAtMs, autoClearIdle) {
@@ -1007,6 +1034,74 @@ internal fun TouchpadSyncView(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    // ☁ 多手机在线云端同步（改即传 + 每5秒自动检测，新手机默认只拉取绝不覆盖）
+                    var autoSyncOn by remember(showPadSettings) { mutableStateOf(CloudSyncManager.isAutoSyncEnabled(context)) }
+                    var ghTokenInput by remember(showPadSettings) { mutableStateOf(CloudSyncManager.getGithubToken(context)) }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(p.cardInner)
+                            .border(1.dp, p.green.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                            .padding(9.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("☁ 在线云端同步（每 5 秒自动检测）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.green)
+                                Text(CloudSyncManager.syncStatusText.value, fontSize = 10.sp, color = p.textSub, maxLines = 2)
+                            }
+                            Switch(
+                                checked = autoSyncOn,
+                                onCheckedChange = { on ->
+                                    autoSyncOn = on
+                                    CloudSyncManager.setAutoSyncEnabled(context, on)
+                                },
+                                colors = SwitchDefaults.colors(checkedThumbColor = p.green, checkedTrackColor = p.green.copy(alpha = 0.35f))
+                            )
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(p.green.copy(alpha = 0.2f))
+                                    .border(1.dp, p.green, RoundedCornerShape(8.dp))
+                                    .clickable { CloudSyncManager.uploadNow(context, force = true, showToast = true) }
+                                    .padding(vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("⬆ 上传本机配置", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = p.green)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(p.cyan.copy(alpha = 0.18f))
+                                    .border(1.dp, p.cyan, RoundedCornerShape(8.dp))
+                                    .clickable { CloudSyncManager.pullNow(context, showToast = true) }
+                                    .padding(vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("⬇ 拉取云端配置", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                            }
+                        }
+                        OutlinedTextField(
+                            value = ghTokenInput,
+                            onValueChange = {
+                                ghTokenInput = it
+                                CloudSyncManager.setGithubToken(context, it)
+                            },
+                            label = { Text("GitHub Token（可选：填后支持跨网公网上传，连电脑免填）", fontSize = 10.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
                     // 独立悬浮按钮管理
                     Text("独立悬浮按钮（滑选松手触发 · 点下方按钮微调位置/大小）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
                     Row(
