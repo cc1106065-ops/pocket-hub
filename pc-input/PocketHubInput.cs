@@ -478,8 +478,13 @@ namespace PocketHubInput
                             {
                                 for (int i = 0; i < ranges.Length; i++)
                                 {
-                                    string t = ranges[i].GetText(1);
-                                    if (!string.IsNullOrEmpty(t)) return true;
+                                    if (ranges[i].CompareEndpoints(TextPatternRangeEndpoint.Start, ranges[i], TextPatternRangeEndpoint.End) == 0) continue;
+                                    string t = ranges[i].GetText(4);
+                                    if (!string.IsNullOrEmpty(t))
+                                    {
+                                        string clean = t.Replace("\r", "").Replace("\n", "").Replace("\u200B", "").Replace("\uFEFF", "");
+                                        if (clean.Length > 0) return true;
+                                    }
                                 }
                             }
                         }
@@ -580,6 +585,92 @@ namespace PocketHubInput
                 SetWindowPos(hWnd, topMost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
             catch { }
+        }
+
+        private delegate bool EnumWinProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWinProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+
+        [DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        private const uint WM_LBUTTONDOWN = 0x0201;
+        private const uint WM_LBUTTONUP = 0x0202;
+
+        public static bool IsDoubaoVoiceVisible()
+        {
+            try
+            {
+                IntPtr wave = FindWindow("OimeVoiceWaveWindow", null);
+                return wave != IntPtr.Zero && IsWindowVisible(wave);
+            }
+            catch { return false; }
+        }
+
+        public static bool TriggerDoubaoVoiceDirect(bool wantStart)
+        {
+            try
+            {
+                bool isVis = IsDoubaoVoiceVisible();
+                if (wantStart && isVis) return true;
+                if (!wantStart && !isVis) return true;
+
+                IntPtr bar = IntPtr.Zero;
+                RECT barRect = new RECT();
+                EnumWindows(delegate(IntPtr h, IntPtr l)
+                {
+                    if (IsWindowVisible(h))
+                    {
+                        StringBuilder sb = new StringBuilder(64);
+                        GetClassName(h, sb, sb.Capacity);
+                        if (sb.ToString() == "OimeDirectUIWindow")
+                        {
+                            RECT r;
+                            if (GetWindowRect(h, out r))
+                            {
+                                int w = r.Right - r.Left;
+                                int ht = r.Bottom - r.Top;
+                                if (w >= 100 && w <= 320 && ht >= 24 && ht <= 75)
+                                {
+                                    bar = h;
+                                    barRect = r;
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }, IntPtr.Zero);
+
+                if (bar == IntPtr.Zero) return false;
+                int bw = barRect.Right - barRect.Left;
+                int bh = barRect.Bottom - barRect.Top;
+                int dx = (bw * 52) / 178;
+                if (dx < 10) dx = 52;
+                int cy = bh / 2;
+                IntPtr lp = new IntPtr((cy << 16) | (dx & 0xFFFF));
+                PostMessage(bar, WM_LBUTTONDOWN, new IntPtr(1), lp);
+                Thread.Sleep(45);
+                PostMessage(bar, WM_LBUTTONUP, IntPtr.Zero, lp);
+
+                if (!wantStart)
+                {
+                    Thread.Sleep(120);
+                    if (IsDoubaoVoiceVisible())
+                    {
+                        SendSingleVk(VK_ESCAPE);
+                    }
+                }
+                return true;
+            }
+            catch { return false; }
         }
 
         public static bool IsCtrlWinPressed()
@@ -1420,8 +1511,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 42;
-        private const string CURRENT_VERSION_NAME = "1.9.15";
+        private const int CURRENT_VERSION_CODE = 43;
+        private const string CURRENT_VERSION_NAME = "1.9.16";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -1450,7 +1541,7 @@ namespace PocketHubInput
         private ComboBox cmbPreRoll;
         private volatile int preRollSeconds = 1;
         private CheckBox chkBgNoSteal;
-        private volatile bool bgInputNoSteal = true;
+        private volatile bool bgInputNoSteal = false;
         private Button btnAdminElevate;
         private IntPtr pinnedViewHwnd = IntPtr.Zero;
         private static readonly string[] PREROLL_LABELS = new string[]
@@ -1890,40 +1981,28 @@ namespace PocketHubInput
             };
             this.Controls.Add(chkBgNoSteal);
 
-            bool isAdmin = IsRunningAsAdmin();
             btnAdminElevate = new Button();
-            btnAdminElevate.Text = isAdmin ? "✓ 已获管理员权限（豆包 Ctrl+Win 热键畅通）" : "⚠ 点击以管理员运行（解决手机触发豆包无反应）";
+            btnAdminElevate.Text = "测试直触豆包语音（免按键 · 绕过热键拦截）";
             btnAdminElevate.Location = new Point(14, 302);
             btnAdminElevate.Size = new Size(348, 28);
             btnAdminElevate.FlatStyle = FlatStyle.Flat;
-            btnAdminElevate.BackColor = isAdmin ? Color.FromArgb(20, 83, 45) : Color.FromArgb(180, 83, 9);
+            btnAdminElevate.BackColor = Color.FromArgb(14, 116, 144);
             btnAdminElevate.ForeColor = Color.White;
             btnAdminElevate.FlatAppearance.BorderSize = 0;
             btnAdminElevate.Click += delegate
             {
-                if (IsRunningAsAdmin())
+                Thread t = new Thread(new ThreadStart(delegate
                 {
-                    AppendPreview("[当前已是管理员权限，直接测试发送 Ctrl+Win...]\r\n");
-                    Thread t = new Thread(new ThreadStart(delegate
+                    try
                     {
-                        try
-                        {
-                            lock (win32InputLock)
-                            {
-                                EnsureLockedFocusBeforeTyping();
-                                Thread.Sleep(40);
-                                Win32Input.SendVoiceCombo(new ushort[] { 0xA2 }, 0x5B);
-                            }
-                        }
-                        catch { }
-                    }));
-                    t.IsBackground = true;
-                    t.Start();
-                }
-                else
-                {
-                    RestartAsAdmin();
-                }
+                        bool vis = Win32Input.IsDoubaoVoiceVisible();
+                        bool ok = Win32Input.TriggerDoubaoVoiceDirect(!vis);
+                        AppendPreview(ok ? ("[直触豆包语音成功 -> " + (!vis ? "已开启" : "已停止") + "]\r\n") : "[未找到可见的豆包状态栏(OimeDirectUIWindow)，请确认豆包状态栏已显示]\r\n");
+                    }
+                    catch { }
+                }));
+                t.IsBackground = true;
+                t.Start();
             };
             this.Controls.Add(btnAdminElevate);
 
@@ -2450,13 +2529,13 @@ namespace PocketHubInput
                 {
                     if (key != null)
                     {
-                        object v = key.GetValue("BgInputNoSteal");
+                        object v = key.GetValue("BgInputNoStealV2");
                         if (v != null) return Convert.ToInt32(v) != 0;
                     }
                 }
             }
             catch { }
-            return true;
+            return false;
         }
 
         private void SaveBgNoSteal(bool enabled)
@@ -2465,7 +2544,7 @@ namespace PocketHubInput
             {
                 using (RegistryKey key = Registry.CurrentUser.CreateSubKey(APP_REG_PATH))
                 {
-                    if (key != null) key.SetValue("BgInputNoSteal", enabled ? 1 : 0, RegistryValueKind.DWord);
+                    if (key != null) key.SetValue("BgInputNoStealV2", enabled ? 1 : 0, RegistryValueKind.DWord);
                 }
             }
             catch { }
@@ -2674,19 +2753,10 @@ namespace PocketHubInput
                                 UnpinViewWindow();
                                 SetLockTarget(fg);
                             }
-                            else if (bgInputNoSteal)
+                            else
                             {
-                                IntPtr curLocked;
-                                lock (lockTargetSync) { curLocked = lockedHwnd; }
-                                if (curLocked != IntPtr.Zero && curLocked != fg && Win32Input.IsWindow(curLocked))
-                                {
-                                    // User brought another window forward just to view it -> keep it visually on top, return focus to locked window behind it!
-                                    PinViewWindowAboveLocked(fg);
-                                    lock (win32InputLock)
-                                    {
-                                        Win32Input.FocusWindow(curLocked);
-                                    }
-                                }
+                                // Non-editable click: keep lockedHwnd unchanged, NEVER auto-pin browser/other windows on top!
+                                UnpinViewWindow();
                             }
                         }
                     }
@@ -3185,13 +3255,16 @@ namespace PocketHubInput
                                             }
                                             EnsureLockedFocusBeforeTyping();
                                             Thread.Sleep(35);
-                                            Win32Input.SendVoiceCombo(new ushort[] { 0xA2 }, 0x5B);
+                                            bool directOk = Win32Input.TriggerDoubaoVoiceDirect(true);
+                                            if (!directOk)
+                                            {
+                                                Win32Input.TriggerVoiceImeHotkey(voiceHotkeyMode, true);
+                                            }
                                         }
                                         Thread.Sleep(105);
                                         VirtualMicPlayer p = activeMicPlayer;
                                         int preMs = (p != null && secSnap > 0) ? p.FlushPreRoll(secSnap) : 0;
-                                        string admNote = IsRunningAsAdmin() ? "" : " (未提权如豆包无响应请点上方管理员按钮)";
-                                        AppendPreview("[语音开始 Ctrl+Win · 补录前 " + preMs + "ms" + admNote + "]\r\n");
+                                        AppendPreview("[语音已直触开启 · 已补录前 " + preMs + "ms 音频]\r\n");
                                     }
                                     catch { }
                                 }));
@@ -3209,12 +3282,16 @@ namespace PocketHubInput
                                         Thread.Sleep(waitTail);
                                         lock (win32InputLock)
                                         {
-                                            Win32Input.SendVoiceCombo(new ushort[] { 0xA2 }, 0x5B);
+                                            bool directOk = Win32Input.TriggerDoubaoVoiceDirect(false);
+                                            if (!directOk)
+                                            {
+                                                Win32Input.TriggerVoiceImeHotkey(voiceHotkeyMode, false);
+                                            }
                                         }
                                         Thread.Sleep(60);
                                         VirtualMicPlayer p = activeMicPlayer;
                                         if (p != null) p.ResetWaveQueue();
-                                        AppendPreview("[语音停止 Ctrl+Win · 尾音已播完并归零延迟]\r\n");
+                                        AppendPreview("[语音已直触停止 · 尾音已播完并归零延迟]\r\n");
                                     }
                                     catch { }
                                 }));
