@@ -616,8 +616,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 16;
-        private const string CURRENT_VERSION_NAME = "1.5.1";
+        private const int CURRENT_VERSION_CODE = 17;
+        private const string CURRENT_VERSION_NAME = "1.5.2";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
