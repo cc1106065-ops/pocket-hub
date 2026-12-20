@@ -296,7 +296,8 @@ internal object RemoteControlServer {
     }
 
     fun sendPadTouch(active: Boolean) {
-        broadcast(JSONObject().apply {
+        if (clients.isEmpty()) return
+        broadcastLine(JSONObject().apply {
             put("type", "pad_touch")
             put("active", active)
         }.toString())
