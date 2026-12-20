@@ -358,9 +358,6 @@ namespace PocketHubInput
         [DllImport("user32.dll")]
         public static extern uint GetClipboardSequenceNumber();
 
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-
         public static bool IsConsoleOrTerminalWindow(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero) return false;
@@ -885,12 +882,291 @@ namespace PocketHubInput
         }
     }
 
+
+    internal sealed class VirtualMicPlayer : IDisposable
+    {
+        private const uint CALLBACK_NULL = 0x00000000;
+        private const uint WHDR_DONE = 0x00000001;
+        private const uint WHDR_PREPARED = 0x00000002;
+        private const int SLOT_COUNT = 12;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WAVEOUTCAPS
+        {
+            public ushort wMid;
+            public ushort wPid;
+            public uint vDriverVersion;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string szPname;
+            public uint dwFormats;
+            public ushort wChannels;
+            public ushort wReserved1;
+            public uint dwSupport;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WAVEFORMATEX
+        {
+            public ushort wFormatTag;
+            public ushort nChannels;
+            public uint nSamplesPerSec;
+            public uint nAvgBytesPerSec;
+            public ushort nBlockAlign;
+            public ushort wBitsPerSample;
+            public ushort cbSize;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WAVEHDR
+        {
+            public IntPtr lpData;
+            public uint dwBufferLength;
+            public uint dwBytesRecorded;
+            public IntPtr dwUser;
+            public uint dwFlags;
+            public uint dwLoops;
+            public IntPtr lpNext;
+            public IntPtr reserved;
+        }
+
+        [DllImport("winmm.dll")]
+        private static extern uint waveOutGetNumDevs();
+
+        [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
+        private static extern uint waveOutGetDevCaps(IntPtr uDeviceID, out WAVEOUTCAPS pwoc, uint cbwoc);
+
+        [DllImport("winmm.dll")]
+        private static extern uint waveOutOpen(out IntPtr phwo, uint uDeviceID, ref WAVEFORMATEX pwfx, IntPtr dwCallback, IntPtr dwInstance, uint fdwOpen);
+
+        [DllImport("winmm.dll")]
+        private static extern uint waveOutPrepareHeader(IntPtr hwo, IntPtr pwh, uint cbwh);
+
+        [DllImport("winmm.dll")]
+        private static extern uint waveOutUnprepareHeader(IntPtr hwo, IntPtr pwh, uint cbwh);
+
+        [DllImport("winmm.dll")]
+        private static extern uint waveOutWrite(IntPtr hwo, IntPtr pwh, uint cbwh);
+
+        [DllImport("winmm.dll")]
+        private static extern uint waveOutReset(IntPtr hwo);
+
+        [DllImport("winmm.dll")]
+        private static extern uint waveOutClose(IntPtr hwo);
+
+        private sealed class WaveSlot
+        {
+            public byte[] Buffer;
+            public GCHandle BufHandle;
+            public IntPtr HdrPtr;
+            public bool InUse;
+        }
+
+        private IntPtr hWaveOut = IntPtr.Zero;
+        private readonly WaveSlot[] slots = new WaveSlot[SLOT_COUNT];
+        private int nextSlot = 0;
+        private bool disposed = false;
+        private readonly int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
+
+        public static int FindVirtualCableDeviceId(out string deviceName)
+        {
+            deviceName = "";
+            try
+            {
+                uint count = waveOutGetNumDevs();
+                int fallbackIdx = -1;
+                string fallbackName = "";
+                for (uint i = 0; i < count; i++)
+                {
+                    WAVEOUTCAPS caps;
+                    if (waveOutGetDevCaps(new IntPtr((int)i), out caps, (uint)Marshal.SizeOf(typeof(WAVEOUTCAPS))) == 0)
+                    {
+                        string name = caps.szPname ?? "";
+                        if (name.IndexOf("CABLE Input", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            deviceName = name;
+                            return (int)i;
+                        }
+                        if (fallbackIdx < 0 &&
+                            (name.IndexOf("VB-Audio", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                             name.IndexOf("Virtual Cable", StringComparison.OrdinalIgnoreCase) >= 0))
+                        {
+                            fallbackIdx = (int)i;
+                            fallbackName = name;
+                        }
+                    }
+                }
+                if (fallbackIdx >= 0)
+                {
+                    deviceName = fallbackName;
+                    return fallbackIdx;
+                }
+            }
+            catch { }
+            return -1;
+        }
+
+        public bool Open(int deviceId, int sampleRate)
+        {
+            Close();
+            if (deviceId < 0) return false;
+            if (sampleRate < 8000 || sampleRate > 48000) sampleRate = 16000;
+            WAVEFORMATEX fmt = new WAVEFORMATEX();
+            fmt.wFormatTag = 1; // WAVE_FORMAT_PCM
+            fmt.nChannels = 1;
+            fmt.nSamplesPerSec = (uint)sampleRate;
+            fmt.wBitsPerSample = 16;
+            fmt.nBlockAlign = 2;
+            fmt.nAvgBytesPerSec = (uint)(sampleRate * 2);
+            fmt.cbSize = 0;
+
+            IntPtr handle;
+            uint res = waveOutOpen(out handle, (uint)deviceId, ref fmt, IntPtr.Zero, IntPtr.Zero, CALLBACK_NULL);
+            if (res != 0 || handle == IntPtr.Zero) return false;
+            hWaveOut = handle;
+            disposed = false;
+            return true;
+        }
+
+        public void WritePcm(byte[] data, int count)
+        {
+            if (hWaveOut == IntPtr.Zero || data == null || count <= 0) return;
+
+            // 1. Reclaim any finished slots first
+            for (int i = 0; i < SLOT_COUNT; i++)
+            {
+                WaveSlot s = slots[i];
+                if (s != null && s.InUse && s.HdrPtr != IntPtr.Zero)
+                {
+                    WAVEHDR hdr = (WAVEHDR)Marshal.PtrToStructure(s.HdrPtr, typeof(WAVEHDR));
+                    if ((hdr.dwFlags & WHDR_DONE) != 0)
+                    {
+                        waveOutUnprepareHeader(hWaveOut, s.HdrPtr, (uint)hdrSize);
+                        s.InUse = false;
+                    }
+                }
+            }
+
+            // 2. Pick a free slot (brief wait if all 12 slots full)
+            int chosen = -1;
+            for (int attempt = 0; attempt < 6 && chosen < 0; attempt++)
+            {
+                for (int k = 0; k < SLOT_COUNT; k++)
+                {
+                    int idx = (nextSlot + k) % SLOT_COUNT;
+                    if (slots[idx] == null || !slots[idx].InUse)
+                    {
+                        chosen = idx;
+                        nextSlot = (idx + 1) % SLOT_COUNT;
+                        break;
+                    }
+                }
+                if (chosen < 0)
+                {
+                    Thread.Sleep(8);
+                    for (int i = 0; i < SLOT_COUNT; i++)
+                    {
+                        WaveSlot s = slots[i];
+                        if (s != null && s.InUse && s.HdrPtr != IntPtr.Zero)
+                        {
+                            WAVEHDR hdr = (WAVEHDR)Marshal.PtrToStructure(s.HdrPtr, typeof(WAVEHDR));
+                            if ((hdr.dwFlags & WHDR_DONE) != 0)
+                            {
+                                waveOutUnprepareHeader(hWaveOut, s.HdrPtr, (uint)hdrSize);
+                                s.InUse = false;
+                            }
+                        }
+                    }
+                }
+            }
+            if (chosen < 0) return;
+
+            WaveSlot slot = slots[chosen];
+            if (slot == null)
+            {
+                slot = new WaveSlot();
+                slot.HdrPtr = Marshal.AllocHGlobal(hdrSize);
+                slots[chosen] = slot;
+            }
+            if (slot.Buffer == null || slot.Buffer.Length < count)
+            {
+                if (slot.BufHandle.IsAllocated) slot.BufHandle.Free();
+                slot.Buffer = new byte[Math.Max(count, 4096)];
+                slot.BufHandle = GCHandle.Alloc(slot.Buffer, GCHandleType.Pinned);
+            }
+            Buffer.BlockCopy(data, 0, slot.Buffer, 0, count);
+
+            WAVEHDR wh = new WAVEHDR();
+            wh.lpData = slot.BufHandle.AddrOfPinnedObject();
+            wh.dwBufferLength = (uint)count;
+            wh.dwFlags = 0;
+            Marshal.StructureToPtr(wh, slot.HdrPtr, false);
+
+            if (waveOutPrepareHeader(hWaveOut, slot.HdrPtr, (uint)hdrSize) == 0)
+            {
+                if (waveOutWrite(hWaveOut, slot.HdrPtr, (uint)hdrSize) == 0)
+                {
+                    slot.InUse = true;
+                }
+                else
+                {
+                    waveOutUnprepareHeader(hWaveOut, slot.HdrPtr, (uint)hdrSize);
+                }
+            }
+        }
+
+        public void Close()
+        {
+            IntPtr h = hWaveOut;
+            hWaveOut = IntPtr.Zero;
+            if (h != IntPtr.Zero)
+            {
+                try { waveOutReset(h); } catch { }
+            }
+            for (int i = 0; i < SLOT_COUNT; i++)
+            {
+                WaveSlot s = slots[i];
+                if (s != null)
+                {
+                    if (h != IntPtr.Zero && s.InUse && s.HdrPtr != IntPtr.Zero)
+                    {
+                        try { waveOutUnprepareHeader(h, s.HdrPtr, (uint)hdrSize); } catch { }
+                    }
+                    s.InUse = false;
+                    if (s.HdrPtr != IntPtr.Zero)
+                    {
+                        try { Marshal.FreeHGlobal(s.HdrPtr); } catch { }
+                        s.HdrPtr = IntPtr.Zero;
+                    }
+                    if (s.BufHandle.IsAllocated)
+                    {
+                        try { s.BufHandle.Free(); } catch { }
+                    }
+                    slots[i] = null;
+                }
+            }
+            if (h != IntPtr.Zero)
+            {
+                try { waveOutClose(h); } catch { }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (!disposed)
+            {
+                disposed = true;
+                Close();
+            }
+        }
+    }
+
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 34;
-        private const string CURRENT_VERSION_NAME = "1.9.7";
+        private const int CURRENT_VERSION_CODE = 35;
+        private const string CURRENT_VERSION_NAME = "1.9.8";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
+        private const int MIC_TCP_PORT = 8101;
         private const int UDP_DISCOVERY_PORT = 18921;
         private const string RUN_REG_PATH = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RUN_REG_NAME = "PocketHubInput";
@@ -1062,6 +1338,13 @@ namespace PocketHubInput
             catch { }
         }
         private bool forceExit = false;
+        private volatile bool pcMicAutoActive = false;
+        private volatile bool phoneMicManualActive = false;
+        private volatile bool liveMicStreaming = false;
+        private volatile string liveMicAppName = "";
+        private TcpClient activeMicTcp = null;
+        private readonly object micTcpLock = new object();
+        private bool warnedNoVbCable = false;
 
         public MainForm(bool trayMode)
         {
@@ -1617,6 +1900,7 @@ namespace PocketHubInput
 
         private void CloseActiveTcp()
         {
+            CloseActiveMicTcp();
             List<PhoneSession> list;
             lock (sessionsLock)
             {
@@ -1663,6 +1947,10 @@ namespace PocketHubInput
             Thread statsThread = new Thread(PcStatsAndClipMonitorWorker);
             statsThread.IsBackground = true;
             statsThread.Start();
+
+            Thread micMonThread = new Thread(PcMicUsageMonitorWorker);
+            micMonThread.IsBackground = true;
+            micMonThread.Start();
 
             Thread updateThread = new Thread(new ThreadStart(delegate
             {
@@ -2067,6 +2355,22 @@ namespace PocketHubInput
                         if (!string.IsNullOrEmpty(b64))
                         {
                             RecognizePhoneVoiceWavAsync(session, b64);
+                        }
+                    }
+                    else if (type == "mic_stream_req")
+                    {
+                        bool reqActive = obj.ContainsKey("active") && Convert.ToBoolean(obj["active"]);
+                        if (reqActive)
+                        {
+                            phoneMicManualActive = true;
+                            liveMicAppName = "手机手动开麦";
+                            UpdateLiveMicState();
+                        }
+                        else
+                        {
+                            phoneMicManualActive = false;
+                            // If user explicitly pressed Stop on phone, stop active stream even if PC app still holds handle
+                            StopLiveMicStream(true);
                         }
                     }
                     else if (type == "diff")
@@ -2851,6 +3155,270 @@ namespace PocketHubInput
             }));
             t.IsBackground = true;
             t.Start();
+        }
+
+
+        private static bool DetectPcAppUsingMicrophone(out string appName)
+        {
+            appName = "";
+            try
+            {
+                using (RegistryKey root = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"))
+                {
+                    if (root == null) return false;
+                    if (ScanMicConsentKey(root, out appName)) return true;
+                    using (RegistryKey nonPkg = root.OpenSubKey("NonPackaged"))
+                    {
+                        if (nonPkg != null && ScanMicConsentKey(nonPkg, out appName)) return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool ScanMicConsentKey(RegistryKey parent, out string appName)
+        {
+            appName = "";
+            try
+            {
+                string[] names = parent.GetSubKeyNames();
+                for (int i = 0; i < names.Length; i++)
+                {
+                    string subName = names[i];
+                    if (string.Equals(subName, "NonPackaged", StringComparison.OrdinalIgnoreCase)) continue;
+                    using (RegistryKey sub = parent.OpenSubKey(subName))
+                    {
+                        if (sub == null) continue;
+                        object startObj = sub.GetValue("LastUsedTimeStart");
+                        object stopObj = sub.GetValue("LastUsedTimeStop");
+                        if (startObj != null && stopObj != null)
+                        {
+                            long startVal = Convert.ToInt64(startObj);
+                            long stopVal = Convert.ToInt64(stopObj);
+                            if (startVal > 0 && stopVal == 0)
+                            {
+                                appName = ExtractFriendlyMicAppName(subName);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static string ExtractFriendlyMicAppName(string regSubKeyName)
+        {
+            if (string.IsNullOrEmpty(regSubKeyName)) return "电脑应用";
+            try
+            {
+                // NonPackaged keys look like C:#Program Files#Google#Chrome#Application#chrome.exe
+                string s = regSubKeyName.Replace('#', '/');
+                int slash = s.LastIndexOf('/');
+                if (slash >= 0 && slash + 1 < s.Length) s = s.Substring(slash + 1);
+                if (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) s = s.Substring(0, s.Length - 4);
+                int under = s.IndexOf('_');
+                if (under > 0) s = s.Substring(0, under);
+                if (s.Equals("chrome", StringComparison.OrdinalIgnoreCase)) return "Chrome";
+                if (s.Equals("msedge", StringComparison.OrdinalIgnoreCase)) return "Edge";
+                if (s.Equals("wechat", StringComparison.OrdinalIgnoreCase)) return "微信";
+                if (s.Equals("qq", StringComparison.OrdinalIgnoreCase)) return "QQ";
+                if (s.Length > 14) s = s.Substring(0, 14);
+                return s;
+            }
+            catch { return "电脑应用"; }
+        }
+
+        private void CloseActiveMicTcp()
+        {
+            TcpClient c;
+            lock (micTcpLock)
+            {
+                c = activeMicTcp;
+                activeMicTcp = null;
+            }
+            if (c != null)
+            {
+                try { c.Close(); } catch { }
+            }
+        }
+
+        private void StopLiveMicStream(bool notifyPhones)
+        {
+            liveMicStreaming = false;
+            CloseActiveMicTcp();
+            if (notifyPhones)
+            {
+                BroadcastLineToAllPhones("{"type":"mic_stream_cmd","active":false,"app":""}");
+            }
+        }
+
+        private void UpdateLiveMicState()
+        {
+            bool shouldBeActive = pcMicAutoActive || phoneMicManualActive;
+            if (shouldBeActive && !liveMicStreaming)
+            {
+                List<PhoneSession> sessions = GetActiveSessionsSnapshot();
+                if (sessions.Count == 0) return;
+
+                string cableName;
+                int devId = VirtualMicPlayer.FindVirtualCableDeviceId(out cableName);
+                if (devId < 0)
+                {
+                    if (!warnedNoVbCable)
+                    {
+                        warnedNoVbCable = true;
+                        AppendPreview("[虚拟麦克风提示] 未检测到 VB-Cable 虚拟声卡（CABLE Input），请先安装免费官方 VB-Cable 后重启电脑即可把手机变成电脑麦克风！
+");
+                    }
+                    BroadcastLineToAllPhones("{"type":"mic_stream_status","ok":false,"msg":"电脑未装 VB-Cable 虚拟声卡"}");
+                    return;
+                }
+
+                liveMicStreaming = true;
+                string app = string.IsNullOrEmpty(liveMicAppName) ? "电脑麦克风" : liveMicAppName;
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                Dictionary<string, object> cmd = new Dictionary<string, object>();
+                cmd["type"] = "mic_stream_cmd";
+                cmd["active"] = true;
+                cmd["app"] = app;
+                BroadcastLineToAllPhones(js.Serialize(cmd));
+
+                AppendPreview("[手机虚拟麦克风已自动开启 -> " + app + " (" + cableName + ")]
+");
+                string targetPhoneIp = sessions[0].Ip;
+                Thread t = new Thread(new ThreadStart(delegate { MicStreamReceiverWorker(targetPhoneIp, devId); }));
+                t.IsBackground = true;
+                t.Start();
+            }
+            else if (!shouldBeActive && liveMicStreaming)
+            {
+                AppendPreview("[电脑麦克风已关闭，手机收音自动停止]
+");
+                StopLiveMicStream(true);
+            }
+        }
+
+        private void PcMicUsageMonitorWorker()
+        {
+            bool lastDetected = false;
+            while (appRunning)
+            {
+                try
+                {
+                    string detectedApp;
+                    bool nowInUse = DetectPcAppUsingMicrophone(out detectedApp);
+                    if (nowInUse != lastDetected)
+                    {
+                        lastDetected = nowInUse;
+                        pcMicAutoActive = nowInUse;
+                        if (nowInUse)
+                        {
+                            liveMicAppName = detectedApp;
+                        }
+                        else
+                        {
+                            phoneMicManualActive = false;
+                        }
+                        UpdateLiveMicState();
+                    }
+                    else if (nowInUse && !liveMicStreaming && GetActiveSessionsSnapshot().Count > 0)
+                    {
+                        // Phone connected after PC mic was already opened
+                        UpdateLiveMicState();
+                    }
+                }
+                catch { }
+                Thread.Sleep(350);
+            }
+        }
+
+        private static bool ReadExactBytes(NetworkStream ns, byte[] buf, int count)
+        {
+            int offset = 0;
+            while (offset < count)
+            {
+                int n = ns.Read(buf, offset, count - offset);
+                if (n <= 0) return false;
+                offset += n;
+            }
+            return true;
+        }
+
+        private void MicStreamReceiverWorker(string phoneIp, int waveOutDevId)
+        {
+            using (VirtualMicPlayer player = new VirtualMicPlayer())
+            {
+                while (appRunning && liveMicStreaming)
+                {
+                    TcpClient tc = null;
+                    try
+                    {
+                        tc = new TcpClient();
+                        tc.NoDelay = true;
+                        tc.ReceiveBufferSize = 16384;
+                        tc.ReceiveTimeout = 4000;
+                        IAsyncResult ar = tc.BeginConnect(phoneIp, MIC_TCP_PORT, null, null);
+                        if (!ar.AsyncWaitHandle.WaitOne(1800, false))
+                        {
+                            try { tc.Close(); } catch { }
+                            Thread.Sleep(300);
+                            continue;
+                        }
+                        tc.EndConnect(ar);
+                        lock (micTcpLock)
+                        {
+                            if (!liveMicStreaming)
+                            {
+                                try { tc.Close(); } catch { }
+                                return;
+                            }
+                            activeMicTcp = tc;
+                        }
+
+                        NetworkStream ns = tc.GetStream();
+                        byte[] rateHdr = new byte[4];
+                        if (!ReadExactBytes(ns, rateHdr, 4))
+                        {
+                            Thread.Sleep(250);
+                            continue;
+                        }
+                        int sampleRate = rateHdr[0] | (rateHdr[1] << 8) | (rateHdr[2] << 16) | (rateHdr[3] << 24);
+                        if (sampleRate < 8000 || sampleRate > 48000) sampleRate = 16000;
+
+                        if (!player.Open(waveOutDevId, sampleRate))
+                        {
+                            AppendPreview("[虚拟麦克风打开失败，设备 ID=" + waveOutDevId + "]
+");
+                            Thread.Sleep(500);
+                            continue;
+                        }
+
+                        byte[] pcmBuf = new byte[1280]; // 40ms @ 16kHz 16-bit mono
+                        while (appRunning && liveMicStreaming && tc.Connected)
+                        {
+                            int n = ns.Read(pcmBuf, 0, pcmBuf.Length);
+                            if (n <= 0) break;
+                            player.WritePcm(pcmBuf, n);
+                        }
+                    }
+                    catch
+                    {
+                        if (liveMicStreaming) Thread.Sleep(250);
+                    }
+                    finally
+                    {
+                        lock (micTcpLock)
+                        {
+                            if (activeMicTcp == tc) activeMicTcp = null;
+                        }
+                        if (tc != null) { try { tc.Close(); } catch { } }
+                        player.Close();
+                    }
+                }
+            }
         }
 
         private static string RunLocalWhisperIfAvailable(string wavPath)
