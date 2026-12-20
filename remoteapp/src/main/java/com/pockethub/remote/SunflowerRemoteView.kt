@@ -573,7 +573,7 @@ internal fun SunflowerRemoteView(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = if (isConnected) "正在接收 60 帧电脑画面..." else "等待电脑 PocketHubInput v1.5.0 自动直连",
+                        text = if (isConnected) "正在接收 60 帧电脑画面..." else "等待电脑 PocketHubInput v1.5.1 自动直连",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White

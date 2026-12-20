@@ -351,6 +351,10 @@ internal fun TouchpadSyncView(
     var doubleTapCode by remember { mutableStateOf(prefs.getString("pad_double_tap", "PASTE") ?: "PASTE") }
     var longPressCode by remember { mutableStateOf(prefs.getString("pad_long_press", "SELECT_ALL") ?: "SELECT_ALL") }
     var doubleTapMs by remember { mutableIntStateOf(prefs.getInt("pad_double_tap_ms", 260).coerceIn(150, 500)) }
+    // 双击后限时单击连击指令（默认：双击后 1.0 秒内单击立即发送回车，可自定义指令和秒数）
+    var afterDoubleTapCode by remember { mutableStateOf(prefs.getString("pad_after_double_tap", "ENTER") ?: "ENTER") }
+    var afterDoubleTapWindowMs by remember { mutableIntStateOf(prefs.getInt("pad_after_double_tap_ms", 1000).coerceIn(300, 3000)) }
+    var lastDoubleTapAtMs by remember { mutableLongStateOf(0L) }
 
     // 实时生效的触控与同步参数
     var syncEnabled by remember { mutableStateOf(prefs.getBoolean("sync_enabled", true)) }
@@ -616,24 +620,33 @@ internal fun TouchpadSyncView(
                 .clip(RoundedCornerShape(22.dp))
                 .background(padBrush)
                 .border(if (isDragging || editLayoutMode) 2.dp else 1.2.dp, padBorderColor, RoundedCornerShape(22.dp))
-                .pointerInput(singleTapCode, doubleTapCode, longPressCode, doubleTapMs, syncEnabled, editLayoutMode) {
+                .pointerInput(singleTapCode, doubleTapCode, longPressCode, doubleTapMs, afterDoubleTapCode, afterDoubleTapWindowMs, syncEnabled, editLayoutMode) {
                     if (editLayoutMode) return@pointerInput
                     detectTapGestures(
                         onLongPress = {
                             if (!syncEnabled) return@detectTapGestures
                             pendingTapJob?.cancel()
                             pendingTapJob = null
+                            lastDoubleTapAtMs = 0L
                             fireShortcutCode(longPressCode, "⚡ 长按")
                         },
                         onTap = {
                             if (!syncEnabled) return@detectTapGestures
+                            val now = System.currentTimeMillis()
                             if (pendingTapJob?.isActive == true) {
                                 pendingTapJob?.cancel()
                                 pendingTapJob = null
+                                lastDoubleTapAtMs = now
                                 fireShortcutCode(doubleTapCode, "⚡ 双击")
+                            } else if (afterDoubleTapCode != "NONE" && lastDoubleTapAtMs > 0L && (now - lastDoubleTapAtMs) <= afterDoubleTapWindowMs.toLong()) {
+                                // 双击后限时窗口（默认 1.0 秒）内单击 → 立即执行连击指令（默认回车）
+                                lastDoubleTapAtMs = 0L
+                                fireShortcutCode(afterDoubleTapCode, "⚡ 双击后连击")
                             } else if (doubleTapCode == "NONE") {
+                                lastDoubleTapAtMs = 0L
                                 fireShortcutCode(singleTapCode, "⚡ 单击")
                             } else {
+                                lastDoubleTapAtMs = 0L
                                 pendingTapJob = scope.launch {
                                     delay(doubleTapMs.toLong())
                                     pendingTapJob = null
@@ -650,6 +663,7 @@ internal fun TouchpadSyncView(
                         onDragStart = {
                             pendingTapJob?.cancel()
                             pendingTapJob = null
+                            lastDoubleTapAtMs = 0L
                             isDragging = true
                             accum = 0f
                         },
@@ -1157,6 +1171,46 @@ internal fun TouchpadSyncView(
                         )
                     }
 
+                    // 双击后限时单击连击指令（例如双击粘贴后 1 秒内单击直接回车）
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(p.cardInner)
+                            .border(1.dp, p.amber.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                            .clickable { pickerMode = "AFTER_DOUBLE" }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("双击后限时单击指令", fontSize = 13.sp, color = p.textMain)
+                            Text(
+                                "双击后 ${String.format(Locale.US, "%.1f", afterDoubleTapWindowMs / 1000f)} 秒内单击立即触发",
+                                fontSize = 10.sp,
+                                color = p.textSub
+                            )
+                        }
+                        Text("${shortcutByCode(afterDoubleTapCode).shortLabel} ▸", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.amber)
+                    }
+
+                    // 双击后限时窗口秒数调节（0.3 秒 ~ 3.0 秒）
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("双击后连击时间窗口", fontSize = 13.sp, color = p.textMain)
+                            Text("${String.format(Locale.US, "%.1f", afterDoubleTapWindowMs / 1000f)} 秒", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.amber)
+                        }
+                        Slider(
+                            value = afterDoubleTapWindowMs.toFloat(),
+                            onValueChange = { v ->
+                                afterDoubleTapWindowMs = ((v / 100f).roundToInt() * 100).coerceIn(300, 3000)
+                                prefs.edit().putInt("pad_after_double_tap_ms", afterDoubleTapWindowMs).apply()
+                            },
+                            valueRange = 300f..3000f,
+                            colors = SliderDefaults.colors(thumbColor = p.amber, activeTrackColor = p.amber)
+                        )
+                    }
+
                     // 在设置里直接点选任意按钮进行位置/宽高/功能微调（不再依赖误触长按）
                     if (buttons.isNotEmpty()) {
                         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -1492,6 +1546,7 @@ internal fun TouchpadSyncView(
             activePicker == "SINGLE" -> singleTapCode
             activePicker == "DOUBLE" -> doubleTapCode
             activePicker == "LONG" -> longPressCode
+            activePicker == "AFTER_DOUBLE" -> afterDoubleTapCode
             activePicker.startsWith("BTN:") -> {
                 val bid = activePicker.removePrefix("BTN:")
                 buttons.firstOrNull { it.id == bid }?.code ?: "COPY"
@@ -1502,6 +1557,7 @@ internal fun TouchpadSyncView(
             activePicker == "SINGLE" -> "选择「滑板单击」指令"
             activePicker == "DOUBLE" -> "选择「滑板双击」指令"
             activePicker == "LONG" -> "选择「滑板长按」指令"
+            activePicker == "AFTER_DOUBLE" -> "选择「双击后限时单击」指令"
             activePicker == "ADD_BTN" -> "选择要添加的独立按钮"
             else -> "更换按钮功能"
         }
@@ -1550,6 +1606,10 @@ internal fun TouchpadSyncView(
                                                 activePicker == "LONG" -> {
                                                     longPressCode = opt.code
                                                     prefs.edit().putString("pad_long_press", opt.code).apply()
+                                                }
+                                                activePicker == "AFTER_DOUBLE" -> {
+                                                    afterDoubleTapCode = opt.code
+                                                    prefs.edit().putString("pad_after_double_tap", opt.code).apply()
                                                 }
                                                 activePicker == "ADD_BTN" -> {
                                                     val newId = "b_${System.currentTimeMillis()}"
