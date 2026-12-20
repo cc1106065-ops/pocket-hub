@@ -29,6 +29,14 @@ jobs:
       - name: Build All APKs (RemoteControl + PocketHub + MonitorApp + DirectPrint)
         run: gradle :remoteapp:assembleDebug :app:assembleDebug :camapp:assembleDebug :printapp:assembleDebug --stacktrace
 
+      - name: Build PadMouse Static ARM64 Daemon (Xiaomi Pad Root)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+          aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -pthread padmouse/padmouse_daemon.c -o padmouse_arm64
+          chmod +x padmouse_arm64
+          ls -lh padmouse_arm64
+
       - name: Prepare Release Assets & version.json
         run: |
           APP_CODE=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
@@ -63,7 +71,7 @@ jobs:
             "pcInputVersionCode": ${PC_CODE},
             "pcInputVersionName": "${PC_NAME}",
             "pcInputExeUrl": "https://github.com/${{ github.repository }}/releases/latest/download/PocketHubInput.exe",
-            "notes": "独立超小包 极速远控 v${REM_NAME}（双系统：滑板直输 + 向日葵控屏）+ 电脑端 v${PC_NAME}"
+            "notes": "极速远控 v${REM_NAME}（新增：小米平板Root光标触摸板模式，0.5~5.0小数调速+甩动退出）+ 电脑端 v${PC_NAME}"
           }
           EOF
           cat version.json
@@ -77,6 +85,7 @@ jobs:
             PocketHub.apk
             MonitorApp.apk
             DirectPrint.apk
+            padmouse_arm64
 
       - name: Upload version.json Artifact (Published only after PC EXE succeeds)
         uses: actions/upload-artifact@v4
@@ -96,6 +105,7 @@ jobs:
             PocketHub.apk
             MonitorApp.apk
             DirectPrint.apk
+            padmouse_arm64
 
   build-pc-input:
     runs-on: windows-latest

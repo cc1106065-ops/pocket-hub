@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.content.ContentValues
 import android.os.Build
 import android.os.Environment
@@ -116,11 +117,34 @@ internal object RemoteControlServer {
         private set
     val lastRttMsState = mutableLongStateOf(-1L)
     @Volatile private var appCtx: Context? = null
+    @Volatile private var wifiLock: WifiManager.WifiLock? = null
+
+    @Suppress("DEPRECATION")
+    private fun acquireHighPerfWifiLock() {
+        val ctx = appCtx ?: return
+        runCatching {
+            if (wifiLock == null) {
+                val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "PocketHub:LowLatencyWifi").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        }
+    }
     @Volatile var onProfileDataReceived: ((String) -> Unit)? = null
     val pcHasSelectionState = mutableStateOf(false)
 
     fun initContext(ctx: Context) {
         if (appCtx == null) appCtx = ctx.applicationContext
+        acquireHighPerfWifiLock()
     }
 
     fun effectiveRttMs(): Long {
@@ -151,6 +175,7 @@ internal object RemoteControlServer {
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
+        acquireHighPerfWifiLock()
         Thread({
             runCatching {
                 val ss = ServerSocket()
@@ -213,8 +238,15 @@ internal object RemoteControlServer {
     private fun handleNewClient(sock: Socket) {
         runCatching {
             sock.tcpNoDelay = true
+            runCatching { sock.trafficClass = 0x10 }
             sock.soTimeout = 15_000
             val ip = sock.inetAddress?.hostAddress ?: "PC"
+            // Close any stale duplicate session from same PC IP so dead sockets never stall sendExecutor
+            clients.filter { it.remoteIp == ip }.forEach { old ->
+                if (clients.remove(old)) {
+                    runCatching { old.socket.close() }
+                }
+            }
             val writer = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), Charsets.UTF_8))
             val session = ClientSession(sock, ip, writer)
             clients.add(session)
@@ -243,7 +275,6 @@ internal object RemoteControlServer {
                                     lastRttMs = rtt
                                     lastPongRecvMs = nowMs
                                     ctrlMainHandler.post { lastRttMsState.longValue = rtt }
-                                    notifyStatus()
                                 }
                             }
                         } else if (line.contains("\"pc_hello\"")) {
@@ -438,14 +469,17 @@ internal object RemoteControlServer {
             val pcIp = prefs.getString("last_pc_ip", "")?.trim() ?: ""
             val rport = prefs.getInt("last_pc_rport", 8098)
             if (pcIp.isEmpty() || pcIp == "127.0.0.1") continue
+            val sock = Socket()
+            var handedOff = false
             runCatching {
-                val sock = Socket()
                 sock.connect(InetSocketAddress(pcIp, rport), 1_800)
                 if (clients.isEmpty()) {
+                    handedOff = true
                     handleNewClient(sock)
-                } else {
-                    sock.close()
                 }
+            }
+            if (!handedOff) {
+                runCatching { sock.close() }
             }
         }
     }

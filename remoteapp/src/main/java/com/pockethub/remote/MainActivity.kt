@@ -82,19 +82,25 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             val palette = remember { RemotePalette() }
             val scope = rememberCoroutineScope()
 
-            // 0 = 极速滑板直输系统, 1 = 向日葵同款远程控屏系统
-            var activeSystem by remember { mutableIntStateOf(prefs.getInt("active_system", 0)) }
+            // 0 = 极速滑板直输系统, 1 = 向日葵同款远程控屏系统, 2 = 小米平板 Root 光标模式
+            var activeSystem by remember { mutableIntStateOf(prefs.getInt("active_system", 0).coerceIn(0, 1)) }
             var lanIp by remember { mutableStateOf(RemoteNetUtils.getLocalIpAddress()) }
             var updateTip by remember { mutableStateOf("") }
 
             fun switchSystem(target: Int) {
                 activeSystem = target
-                prefs.edit().putInt("active_system", target).apply()
+                if (target == 0 || target == 1) {
+                    prefs.edit().putInt("active_system", target).apply()
+                }
             }
 
-            // 摇一摇快速在「极速滑板」与「向日葵控屏」之间双向切换（配满格强震动反馈）
+            // 摇一摇：平板模式下强制退出回主界面；普通模式下在「极速滑板 ↔ 向日葵控屏」间双向切换
             onShakeTriggered = {
-                if (prefs.getBoolean("shake_switch_enabled", true)) {
+                if (activeSystem == 2) {
+                    vibrateMaxSwitch(false)
+                    switchSystem(0)
+                    Toast.makeText(this@MainActivity, "📳 已甩动退出：平板光标模式", Toast.LENGTH_SHORT).show()
+                } else if (prefs.getBoolean("shake_switch_enabled", true)) {
                     val next = if (activeSystem == 0) 1 else 0
                     vibrateMaxSwitch(next == 1)
                     switchSystem(next)
@@ -136,20 +142,29 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 }
             }
 
-            if (activeSystem == 0) {
-                TouchpadSyncView(
-                    p = palette,
-                    lanIp = lanIp,
-                    onSwitchToSunflower = { switchSystem(1) },
-                    onCheckUpdate = { checkUpdateNow() }
-                )
-            } else {
-                SunflowerRemoteView(
-                    p = palette,
-                    lanIp = lanIp,
-                    onSwitchToTouchpad = { switchSystem(0) },
-                    onCheckUpdate = { checkUpdateNow() }
-                )
+            when (activeSystem) {
+                2 -> {
+                    TabletCursorModeView(
+                        onExit = { switchSystem(0) }
+                    )
+                }
+                1 -> {
+                    SunflowerRemoteView(
+                        p = palette,
+                        lanIp = lanIp,
+                        onSwitchToTouchpad = { switchSystem(0) },
+                        onCheckUpdate = { checkUpdateNow() }
+                    )
+                }
+                else -> {
+                    TouchpadSyncView(
+                        p = palette,
+                        lanIp = lanIp,
+                        onSwitchToSunflower = { switchSystem(1) },
+                        onSwitchToTabletMode = { switchSystem(2) },
+                        onCheckUpdate = { checkUpdateNow() }
+                    )
+                }
             }
         }
     }

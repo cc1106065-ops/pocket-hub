@@ -261,6 +261,7 @@ internal fun TouchpadSyncView(
     p: RemotePalette,
     lanIp: String,
     onSwitchToSunflower: () -> Unit,
+    onSwitchToTabletMode: () -> Unit = {},
     onCheckUpdate: () -> Unit
 ) {
     val context = LocalContext.current
@@ -403,14 +404,7 @@ internal fun TouchpadSyncView(
         }
     }
 
-    // 实时延迟（每秒刷新一次：绿<40ms / 黄40~100ms / 红>100ms或断线）
-    var liveRttMs by remember { mutableLongStateOf(RemoteControlServer.effectiveRttMs()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            liveRttMs = RemoteControlServer.effectiveRttMs()
-            delay(1_000L)
-        }
-    }
+    // 实时延迟直接由 RemoteControlServer.lastRttMsState 驱动，避免每秒触发整屏 Compose 重组
 
     // 监听连接状态 + 实时电池广播
     DisposableEffect(Unit) {
@@ -958,7 +952,7 @@ internal fun TouchpadSyncView(
                 // 右上角：真实延迟数字（每秒刷新：绿<40ms / 黄40~100ms / 红>100ms或断线）+ 圆形 ≡ 悬浮菜单 + 电量续航
                 val rttDisplayMs = if (isConnected) {
                     val v = RemoteControlServer.lastRttMsState.longValue
-                    if (liveRttMs > v) liveRttMs else v
+                    if (RemoteControlServer.effectiveRttMs() > v) RemoteControlServer.effectiveRttMs() else v
                 } else -1L
                 val rttLabel = when {
                     !isConnected -> "断线"
@@ -1090,6 +1084,10 @@ internal fun TouchpadSyncView(
                         QuickMenuBtn("🖥 切换控屏 (或摇一摇)", Color(0xFF34D399)) {
                             showQuickMenu = false
                             onSwitchToSunflower()
+                        }
+                        QuickMenuBtn("📱 平板模式 (控小米平板)", Color(0xFFFB7185)) {
+                            showQuickMenu = false
+                            onSwitchToTabletMode()
                         }
                         QuickMenuBtn(if (cursorMode) "📜 切回滚轮模式" else "🖱 切到光标模式", Color(0xFFFBBF24)) {
                             cursorMode = !cursorMode
