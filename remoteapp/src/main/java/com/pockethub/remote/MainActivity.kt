@@ -1,7 +1,12 @@
 package com.pockethub.remote
 
 import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Bundle
+import android.view.HapticFeedbackConstants
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -15,14 +20,23 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.sqrt
 
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), SensorEventListener {
+    private var sensorManager: SensorManager? = null
+    private var accelSensor: Sensor? = null
+    private var lastShakeAtMs: Long = 0L
+    private var onShakeTriggered: (() -> Unit)? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         RemoteControlServer.start()
         RemoteStreamServer.start()
         CloudSyncManager.init(this)
+
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        accelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
         setContent {
             val prefs = remember { getSharedPreferences("remote_hub_prefs", Context.MODE_PRIVATE) }
@@ -33,6 +47,22 @@ class MainActivity : ComponentActivity() {
             var activeSystem by remember { mutableIntStateOf(prefs.getInt("active_system", 0)) }
             var lanIp by remember { mutableStateOf(RemoteNetUtils.getLocalIpAddress()) }
             var updateTip by remember { mutableStateOf("") }
+
+            fun switchSystem(target: Int) {
+                activeSystem = target
+                prefs.edit().putInt("active_system", target).apply()
+            }
+
+            // 摇一摇快速在「极速滑板」与「向日葵控屏」之间双向切换
+            onShakeTriggered = {
+                if (prefs.getBoolean("shake_switch_enabled", true)) {
+                    val next = if (activeSystem == 0) 1 else 0
+                    window.decorView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    switchSystem(next)
+                    val tip = if (next == 1) "📳 已摇一摇切至：向日葵控屏" else "📳 已摇一摇切至：极速滑板"
+                    Toast.makeText(this@MainActivity, tip, Toast.LENGTH_SHORT).show()
+                }
+            }
 
             LaunchedEffect(Unit) {
                 while (true) {
@@ -67,11 +97,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            fun switchSystem(target: Int) {
-                activeSystem = target
-                prefs.edit().putInt("active_system", target).apply()
-            }
-
             if (activeSystem == 0) {
                 TouchpadSyncView(
                     p = palette,
@@ -89,4 +114,33 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        accelSensor?.let { sensor ->
+            sensorManager?.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        sensorManager?.unregisterListener(this)
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        if (event?.sensor?.type != Sensor.TYPE_ACCELEROMETER) return
+        val gx = event.values[0] / SensorManager.GRAVITY_EARTH
+        val gy = event.values[1] / SensorManager.GRAVITY_EARTH
+        val gz = event.values[2] / SensorManager.GRAVITY_EARTH
+        val gForce = sqrt((gx * gx + gy * gy + gz * gz).toDouble()).toFloat()
+        if (gForce > 2.55f) {
+            val now = System.currentTimeMillis()
+            if (now - lastShakeAtMs > 1200L) {
+                lastShakeAtMs = now
+                runOnUiThread { onShakeTriggered?.invoke() }
+            }
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 }

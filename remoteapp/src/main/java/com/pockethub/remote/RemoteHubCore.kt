@@ -422,6 +422,7 @@ internal object RemoteStreamServer {
     val latestImageState = mutableStateOf<ImageBitmap?>(null)
     val cursorNormXState = mutableFloatStateOf(0.5f)
     val cursorNormYState = mutableFloatStateOf(0.5f)
+    val cursorShapeState = mutableIntStateOf(0)
     val currentFpsState = mutableIntStateOf(0)
     val streamWidthState = mutableIntStateOf(16)
     val streamHeightState = mutableIntStateOf(9)
@@ -499,8 +500,11 @@ internal object RemoteStreamServer {
                         pool[slot] = bmp
                         slot = slot xor 1
                         val imgBmp = bmp.asImageBitmap()
-                        val nx = (curX / 10000f).coerceIn(0f, 1f)
-                        val ny = (curY / 10000f).coerceIn(0f, 1f)
+                        val rawCurX = curX and 0x3FFF
+                        val rawCurY = curY and 0x3FFF
+                        val curShape = ((curX ushr 14) and 0x03) or (((curY ushr 14) and 0x03) shl 2)
+                        val nx = (rawCurX / 10000f).coerceIn(0f, 1f)
+                        val ny = (rawCurY / 10000f).coerceIn(0f, 1f)
                         fpsCount++
                         val now = System.currentTimeMillis()
                         var fpsUpdate = -1
@@ -513,6 +517,7 @@ internal object RemoteStreamServer {
                             latestImageState.value = imgBmp
                             cursorNormXState.floatValue = nx
                             cursorNormYState.floatValue = ny
+                            cursorShapeState.intValue = curShape
                             if (frameW > 0 && frameH > 0) {
                                 streamWidthState.intValue = frameW
                                 streamHeightState.intValue = frameH

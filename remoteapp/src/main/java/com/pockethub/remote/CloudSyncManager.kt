@@ -49,7 +49,7 @@ internal object CloudSyncManager {
 
     private val hubStringKeys = listOf("rd_quality_mode")
     private val hubFloatKeys = listOf("rd_cursor_scale")
-    private val hubBoolKeys = listOf("rd_pointer_mode", "rd_landscape")
+    private val hubBoolKeys = listOf("rd_pointer_mode", "rd_landscape", "shake_switch_enabled")
 
     private val voiceStringKeys = listOf("voice_style_mode", "voice_engine", "voice_api_url", "voice_api_model")
     private val voiceBoolKeys = listOf("voice_tap_toggle", "voice_auto_enter")

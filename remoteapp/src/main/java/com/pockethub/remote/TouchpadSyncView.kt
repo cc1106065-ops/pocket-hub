@@ -1034,6 +1034,32 @@ internal fun TouchpadSyncView(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    // 📳 摇一摇切换模式开关（滑板 ↔ 向日葵控屏）
+                    val hubPrefs = remember { context.getSharedPreferences("remote_hub_prefs", Context.MODE_PRIVATE) }
+                    var shakeSwitchOn by remember(showPadSettings) { mutableStateOf(hubPrefs.getBoolean("shake_switch_enabled", true)) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(p.cardInner)
+                            .border(1.dp, p.cyan.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("📳 摇一摇切换模式（滑板 ↔ 控屏）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                            Text("使劲摇晃手机即可秒切，无需点切换按钮", fontSize = 10.sp, color = p.textSub)
+                        }
+                        Switch(
+                            checked = shakeSwitchOn,
+                            onCheckedChange = { on ->
+                                shakeSwitchOn = on
+                                hubPrefs.edit().putBoolean("shake_switch_enabled", on).apply()
+                            }
+                        )
+                    }
+
                     // ☁ 多手机在线云端同步（改即传 + 每5秒自动检测，新手机默认只拉取绝不覆盖）
                     var autoSyncOn by remember(showPadSettings) { mutableStateOf(CloudSyncManager.isAutoSyncEnabled(context)) }
                     var ghTokenInput by remember(showPadSettings) { mutableStateOf(CloudSyncManager.getGithubToken(context)) }

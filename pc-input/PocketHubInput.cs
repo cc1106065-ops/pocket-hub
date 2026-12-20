@@ -56,11 +56,33 @@ namespace PocketHubInput
         private const ushort VK_OEM_MINUS = 0xBD;
 
         private const int VK_LBUTTON = 0x01;
+        private const int IDC_ARROW = 32512;
         private const int IDC_IBEAM = 32513;
+        private const int IDC_WAIT = 32514;
+        private const int IDC_CROSS = 32515;
+        private const int IDC_SIZENWSE = 32642;
+        private const int IDC_SIZENESW = 32643;
+        private const int IDC_SIZEWE = 32644;
+        private const int IDC_SIZENS = 32645;
+        private const int IDC_SIZEALL = 32646;
+        private const int IDC_NO = 32648;
+        private const int IDC_HAND = 32649;
+        private const int IDC_APPSTARTING = 32650;
         private const int SW_RESTORE = 9;
         private const int CURSOR_SHOWING = 0x00000001;
 
+        private static readonly IntPtr HCursorArrow = LoadCursor(IntPtr.Zero, IDC_ARROW);
         private static readonly IntPtr HCursorIBeam = LoadCursor(IntPtr.Zero, IDC_IBEAM);
+        private static readonly IntPtr HCursorHand = LoadCursor(IntPtr.Zero, IDC_HAND);
+        private static readonly IntPtr HCursorWait = LoadCursor(IntPtr.Zero, IDC_WAIT);
+        private static readonly IntPtr HCursorAppStarting = LoadCursor(IntPtr.Zero, IDC_APPSTARTING);
+        private static readonly IntPtr HCursorCross = LoadCursor(IntPtr.Zero, IDC_CROSS);
+        private static readonly IntPtr HCursorSizeAll = LoadCursor(IntPtr.Zero, IDC_SIZEALL);
+        private static readonly IntPtr HCursorSizeNS = LoadCursor(IntPtr.Zero, IDC_SIZENS);
+        private static readonly IntPtr HCursorSizeWE = LoadCursor(IntPtr.Zero, IDC_SIZEWE);
+        private static readonly IntPtr HCursorSizeNWSE = LoadCursor(IntPtr.Zero, IDC_SIZENWSE);
+        private static readonly IntPtr HCursorSizeNESW = LoadCursor(IntPtr.Zero, IDC_SIZENESW);
+        private static readonly IntPtr HCursorNo = LoadCursor(IntPtr.Zero, IDC_NO);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct INPUT
@@ -331,6 +353,29 @@ namespace PocketHubInput
             if (!GetCursorInfo(ref ci)) return false;
             if ((ci.flags & CURSOR_SHOWING) == 0) return false;
             return ci.hCursor == HCursorIBeam;
+        }
+
+        public static int GetCursorShapeCode()
+        {
+            try
+            {
+                CURSORINFO ci = new CURSORINFO();
+                ci.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
+                if (!GetCursorInfo(ref ci)) return 0;
+                if ((ci.flags & CURSOR_SHOWING) == 0) return 0;
+                IntPtr h = ci.hCursor;
+                if (h == HCursorArrow) return 0;
+                if (h == HCursorIBeam) return 1;
+                if (h == HCursorHand) return 2;
+                if (h == HCursorWait || h == HCursorAppStarting) return 3;
+                if (h == HCursorCross) return 4;
+                if (h == HCursorSizeAll || h == HCursorSizeNWSE || h == HCursorSizeNESW) return 5;
+                if (h == HCursorSizeNS) return 6;
+                if (h == HCursorSizeWE) return 7;
+                if (h == HCursorNo) return 8;
+                return 0;
+            }
+            catch { return 0; }
         }
 
         public static bool WindowHasCaret(IntPtr hWnd)
@@ -616,8 +661,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 21;
-        private const string CURRENT_VERSION_NAME = "1.5.6";
+        private const int CURRENT_VERSION_CODE = 22;
+        private const string CURRENT_VERSION_NAME = "1.6.0";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -1744,11 +1789,14 @@ namespace PocketHubInput
 
                         int curX; int curY;
                         Win32Input.GetNormalizedCursor(out curX, out curY);
+                        int curShape = Win32Input.GetCursorShapeCode() & 0x0F;
+                        int encX = (curX & 0x3FFF) | ((curShape & 0x03) << 14);
+                        int encY = (curY & 0x3FFF) | (((curShape >> 2) & 0x03) << 14);
                         WriteBeInt(header, 0, jpegLen);
                         WriteBeUShort(header, 4, outW);
                         WriteBeUShort(header, 6, outH);
-                        WriteBeUShort(header, 8, curX);
-                        WriteBeUShort(header, 10, curY);
+                        WriteBeUShort(header, 8, encX);
+                        WriteBeUShort(header, 10, encY);
                         ns.Write(header, 0, 12);
                         ns.Write(rawBuf, 0, jpegLen);
                         inFlight++;

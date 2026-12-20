@@ -75,9 +75,15 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.geometry.Size
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 private fun computeSunflowerDiff(oldStr: String, newStr: String): Pair<Int, String> {
     var i = 0
@@ -210,7 +216,8 @@ internal fun SunflowerRemoteView(
     var cursorScale by remember { mutableFloatStateOf(prefs.getFloat("rd_cursor_scale", 0.55f).coerceIn(0.35f, 1.4f)) }
     var pointerMode by remember { mutableStateOf(prefs.getBoolean("rd_pointer_mode", true)) }
     var isLandscape by remember { mutableStateOf(prefs.getBoolean("rd_landscape", false)) }
-    var dragHoldActive by remember { mutableStateOf(false) }
+    var showWheelRing by remember { mutableStateOf(false) }
+    var wheelAngleRad by remember { mutableFloatStateOf(-PI.toFloat() / 2f) }
 
     var viewScale by remember { mutableFloatStateOf(1f) }
     var viewPanX by remember { mutableFloatStateOf(0f) }
@@ -242,7 +249,7 @@ internal fun SunflowerRemoteView(
     val curViewScale by rememberUpdatedState(viewScale)
     val curViewPanX by rememberUpdatedState(viewPanX)
     val curViewPanY by rememberUpdatedState(viewPanY)
-    val curDragHold by rememberUpdatedState(dragHoldActive)
+
 
     fun showBriefTip(msg: String) {
         actionToast = msg
@@ -269,7 +276,6 @@ internal fun SunflowerRemoteView(
         RemoteControlServer.addStatusListener(sListener)
         RemoteControlServer.sendStreamCmd(true, qualityMode)
         onDispose {
-            if (curDragHold) RemoteControlServer.sendMouseBtn("left", "up")
             RemoteControlServer.sendStreamCmd(false, qualityMode)
             RemoteControlServer.removeStatusListener(sListener)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -631,22 +637,143 @@ internal fun SunflowerRemoteView(
                     )
 
                     if (pointerMode) {
-                        // 手机光标常驻锁定在本地坐标，绝不因网络延迟跳回电脑旧位置
+                        // 手机光标常驻锁定在本地坐标，同时实时同步电脑端光标形状（箭头 / I型输入 / 手指 / 等待转圈 / 十字 / 缩放等）
                         val px = rect.left + localCurX * rect.width
                         val py = rect.top + localCurY * rect.height
                         val s = cursorScale
-                        val path = Path().apply {
-                            moveTo(px, py)
-                            lineTo(px, py + 28f * s)
-                            lineTo(px + 7.5f * s, py + 21f * s)
-                            lineTo(px + 14.5f * s, py + 32f * s)
-                            lineTo(px + 19f * s, py + 29.5f * s)
-                            lineTo(px + 12f * s, py + 18.5f * s)
-                            lineTo(px + 21f * s, py + 18.5f * s)
-                            close()
+                        val shape = RemoteStreamServer.cursorShapeState.intValue
+                        val sw = (2.0f * s).coerceIn(1.2f, 2.8f)
+                        when (shape) {
+                            1 -> {
+                                // I-Beam 输入光标（居中热点，高对比黑描边+纯白芯）
+                                val hHalf = 13f * s
+                                val capW = 5.5f * s
+                                val outerW = (4.6f * s).coerceIn(3.0f, 6.2f)
+                                val innerW = (2.2f * s).coerceIn(1.4f, 3.2f)
+                                // 黑底描边
+                                drawLine(Color.Black, Offset(px, py - hHalf), Offset(px, py + hHalf), strokeWidth = outerW, cap = StrokeCap.Round)
+                                drawLine(Color.Black, Offset(px - capW, py - hHalf), Offset(px + capW, py - hHalf), strokeWidth = outerW, cap = StrokeCap.Round)
+                                drawLine(Color.Black, Offset(px - capW, py + hHalf), Offset(px + capW, py + hHalf), strokeWidth = outerW, cap = StrokeCap.Round)
+                                // 白芯
+                                drawLine(Color.White, Offset(px, py - hHalf), Offset(px, py + hHalf), strokeWidth = innerW, cap = StrokeCap.Round)
+                                drawLine(Color.White, Offset(px - capW, py - hHalf), Offset(px + capW, py - hHalf), strokeWidth = innerW, cap = StrokeCap.Round)
+                                drawLine(Color.White, Offset(px - capW, py + hHalf), Offset(px + capW, py + hHalf), strokeWidth = innerW, cap = StrokeCap.Round)
+                            }
+                            2 -> {
+                                // 手指点击光标（链接/按钮）
+                                val handPath = Path().apply {
+                                    moveTo(px, py)
+                                    lineTo(px + 4.5f * s, py + 1.5f * s)
+                                    lineTo(px + 5.0f * s, py + 12f * s)
+                                    lineTo(px + 10f * s, py + 10.5f * s)
+                                    lineTo(px + 15f * s, py + 12f * s)
+                                    lineTo(px + 19f * s, py + 14.5f * s)
+                                    lineTo(px + 17.5f * s, py + 25f * s)
+                                    lineTo(px + 13f * s, py + 29f * s)
+                                    lineTo(px + 2f * s, py + 29f * s)
+                                    lineTo(px - 4.5f * s, py + 20f * s)
+                                    lineTo(px - 2f * s, py + 16.5f * s)
+                                    lineTo(px + 1f * s, py + 18.5f * s)
+                                    lineTo(px - 1f * s, py + 1.5f * s)
+                                    close()
+                                }
+                                drawPath(handPath, color = Color.White)
+                                drawPath(handPath, color = Color.Black, style = Stroke(width = sw))
+                            }
+                            3 -> {
+                                // 等待 / 后台加载光标（小箭头 + 旋转加载光环）
+                                val arrowPath = Path().apply {
+                                    moveTo(px, py)
+                                    lineTo(px, py + 22f * s)
+                                    lineTo(px + 6f * s, py + 16.5f * s)
+                                    lineTo(px + 11.5f * s, py + 25f * s)
+                                    lineTo(px + 15f * s, py + 23f * s)
+                                    lineTo(px + 9.5f * s, py + 14.5f * s)
+                                    lineTo(px + 16.5f * s, py + 14.5f * s)
+                                    close()
+                                }
+                                drawPath(arrowPath, color = Color.White)
+                                drawPath(arrowPath, color = Color.Black, style = Stroke(width = sw))
+                                val ringR = 8.5f * s
+                                val cx = px + 21f * s
+                                val cy = py + 11f * s
+                                drawCircle(Color(0xAA0F172A), radius = ringR + 2f * s, center = Offset(cx, cy))
+                                drawCircle(Color(0xFF38BDF8).copy(alpha = 0.35f), radius = ringR, center = Offset(cx, cy), style = Stroke(width = (2.4f * s).coerceIn(1.6f, 3.4f)))
+                                val spinDeg = ((System.currentTimeMillis() / 3L) % 360L).toFloat()
+                                drawArc(
+                                    color = Color(0xFF38BDF8),
+                                    startAngle = spinDeg,
+                                    sweepAngle = 210f,
+                                    useCenter = false,
+                                    topLeft = Offset(cx - ringR, cy - ringR),
+                                    size = Size(ringR * 2f, ringR * 2f),
+                                    style = Stroke(width = (2.8f * s).coerceIn(1.8f, 3.8f), cap = StrokeCap.Round)
+                                )
+                            }
+                            4 -> {
+                                // 十字准星光标
+                                val r = 12f * s
+                                drawLine(Color.Black, Offset(px - r, py), Offset(px + r, py), strokeWidth = (4.2f * s).coerceIn(2.6f, 5.5f), cap = StrokeCap.Round)
+                                drawLine(Color.Black, Offset(px, py - r), Offset(px, py + r), strokeWidth = (4.2f * s).coerceIn(2.6f, 5.5f), cap = StrokeCap.Round)
+                                drawLine(Color.White, Offset(px - r, py), Offset(px + r, py), strokeWidth = (2.0f * s).coerceIn(1.3f, 2.8f), cap = StrokeCap.Round)
+                                drawLine(Color.White, Offset(px, py - r), Offset(px, py + r), strokeWidth = (2.0f * s).coerceIn(1.3f, 2.8f), cap = StrokeCap.Round)
+                            }
+                            5 -> {
+                                // 四向移动 / 斜向缩放光标
+                                val r = 13f * s
+                                val aw = 4.5f * s
+                                drawLine(Color.Black, Offset(px - r, py), Offset(px + r, py), strokeWidth = (4.2f * s).coerceIn(2.6f, 5.5f), cap = StrokeCap.Round)
+                                drawLine(Color.Black, Offset(px, py - r), Offset(px, py + r), strokeWidth = (4.2f * s).coerceIn(2.6f, 5.5f), cap = StrokeCap.Round)
+                                drawLine(Color.White, Offset(px - r, py), Offset(px + r, py), strokeWidth = (2.0f * s).coerceIn(1.3f, 2.8f), cap = StrokeCap.Round)
+                                drawLine(Color.White, Offset(px, py - r), Offset(px, py + r), strokeWidth = (2.0f * s).coerceIn(1.3f, 2.8f), cap = StrokeCap.Round)
+                                drawCircle(Color.Cyan, radius = aw * 0.55f, center = Offset(px, py))
+                            }
+                            6 -> {
+                                // 上下双向缩放 ↕
+                                val r = 14f * s
+                                val aw = 5f * s
+                                drawLine(Color.Black, Offset(px, py - r), Offset(px, py + r), strokeWidth = (4.2f * s).coerceIn(2.6f, 5.5f), cap = StrokeCap.Round)
+                                drawLine(Color.White, Offset(px, py - r), Offset(px, py + r), strokeWidth = (2.0f * s).coerceIn(1.3f, 2.8f), cap = StrokeCap.Round)
+                                val topTri = Path().apply { moveTo(px, py - r - 2f * s); lineTo(px - aw, py - r + aw); lineTo(px + aw, py - r + aw); close() }
+                                val botTri = Path().apply { moveTo(px, py + r + 2f * s); lineTo(px - aw, py + r - aw); lineTo(px + aw, py + r - aw); close() }
+                                drawPath(topTri, Color.White); drawPath(topTri, Color.Black, style = Stroke(width = sw * 0.8f))
+                                drawPath(botTri, Color.White); drawPath(botTri, Color.Black, style = Stroke(width = sw * 0.8f))
+                            }
+                            7 -> {
+                                // 左右双向缩放 ↔
+                                val r = 14f * s
+                                val aw = 5f * s
+                                drawLine(Color.Black, Offset(px - r, py), Offset(px + r, py), strokeWidth = (4.2f * s).coerceIn(2.6f, 5.5f), cap = StrokeCap.Round)
+                                drawLine(Color.White, Offset(px - r, py), Offset(px + r, py), strokeWidth = (2.0f * s).coerceIn(1.3f, 2.8f), cap = StrokeCap.Round)
+                                val lTri = Path().apply { moveTo(px - r - 2f * s, py); lineTo(px - r + aw, py - aw); lineTo(px - r + aw, py + aw); close() }
+                                val rTri = Path().apply { moveTo(px + r + 2f * s, py); lineTo(px + r - aw, py - aw); lineTo(px + r - aw, py + aw); close() }
+                                drawPath(lTri, Color.White); drawPath(lTri, Color.Black, style = Stroke(width = sw * 0.8f))
+                                drawPath(rTri, Color.White); drawPath(rTri, Color.Black, style = Stroke(width = sw * 0.8f))
+                            }
+                            8 -> {
+                                // 禁止符号 ⊘
+                                val r = 10.5f * s
+                                drawCircle(Color(0xCC0F172A), radius = r + 1.5f * s, center = Offset(px, py))
+                                drawCircle(Color(0xFFEF4444), radius = r, center = Offset(px, py), style = Stroke(width = (2.8f * s).coerceIn(1.8f, 3.8f)))
+                                val d = r * 0.7f
+                                drawLine(Color(0xFFEF4444), Offset(px - d, py - d), Offset(px + d, py + d), strokeWidth = (2.8f * s).coerceIn(1.8f, 3.8f), cap = StrokeCap.Round)
+                            }
+                            else -> {
+                                // 默认经典白底黑边箭头
+                                val path = Path().apply {
+                                    moveTo(px, py)
+                                    lineTo(px, py + 28f * s)
+                                    lineTo(px + 7.5f * s, py + 21f * s)
+                                    lineTo(px + 14.5f * s, py + 32f * s)
+                                    lineTo(px + 19f * s, py + 29.5f * s)
+                                    lineTo(px + 12f * s, py + 18.5f * s)
+                                    lineTo(px + 21f * s, py + 18.5f * s)
+                                    close()
+                                }
+                                drawPath(path, color = Color.White)
+                                drawPath(path, color = Color.Black, style = Stroke(width = sw))
+                            }
                         }
-                        drawPath(path, color = Color.White)
-                        drawPath(path, color = Color.Black, style = Stroke(width = (2.0f * s).coerceIn(1.2f, 2.8f)))
                     }
                 }
             } else {
@@ -656,7 +783,7 @@ internal fun SunflowerRemoteView(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = if (isConnected) "正在接收 60 帧电脑画面..." else "等待电脑 PocketHubInput v1.5.6 自动直连",
+                        text = if (isConnected) "正在接收 60 帧电脑画面..." else "等待电脑 PocketHubInput v1.6.0 自动直连",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
@@ -720,7 +847,103 @@ internal fun SunflowerRemoteView(
             }
         }
 
-        // 右下角：向日葵同款悬浮控制区（左键拖拽 + 输入法 + 向日葵菜单）
+        // 向日葵同款半透明环形虚拟滚轮：沿圆环逆时针滑动=向上滚动，顺时针滑动=向下滚动
+        if (showWheelRing) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 82.dp)
+                    .size(164.dp)
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = true)
+                            val cx = size.width * 0.5f
+                            val cy = size.height * 0.5f
+                            var prevAngle = atan2(down.position.y - cy, down.position.x - cx)
+                            wheelAngleRad = prevAngle
+                            var angleAccum = 0f
+                            var tickCount = 0
+                            down.consume()
+
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                val active = ev.changes.firstOrNull { it.pressed } ?: break
+                                val curAngle = atan2(active.position.y - cy, active.position.x - cx)
+                                var dAngle = curAngle - prevAngle
+                                val piF = PI.toFloat()
+                                if (dAngle > piF) dAngle -= 2f * piF
+                                if (dAngle < -piF) dAngle += 2f * piF
+                                prevAngle = curAngle
+                                wheelAngleRad = curAngle
+
+                                // 屏幕坐标系 +X右/+Y下：逆时针 dAngle<0 -> 正值(向上滚)；顺时针 dAngle>0 -> 负值(向下滚)
+                                angleAccum += -dAngle
+                                val stepRad = 0.16f
+                                val steps = (angleAccum / stepRad).toInt()
+                                if (steps != 0) {
+                                    angleAccum -= steps * stepRad
+                                    RemoteControlServer.sendScroll(steps * 55)
+                                    tickCount++
+                                    if (tickCount % 2 == 0) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                }
+                                active.consume()
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val cx = size.width * 0.5f
+                    val cy = size.height * 0.5f
+                    val outerR = size.minDimension * 0.47f
+                    val innerR = size.minDimension * 0.27f
+                    val trackR = (outerR + innerR) * 0.5f
+                    val trackW = outerR - innerR
+
+                    // 半透明环形轨道底色（中间镂空不挡画面）
+                    drawCircle(
+                        color = Color(0x551E293B),
+                        radius = trackR,
+                        center = Offset(cx, cy),
+                        style = Stroke(width = trackW)
+                    )
+                    // 外环与内环细描边（向日葵同款双同心圆环）
+                    drawCircle(
+                        color = Color(0xAAFFFFFF),
+                        radius = outerR,
+                        center = Offset(cx, cy),
+                        style = Stroke(width = 2.4f)
+                    )
+                    drawCircle(
+                        color = Color(0x88FFFFFF),
+                        radius = innerR,
+                        center = Offset(cx, cy),
+                        style = Stroke(width = 2.0f)
+                    )
+                    // 跟随手指旋转的刻度光珠
+                    val dotX = cx + trackR * cos(wheelAngleRad.toDouble()).toFloat()
+                    val dotY = cy + trackR * sin(wheelAngleRad.toDouble()).toFloat()
+                    drawCircle(
+                        color = Color(0xFF38BDF8),
+                        radius = 7.5f,
+                        center = Offset(dotX, dotY)
+                    )
+                    drawCircle(
+                        color = Color.White,
+                        radius = 3.5f,
+                        center = Offset(dotX, dotY)
+                    )
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("↺ 上", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = Color(0xDDFFFFFF))
+                    Text("↻ 下", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = Color(0xDDFFFFFF))
+                }
+            }
+        }
+
+        // 右下角：向日葵同款悬浮控制区（环形滚轮开关 + 输入法 + 向日葵菜单）
         Row(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
@@ -728,26 +951,22 @@ internal fun SunflowerRemoteView(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (pointerMode) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(if (dragHoldActive) p.amber.copy(alpha = 0.9f) else Color(0xBB0F172A))
-                        .border(1.5.dp, if (dragHoldActive) Color.White else p.amber.copy(alpha = 0.7f), CircleShape)
-                        .clickable {
-                            dragHoldActive = !dragHoldActive
-                            RemoteControlServer.sendMouseBtn("left", if (dragHoldActive) "down" else "up")
-                            showBriefTip(if (dragHoldActive) "左键已按住（可拖窗/框选）" else "已松开左键")
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = if (dragHoldActive) "拖中" else "拖拽",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (dragHoldActive) Color.Black else p.amber
-                    )
+            Box(
+                modifier = Modifier
+                    .size(46.dp)
+                    .clip(CircleShape)
+                    .background(if (showWheelRing) p.cyan.copy(alpha = 0.9f) else Color(0xCC0F172A))
+                    .border(1.5.dp, if (showWheelRing) Color.White else p.cyan.copy(alpha = 0.85f), CircleShape)
+                    .clickable {
+                        showWheelRing = !showWheelRing
+                        showBriefTip(if (showWheelRing) "环形滚轮已开启（逆时针上滚 / 顺时针下滚）" else "环形滚轮已关闭")
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.size(22.dp)) {
+                    val strokeColor = if (showWheelRing) Color.Black else Color.White
+                    drawCircle(color = strokeColor, radius = size.minDimension * 0.44f, style = Stroke(width = 3.2f))
+                    drawCircle(color = strokeColor, radius = size.minDimension * 0.16f, style = Stroke(width = 2.0f))
                 }
             }
 
@@ -967,7 +1186,8 @@ internal fun SunflowerRemoteView(
                     Text("• 单指双击：鼠标左键双击", fontSize = 13.sp, color = p.textMain)
                     Text("• 单指长按（原地按住）：鼠标右键单击", fontSize = 13.sp, color = p.textMain)
                     Text("• 双指同时单击：鼠标右键单击", fontSize = 13.sp, color = p.textMain)
-                    Text("• 触控模式单指移动 / 指针模式双击按住拖动（或点右下角「拖拽」）：左键框选多选 / 移窗", fontSize = 13.sp, color = p.textMain)
+                    Text("• 触控模式单指移动 / 指针模式双击按住拖动：左键框选多选 / 移窗", fontSize = 13.sp, color = p.textMain)
+                    Text("• 点右下角环形按钮 ◎：呼出虚拟滚轮（逆时针上滚、顺时针下滚）；摇一摇手机可秒切滑板/控屏", fontSize = 13.sp, color = p.textMain)
                     Text("• 双指上下滑动（1x）：鼠标滚轮滚动；放大后双指拖动：平移画面", fontSize = 13.sp, color = p.textMain)
                     Text("• 双指捏合：放大 / 缩小桌面画面", fontSize = 13.sp, color = p.textMain)
                 }
