@@ -887,8 +887,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 33;
-        private const string CURRENT_VERSION_NAME = "1.9.6";
+        private const int CURRENT_VERSION_CODE = 34;
+        private const string CURRENT_VERSION_NAME = "1.9.7";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -2853,6 +2853,56 @@ namespace PocketHubInput
             t.Start();
         }
 
+        private static string RunLocalWhisperIfAvailable(string wavPath)
+        {
+            try
+            {
+                string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
+                if (string.IsNullOrEmpty(exeDir)) return null;
+                string wDir = Path.Combine(exeDir, "whisper");
+                if (!Directory.Exists(wDir)) return null;
+
+                string cli = Path.Combine(wDir, "whisper-cli.exe");
+                if (!File.Exists(cli)) cli = Path.Combine(wDir, "main.exe");
+                if (!File.Exists(cli)) return null;
+
+                string[] models = Directory.GetFiles(wDir, "ggml-*.bin");
+                if (models == null || models.Length == 0) return null;
+                string model = models[0];
+                for (int i = 0; i < models.Length; i++)
+                {
+                    if (models[i].IndexOf("small", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        models[i].IndexOf("base", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        model = models[i];
+                        break;
+                    }
+                }
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = cli;
+                psi.Arguments = "-m \"" + model + "\" -l zh -nt -np --prompt \"以下是普通话中文句子。\" -f \"" + wavPath + "\"";
+                psi.UseShellExecute = false;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.CreateNoWindow = true;
+                psi.StandardOutputEncoding = Encoding.UTF8;
+                using (Process p = Process.Start(psi))
+                {
+                    string output = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(20000);
+                    if (!string.IsNullOrEmpty(output))
+                    {
+                        string cleaned = output.Replace("\r", " ").Replace("\n", " ").Trim();
+                        while (cleaned.IndexOf("  ") >= 0) cleaned = cleaned.Replace("  ", " ");
+                        return cleaned;
+                    }
+                }
+                return "";
+            }
+            catch { return null; }
+        }
+
         private void RecognizePhoneVoiceWavAsync(PhoneSession session, string b64Wav)
         {
             Thread t = new Thread(new ThreadStart(delegate
@@ -2866,42 +2916,54 @@ namespace PocketHubInput
                         if (session != null) session.TrySendLine("{\"type\":\"voice_result\",\"ok\":false,\"text\":\"录音过短\"}");
                         return;
                     }
-                    System.Speech.Recognition.RecognizerInfo chosen = null;
-                    foreach (System.Speech.Recognition.RecognizerInfo ri in System.Speech.Recognition.SpeechRecognitionEngine.InstalledRecognizers())
+                    string wavPath = Path.Combine(Path.GetTempPath(), "pockethub_voice.wav");
+                    File.WriteAllBytes(wavPath, wavBytes);
+                    AppendPreview("[收到手机语音 " + (wavBytes.Length / 1024) + "KB，正在识别...]\r\n");
+
+                    string text = "";
+                    bool usedWhisper = false;
+                    string whisperRes = RunLocalWhisperIfAvailable(wavPath);
+                    if (whisperRes != null)
                     {
-                        if (ri.Culture != null && ri.Culture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase))
-                        {
-                            chosen = ri;
-                            break;
-                        }
-                        if (chosen == null) chosen = ri;
+                        usedWhisper = true;
+                        text = whisperRes.Trim();
                     }
-                    if (chosen == null)
+                    else
                     {
-                        AppendPreview("[语音识别失败: Windows 未安装中文语音识别包，请在 系统设置->时间和语言->语音 安装]\r\n");
-                        if (session != null) session.TrySendLine("{\"type\":\"voice_result\",\"ok\":false,\"text\":\"电脑未装Windows语音包\"}");
-                        return;
-                    }
-                    StringBuilder sb = new StringBuilder();
-                    using (MemoryStream ms = new MemoryStream(wavBytes))
-                    using (System.Speech.Recognition.SpeechRecognitionEngine engine = new System.Speech.Recognition.SpeechRecognitionEngine(chosen))
-                    {
-                        engine.LoadGrammar(new System.Speech.Recognition.DictationGrammar());
-                        engine.SetInputToWaveStream(ms);
-                        engine.BabbleTimeout = TimeSpan.FromSeconds(3);
-                        engine.InitialSilenceTimeout = TimeSpan.FromSeconds(3);
-                        engine.EndSilenceTimeout = TimeSpan.FromMilliseconds(500);
-                        while (true)
+                        System.Speech.Recognition.RecognizerInfo chosen = null;
+                        foreach (System.Speech.Recognition.RecognizerInfo ri in System.Speech.Recognition.SpeechRecognitionEngine.InstalledRecognizers())
                         {
-                            System.Speech.Recognition.RecognitionResult res = engine.Recognize();
-                            if (res == null) break;
-                            if (!string.IsNullOrEmpty(res.Text))
+                            if (ri.Culture != null && ri.Culture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase))
                             {
-                                sb.Append(res.Text);
+                                chosen = ri;
+                                break;
+                            }
+                            if (chosen == null) chosen = ri;
+                        }
+                        if (chosen == null)
+                        {
+                            AppendPreview("[未找到本地 Whisper 或 Windows 中文语音包，请先用 CMD 一行安装 Whisper 离线包]\r\n");
+                            if (session != null) session.TrySendLine("{\"type\":\"voice_result\",\"ok\":false,\"text\":\"电脑缺语音模型，请装Whisper\"}");
+                            return;
+                        }
+                        StringBuilder sb = new StringBuilder();
+                        using (System.Speech.Recognition.SpeechRecognitionEngine engine = new System.Speech.Recognition.SpeechRecognitionEngine(chosen))
+                        {
+                            engine.LoadGrammar(new System.Speech.Recognition.DictationGrammar());
+                            engine.SetInputToWaveFile(wavPath);
+                            engine.BabbleTimeout = TimeSpan.FromSeconds(4);
+                            engine.InitialSilenceTimeout = TimeSpan.FromSeconds(4);
+                            engine.EndSilenceTimeout = TimeSpan.FromMilliseconds(600);
+                            while (true)
+                            {
+                                System.Speech.Recognition.RecognitionResult res = engine.Recognize();
+                                if (res == null) break;
+                                if (!string.IsNullOrEmpty(res.Text)) sb.Append(res.Text);
                             }
                         }
+                        text = sb.ToString().Trim();
                     }
-                    string text = sb.ToString().Trim();
+
                     if (!string.IsNullOrEmpty(text))
                     {
                         lock (win32InputLock)
@@ -2909,7 +2971,7 @@ namespace PocketHubInput
                             EnsureLockedFocusBeforeTyping();
                             Win32Input.ApplyDiff(0, text);
                         }
-                        AppendPreview("[语音上屏] " + text + "\r\n");
+                        AppendPreview("[语音上屏(" + (usedWhisper ? "Whisper" : "Win语音") + ")] " + text + "\r\n");
                         Dictionary<string, object> reply = new Dictionary<string, object>();
                         reply["type"] = "voice_result";
                         reply["ok"] = true;
@@ -2918,8 +2980,8 @@ namespace PocketHubInput
                     }
                     else
                     {
-                        AppendPreview("[语音未识别到清晰文字，请凑近老手机麦克风再说一遍]\r\n");
-                        if (session != null) session.TrySendLine("{\"type\":\"voice_result\",\"ok\":false,\"text\":\"未听清，请凑近再说\"}");
+                        AppendPreview("[语音识别为空(" + (usedWhisper ? "Whisper" : "Win自带引擎精度较低，建议装Whisper") + ")]\r\n");
+                        if (session != null) session.TrySendLine("{\"type\":\"voice_result\",\"ok\":false,\"text\":\"" + (usedWhisper ? "未听清请再说一遍" : "Win自带引擎未识别，建议装Whisper") + "\"}");
                     }
                 }
                 catch (Exception ex)
