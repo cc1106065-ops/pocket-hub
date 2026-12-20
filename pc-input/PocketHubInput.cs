@@ -54,6 +54,11 @@ namespace PocketHubInput
         private const ushort VK_X = 0x58;
         private const ushort VK_Y = 0x59;
         private const ushort VK_F5 = 0x74;
+        private const ushort VK_F6 = 0x75;
+        private const ushort VK_H = 0x48;
+        private const ushort VK_SPACE = 0x20;
+        private const ushort VK_LCONTROL = 0xA2;
+        private const ushort VK_RMENU = 0xA5;
         private const ushort VK_OEM_PLUS = 0xBB;
         private const ushort VK_OEM_MINUS = 0xBD;
         private const ushort VK_VOLUME_MUTE = 0xAD;
@@ -595,7 +600,7 @@ namespace PocketHubInput
 
         private static bool IsExtendedKey(ushort vk)
         {
-            return vk == VK_DELETE || vk == VK_LWIN || vk == VK_SNAPSHOT;
+            return vk == VK_DELETE || vk == VK_LWIN || vk == VK_SNAPSHOT || vk == VK_RMENU;
         }
 
         private static INPUT MakeVk(ushort vk, bool keyUp)
@@ -640,6 +645,31 @@ namespace PocketHubInput
             {
                 SendKeyEvent(modifiers[i], true);
                 Thread.Sleep(10);
+            }
+        }
+
+        public static void TriggerVoiceImeHotkey(string mode, bool isStart)
+        {
+            if (string.IsNullOrEmpty(mode) || mode == "none") return;
+            if (mode == "doubao_ralt")
+            {
+                SendSingleVk(VK_RMENU);
+            }
+            else if (mode == "iflytek_f6")
+            {
+                SendSingleVk(isStart ? VK_F6 : VK_ESCAPE);
+            }
+            else if (mode == "doubao_ralt_space")
+            {
+                SendCombo(new ushort[] { VK_RMENU }, VK_SPACE);
+            }
+            else if (mode == "doubao_ctrl_win")
+            {
+                SendCombo(new ushort[] { VK_LCONTROL }, VK_LWIN);
+            }
+            else if (mode == "win_h")
+            {
+                SendCombo(new ushort[] { VK_LWIN }, VK_H);
             }
         }
 
@@ -1231,8 +1261,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 36;
-        private const string CURRENT_VERSION_NAME = "1.9.9";
+        private const int CURRENT_VERSION_CODE = 37;
+        private const string CURRENT_VERSION_NAME = "1.9.10";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -1253,7 +1283,30 @@ namespace PocketHubInput
         private Button btnPause;
         private Button btnUpdate;
         private Button btnVirtualMic;
+        private Label lblVoiceHotkey;
+        private ComboBox cmbVoiceHotkey;
         private volatile bool installingVbCable = false;
+        private volatile bool phoneTriggeredImeHotkey = false;
+        private string voiceHotkeyMode = "doubao_ralt";
+        private const string APP_REG_PATH = @"Software\PocketHubInput";
+        private static readonly string[] VOICE_HOTKEY_KEYS = new string[]
+        {
+            "doubao_ralt",
+            "iflytek_f6",
+            "doubao_ralt_space",
+            "doubao_ctrl_win",
+            "win_h",
+            "none"
+        };
+        private static readonly string[] VOICE_HOTKEY_LABELS = new string[]
+        {
+            "豆包输入法 · 右Alt (免提模式·推荐)",
+            "讯飞输入法 · F6 (连续语音)",
+            "豆包输入法 · 右Alt + 空格",
+            "豆包输入法 · 左Ctrl + Win",
+            "Windows 系统 · Win + H",
+            "关闭自动快捷键 (仅虚拟麦克风)"
+        };
         private CheckBox chkLockInput;
         private CheckBox chkAutoStart;
         private CheckBox chkTopMost;
@@ -1456,7 +1509,7 @@ namespace PocketHubInput
         private void InitUi()
         {
             this.Text = "极客中枢 · 电脑同步输入 v" + CURRENT_VERSION_NAME;
-            this.Size = new Size(392, 326);
+            this.Size = new Size(392, 360);
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
             this.MaximizeBox = false;
             this.StartPosition = FormStartPosition.CenterScreen;
@@ -1551,9 +1604,43 @@ namespace PocketHubInput
             btnVirtualMic.Click += delegate { OnVirtualMicButtonClick(); };
             this.Controls.Add(btnVirtualMic);
 
+            lblVoiceHotkey = new Label();
+            lblVoiceHotkey.Text = "语音联动热键:";
+            lblVoiceHotkey.Location = new Point(14, 194);
+            lblVoiceHotkey.Size = new Size(92, 22);
+            lblVoiceHotkey.ForeColor = Color.FromArgb(148, 163, 184);
+            this.Controls.Add(lblVoiceHotkey);
+
+            cmbVoiceHotkey = new ComboBox();
+            cmbVoiceHotkey.DropDownStyle = ComboBoxStyle.DropDownList;
+            cmbVoiceHotkey.Location = new Point(108, 190);
+            cmbVoiceHotkey.Size = new Size(254, 24);
+            cmbVoiceHotkey.BackColor = Color.FromArgb(30, 41, 59);
+            cmbVoiceHotkey.ForeColor = Color.FromArgb(241, 245, 249);
+            cmbVoiceHotkey.FlatStyle = FlatStyle.Flat;
+            for (int i = 0; i < VOICE_HOTKEY_LABELS.Length; i++)
+            {
+                cmbVoiceHotkey.Items.Add(VOICE_HOTKEY_LABELS[i]);
+            }
+            voiceHotkeyMode = LoadVoiceHotkeyMode();
+            int selIdx = Array.IndexOf(VOICE_HOTKEY_KEYS, voiceHotkeyMode);
+            if (selIdx < 0) selIdx = 0;
+            cmbVoiceHotkey.SelectedIndex = selIdx;
+            cmbVoiceHotkey.SelectedIndexChanged += delegate
+            {
+                int idx = cmbVoiceHotkey.SelectedIndex;
+                if (idx >= 0 && idx < VOICE_HOTKEY_KEYS.Length)
+                {
+                    voiceHotkeyMode = VOICE_HOTKEY_KEYS[idx];
+                    SaveVoiceHotkeyMode(voiceHotkeyMode);
+                    AppendPreview("[语音联动热键已切换 -> " + VOICE_HOTKEY_LABELS[idx] + "]\r\n");
+                }
+            };
+            this.Controls.Add(cmbVoiceHotkey);
+
             txtPreview = new TextBox();
-            txtPreview.Location = new Point(14, 192);
-            txtPreview.Size = new Size(348, 84);
+            txtPreview.Location = new Point(14, 224);
+            txtPreview.Size = new Size(348, 86);
             txtPreview.Multiline = true;
             txtPreview.ReadOnly = true;
             txtPreview.ScrollBars = ScrollBars.Vertical;
@@ -1955,6 +2042,39 @@ namespace PocketHubInput
                     {
                         key.DeleteValue(RUN_REG_NAME, false);
                     }
+                }
+            }
+            catch { }
+        }
+
+        private string LoadVoiceHotkeyMode()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(APP_REG_PATH, false))
+                {
+                    if (key != null)
+                    {
+                        object val = key.GetValue("VoiceHotkeyMode");
+                        if (val != null)
+                        {
+                            string s = Convert.ToString(val);
+                            if (Array.IndexOf(VOICE_HOTKEY_KEYS, s) >= 0) return s;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return "doubao_ralt";
+        }
+
+        private void SaveVoiceHotkeyMode(string mode)
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(APP_REG_PATH))
+                {
+                    if (key != null) key.SetValue("VoiceHotkeyMode", mode ?? "doubao_ralt", RegistryValueKind.String);
                 }
             }
             catch { }
@@ -2447,11 +2567,59 @@ namespace PocketHubInput
                             phoneMicManualActive = true;
                             liveMicAppName = "语音转文字";
                             UpdateLiveMicState();
+                            string modeSnap = voiceHotkeyMode;
+                            if (liveMicStreaming && !string.IsNullOrEmpty(modeSnap) && modeSnap != "none")
+                            {
+                                phoneTriggeredImeHotkey = true;
+                                Thread ht = new Thread(new ThreadStart(delegate
+                                {
+                                    try
+                                    {
+                                        Thread.Sleep(180);
+                                        if (!phoneMicManualActive || !liveMicStreaming) return;
+                                        lock (win32InputLock)
+                                        {
+                                            Win32Input.TriggerVoiceImeHotkey(modeSnap, true);
+                                        }
+                                        int idx = Array.IndexOf(VOICE_HOTKEY_KEYS, modeSnap);
+                                        string lbl = (idx >= 0 && idx < VOICE_HOTKEY_LABELS.Length) ? VOICE_HOTKEY_LABELS[idx] : modeSnap;
+                                        AppendPreview("[已自动唤起电脑语音输入 -> " + lbl + "]\r\n");
+                                    }
+                                    catch { }
+                                }));
+                                ht.IsBackground = true;
+                                ht.Start();
+                            }
                         }
                         else
                         {
+                            bool needStopHotkey = phoneTriggeredImeHotkey;
+                            phoneTriggeredImeHotkey = false;
                             phoneMicManualActive = false;
-                            StopLiveMicStream(true);
+                            string modeSnap = voiceHotkeyMode;
+                            if (needStopHotkey && !string.IsNullOrEmpty(modeSnap) && modeSnap != "none")
+                            {
+                                Thread ht = new Thread(new ThreadStart(delegate
+                                {
+                                    try
+                                    {
+                                        Thread.Sleep(180);
+                                        lock (win32InputLock)
+                                        {
+                                            Win32Input.TriggerVoiceImeHotkey(modeSnap, false);
+                                        }
+                                        Thread.Sleep(100);
+                                    }
+                                    catch { }
+                                    StopLiveMicStream(true);
+                                }));
+                                ht.IsBackground = true;
+                                ht.Start();
+                            }
+                            else
+                            {
+                                StopLiveMicStream(true);
+                            }
                         }
                     }
                     else if (type == "diff")
@@ -3593,6 +3761,7 @@ namespace PocketHubInput
                         else
                         {
                             phoneMicManualActive = false;
+                            phoneTriggeredImeHotkey = false;
                         }
                         UpdateLiveMicState();
                     }
