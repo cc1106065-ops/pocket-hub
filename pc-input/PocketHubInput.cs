@@ -648,28 +648,53 @@ namespace PocketHubInput
             }
         }
 
+        private static void SendVoiceSingleVk(ushort vk)
+        {
+            SendKeyEvent(vk, false);
+            Thread.Sleep(90);
+            SendKeyEvent(vk, true);
+        }
+
+        private static void SendVoiceCombo(ushort[] modifiers, ushort key)
+        {
+            for (int i = 0; i < modifiers.Length; i++)
+            {
+                SendKeyEvent(modifiers[i], false);
+                Thread.Sleep(70);
+            }
+            SendKeyEvent(key, false);
+            Thread.Sleep(110);
+            SendKeyEvent(key, true);
+            Thread.Sleep(60);
+            for (int i = modifiers.Length - 1; i >= 0; i--)
+            {
+                SendKeyEvent(modifiers[i], true);
+                Thread.Sleep(40);
+            }
+        }
+
         public static void TriggerVoiceImeHotkey(string mode, bool isStart)
         {
             if (string.IsNullOrEmpty(mode) || mode == "none") return;
             if (mode == "doubao_ralt")
             {
-                SendSingleVk(VK_RMENU);
+                SendVoiceSingleVk(VK_RMENU);
             }
             else if (mode == "iflytek_f6")
             {
-                SendSingleVk(isStart ? VK_F6 : VK_ESCAPE);
+                SendVoiceSingleVk(isStart ? VK_F6 : VK_ESCAPE);
             }
             else if (mode == "doubao_ralt_space")
             {
-                SendCombo(new ushort[] { VK_RMENU }, VK_SPACE);
+                SendVoiceCombo(new ushort[] { VK_RMENU }, VK_SPACE);
             }
             else if (mode == "doubao_ctrl_win")
             {
-                SendCombo(new ushort[] { VK_LCONTROL }, VK_LWIN);
+                SendVoiceCombo(new ushort[] { VK_LCONTROL }, VK_LWIN);
             }
             else if (mode == "win_h")
             {
-                SendCombo(new ushort[] { VK_LWIN }, VK_H);
+                SendVoiceCombo(new ushort[] { VK_LWIN }, VK_H);
             }
         }
 
@@ -1261,8 +1286,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 37;
-        private const string CURRENT_VERSION_NAME = "1.9.10";
+        private const int CURRENT_VERSION_CODE = 38;
+        private const string CURRENT_VERSION_NAME = "1.9.11";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -2579,6 +2604,8 @@ namespace PocketHubInput
                                         if (!phoneMicManualActive || !liveMicStreaming) return;
                                         lock (win32InputLock)
                                         {
+                                            EnsureLockedFocusBeforeTyping();
+                                            Thread.Sleep(50);
                                             Win32Input.TriggerVoiceImeHotkey(modeSnap, true);
                                         }
                                         int idx = Array.IndexOf(VOICE_HOTKEY_KEYS, modeSnap);
