@@ -483,20 +483,23 @@ namespace PocketHubInput
                             }
                         }
                     }
-                    if (focused.TryGetCurrentPattern(SelectionPattern.Pattern, out patternObj))
-                    {
-                        SelectionPattern sp = patternObj as SelectionPattern;
-                        if (sp != null)
-                        {
-                            AutomationElement[] items = sp.Current.GetSelection();
-                            if (items != null && items.Length > 0) return true;
-                        }
-                    }
-                    if (focused.TryGetCurrentPattern(SelectionItemPattern.Pattern, out patternObj))
-                    {
-                        SelectionItemPattern sip = patternObj as SelectionItemPattern;
-                        if (sip != null && sip.Current.IsSelected) return true;
-                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool IsFocusedEditableControl()
+        {
+            try
+            {
+                AutomationElement focused = AutomationElement.FocusedElement;
+                if (focused != null)
+                {
+                    ControlType ct = focused.Current.ControlType;
+                    if (ct == ControlType.Edit || ct == ControlType.Document) return true;
+                    object vp;
+                    if (focused.TryGetCurrentPattern(ValuePattern.Pattern, out vp)) return true;
                 }
             }
             catch { }
@@ -506,29 +509,23 @@ namespace PocketHubInput
         public static void SendSmartCopyOrEnter()
         {
             IntPtr fg = GetForegroundWindow();
-            // 终端/CMD 窗口绝对不能盲发 Ctrl+C（未选中时 Ctrl+C 会触发 SIGINT 直接清空并中断当前命令行！）
-            if (IsConsoleOrTerminalWindow(fg))
-            {
-                if (HasActiveSelection())
-                {
-                    SendCombo(new ushort[] { VK_CONTROL }, VK_C);
-                }
-                else
-                {
-                    SendSingleVk(VK_RETURN);
-                }
-                return;
-            }
-            // 普通窗口先用 UIA 极速判断，未命中再安全试探 Ctrl+C 剪贴板序列号
+            // 1. 精确文本选区命中（仅文字高亮选中，不再把列表项/标签页误判为选中）-> 0ms 秒复制
             if (HasActiveSelection())
             {
                 SendCombo(new ushort[] { VK_CONTROL }, VK_C);
                 return;
             }
+            // 2. 终端/CMD 或 任意输入框/有闪烁光标的输入界面且未选中文字 -> 0ms 直接秒回车，绝不盲发 Ctrl+C
+            if (IsConsoleOrTerminalWindow(fg) || WindowHasCaret(fg) || IsFocusedEditableControl())
+            {
+                SendSingleVk(VK_RETURN);
+                return;
+            }
+            // 3. 纯浏览/只读网页兜底（部分网页未暴露 UIA TextPattern）：极速 45ms 检测是否有鼠标拖选文字
             uint seqBefore = GetClipboardSequenceNumber();
             SendCombo(new ushort[] { VK_CONTROL }, VK_C);
             bool copied = false;
-            for (int i = 0; i < 8; i++)
+            for (int i = 0; i < 3; i++)
             {
                 Thread.Sleep(15);
                 if (GetClipboardSequenceNumber() != seqBefore)
@@ -1286,8 +1283,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 39;
-        private const string CURRENT_VERSION_NAME = "1.9.12";
+        private const int CURRENT_VERSION_CODE = 40;
+        private const string CURRENT_VERSION_NAME = "1.9.13";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
