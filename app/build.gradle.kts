@@ -12,8 +12,8 @@ android {
         applicationId = "com.pockethub.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 42
-        versionName = "1.9.14"
+        versionCode = 43
+        versionName = "1.9.15"
 
         ndk {
             abiFilters += listOf("armeabi-v7a")

@@ -70,6 +70,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -2205,18 +2207,30 @@ private fun LanFileVaultScreen(
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    val prefs = remember { context.getSharedPreferences("file_hub_prefs", android.content.Context.MODE_PRIVATE) }
     val vaultDir = remember { NetworkUtils.getVaultDir(context) }
     var refreshTick by remember { mutableIntStateOf(0) }
     val files = remember(refreshTick) {
         vaultDir.listFiles()?.sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() }) ?: emptyList()
     }
     val (avail, total) = remember(refreshTick) { NetworkUtils.getStorageInfo(vaultDir) }
-    val vaultUrl = "http://$lanIp:${cfg.filePort}"
+    var customPublicUrl by remember { mutableStateOf(prefs.getString("custom_public_url", "") ?: "") }
+    var usePublicQr by remember { mutableStateOf(false) }
+    var showPublicUrlDialog by remember { mutableStateOf(false) }
+
+    var sharingFileName by remember { mutableStateOf<String?>(null) }
+    var shareProgress by remember { mutableIntStateOf(0) }
+    var publicQrUrl by remember { mutableStateOf<String?>(null) }
+    var publicQrTitle by remember { mutableStateOf("") }
+
+    val lanUrl = "http://$lanIp:${cfg.filePort}"
+    val activeVaultUrl = if (usePublicQr && customPublicUrl.startsWith("http")) customPublicUrl else lanUrl
 
     Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("← 返回大厅", color = p.green) }
-            Text("局域网秒传文件库", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+            Text("极速传文件（支持跨网扫码）", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = p.textMain)
             Switch(checked = cfg.fileEnabled, onCheckedChange = onToggleRunning)
         }
 
@@ -2226,29 +2240,45 @@ private fun LanFileVaultScreen(
                 .clip(RoundedCornerShape(16.dp))
                 .background(p.card)
                 .border(1.dp, p.green.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
-                .padding(14.dp),
+                .padding(12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             Text(
-                text = "手机 1 扫码上传任意文件/APK · 手机 2 扫同一二维码直接下载",
-                fontSize = 12.sp,
+                text = "同 Wi-Fi / 热点扫此码满速互传 · 别人 Wi-Fi 或流量点下方「跨网码」直接扫码下载",
+                fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = p.green
             )
-            QrCodeCard(url = vaultUrl, size = 186.dp, borderColor = p.green.copy(alpha = 0.5f))
+            QrCodeCard(url = activeVaultUrl, size = 172.dp, borderColor = p.green.copy(alpha = 0.5f))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text(vaultUrl, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                    Text(activeVaultUrl, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.textMain, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("机身剩余 ${NetworkUtils.formatBytes(avail)} / 共 ${NetworkUtils.formatBytes(total)}", fontSize = 11.sp, color = p.textSub)
                 }
-                OutlinedButton(
-                    onClick = {
-                        clipboard.setText(AnnotatedString(vaultUrl))
-                        Toast.makeText(context, "已复制网址", Toast.LENGTH_SHORT).show()
-                    }
-                ) { Text("复制", color = p.green, fontSize = 12.sp) }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    OutlinedButton(
+                        onClick = { showPublicUrlDialog = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) { Text(if (usePublicQr) "切局域网" else "公网穿透", color = p.cyan, fontSize = 11.sp) }
+                    OutlinedButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(activeVaultUrl))
+                            Toast.makeText(context, "已复制网址", Toast.LENGTH_SHORT).show()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) { Text("复制", color = p.green, fontSize = 11.sp) }
+                }
             }
+        }
+
+        if (sharingFileName != null) {
+            Text(
+                text = "🌐 正在生成公网跨网二维码：$sharingFileName ($shareProgress%)...",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = p.cyan
+            )
         }
 
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -2264,28 +2294,116 @@ private fun LanFileVaultScreen(
                         .clip(RoundedCornerShape(12.dp))
                         .background(p.card)
                         .border(1.dp, p.border, RoundedCornerShape(12.dp))
-                        .padding(12.dp),
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text((if (f.isDirectory) "📁 " else "📄 ") + f.name, fontSize = 14.sp, color = p.textMain, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text((if (f.isDirectory) "📁 " else "📄 ") + f.name, fontSize = 13.sp, color = p.textMain, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(if (f.isDirectory) "文件夹" else NetworkUtils.formatBytes(f.length()), fontSize = 11.sp, color = p.textSub)
                     }
-                    Row {
-                        if (!f.isDirectory && f.name.endsWith(".apk", ignoreCase = true)) {
-                            TextButton(onClick = { AppUpdater.installApk(context, f) }) {
-                                Text("安装", color = p.green, fontSize = 12.sp)
-                            }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (!f.isDirectory) {
+                            TextButton(
+                                enabled = sharingFileName == null,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                onClick = {
+                                    sharingFileName = f.name
+                                    shareProgress = 0
+                                    scope.launch(Dispatchers.IO) {
+                                        val res = PublicFileShare.uploadForPublicQr(f) { pct ->
+                                            scope.launch(Dispatchers.Main) { shareProgress = pct }
+                                        }
+                                        withContext(Dispatchers.Main) {
+                                            sharingFileName = null
+                                            res.onSuccess { url ->
+                                                publicQrTitle = f.name
+                                                publicQrUrl = url
+                                            }.onFailure { err ->
+                                                Toast.makeText(context, "公网生成失败：${err.message ?: "请检查网络"}", Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    }
+                                }
+                            ) { Text("🌐跨网码", color = p.cyan, fontSize = 12.sp, fontWeight = FontWeight.Bold) }
                         }
-                        TextButton(onClick = {
-                            f.deleteRecursively()
-                            refreshTick++
-                        }) { Text("删除", color = p.red, fontSize = 12.sp) }
+                        if (!f.isDirectory && f.name.endsWith(".apk", ignoreCase = true)) {
+                            TextButton(
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                onClick = { AppUpdater.installApk(context, f) }
+                            ) { Text("安装", color = p.green, fontSize = 12.sp) }
+                        }
+                        TextButton(
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                            onClick = {
+                                f.deleteRecursively()
+                                refreshTick++
+                            }
+                        ) { Text("删除", color = p.red, fontSize = 12.sp) }
                     }
                 }
             }
         }
+    }
+
+    val pUrl = publicQrUrl
+    if (pUrl != null) {
+        AlertDialog(
+            onDismissRequest = { publicQrUrl = null },
+            title = { Text("🌐 跨网公网下载码（24小时有效）", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(publicQrTitle, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text("任何手机用 4G/5G 流量或任意 Wi-Fi 扫码即可直接下载，无需同局域网！", fontSize = 11.sp, color = p.green)
+                    QrCodeCard(url = pUrl, size = 200.dp, borderColor = p.cyan)
+                    Text(pUrl, fontSize = 11.sp, color = p.textSub)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(pUrl))
+                    Toast.makeText(context, "已复制公网下载链接", Toast.LENGTH_SHORT).show()
+                }) { Text("复制链接", color = p.cyan, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { publicQrUrl = null }) { Text("关闭") }
+            }
+        )
+    }
+
+    if (showPublicUrlDialog) {
+        var inputUrl by remember(showPublicUrlDialog) { mutableStateOf(customPublicUrl) }
+        AlertDialog(
+            onDismissRequest = { showPublicUrlDialog = false },
+            title = { Text("公网穿透网页地址（可选）", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("如果你在 Termux/路由器开了 cpolar、frp 或 Cloudflare Tunnel 指向本机 ${cfg.filePort} 端口，填入公网网址后顶部二维码可直接跨网扫进文件库；普通跨网发单个文件直接点文件右侧「🌐跨网码」即可，无需填写。", fontSize = 12.sp, color = p.textSub)
+                    OutlinedTextField(
+                        value = inputUrl,
+                        onValueChange = { inputUrl = it },
+                        singleLine = true,
+                        label = { Text("公网网址 (https://...)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val clean = inputUrl.trim()
+                    customPublicUrl = clean
+                    prefs.edit().putString("custom_public_url", clean).apply()
+                    usePublicQr = clean.startsWith("http")
+                    showPublicUrlDialog = false
+                }) { Text("保存并切换", color = p.cyan, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    usePublicQr = false
+                    showPublicUrlDialog = false
+                }) { Text("用回局域网") }
+            }
+        )
     }
 }
 
