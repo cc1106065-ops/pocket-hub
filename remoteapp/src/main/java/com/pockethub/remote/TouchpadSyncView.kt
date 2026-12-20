@@ -192,7 +192,7 @@ private fun computeRealtimeDiff(oldStr: String, newStr: String): Pair<Int, Strin
     return delCount to insText
 }
 
-private fun triggerPadVibration(context: Context, enabled: Boolean, level: Int, strongBoost: Boolean = false) {
+internal fun triggerPadVibration(context: Context, enabled: Boolean, level: Int, strongBoost: Boolean = false) {
     if (!enabled) return
     runCatching {
         @Suppress("DEPRECATION")
@@ -312,6 +312,7 @@ internal fun TouchpadSyncView(
     var vibrateLevel by remember { mutableIntStateOf(prefs.getInt("pad_vibrate_level", 1).coerceIn(0, 3)) }
     var btnLongPressAction by remember { mutableStateOf(prefs.getString("pad_btn_lp_action_v2", "NONE") ?: "NONE") }
     var autoFocusOnScroll by remember { mutableStateOf(prefs.getBoolean("pad_auto_focus_scroll", true)) }
+    var voiceMode by remember { mutableStateOf(prefs.getBoolean("pad_voice_mode", false)) }
     var btnLongPressMs by remember { mutableIntStateOf(prefs.getInt("pad_btn_lp_ms", 480).coerceIn(300, 800)) }
     var activeHoverButtonId by remember { mutableStateOf<String?>(null) }
 
@@ -408,6 +409,31 @@ internal fun TouchpadSyncView(
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     color = if (imeOpen) p.cyan else p.textMain
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .padding(start = 6.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(if (voiceMode) p.green.copy(alpha = 0.22f) else p.card)
+                    .border(1.dp, if (voiceMode) p.green else p.border, RoundedCornerShape(9.dp))
+                    .clickable {
+                        voiceMode = !voiceMode
+                        prefs.edit().putBoolean("pad_voice_mode", voiceMode).apply()
+                        if (voiceMode && imeOpen) {
+                            imeOpen = false
+                            keyboardController?.hide()
+                            focusManager.clearFocus()
+                        }
+                    }
+                    .padding(horizontal = 9.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = if (voiceMode) "⌨ 切正常" else "🎙 语音",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (voiceMode) p.green else p.amber
                 )
             }
 
@@ -515,6 +541,22 @@ internal fun TouchpadSyncView(
                 .focusRequester(focusRequester)
         )
 
+        if (voiceMode) {
+            GiantVoicePadView(
+                p = p,
+                isConnected = isConnected,
+                vibrateEnabled = vibrateEnabled,
+                vibrateLevel = vibrateLevel,
+                onSwitchToNormal = {
+                    voiceMode = false
+                    prefs.edit().putBoolean("pad_voice_mode", false).apply()
+                },
+                onSwitchToSunflower = onSwitchToSunflower,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
+        } else {
         // 主体：满屏精致上下滚动滑板 + 自由可调的独立悬浮按钮
         val padBorderColor = when {
             editLayoutMode -> p.amber
@@ -822,6 +864,7 @@ internal fun TouchpadSyncView(
                         }
                 )
             }
+        }
         }
     }
 
