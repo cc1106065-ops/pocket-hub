@@ -774,8 +774,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 26;
-        private const string CURRENT_VERSION_NAME = "1.8.0";
+        private const int CURRENT_VERSION_CODE = 27;
+        private const string CURRENT_VERSION_NAME = "1.9.0";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -797,23 +797,109 @@ namespace PocketHubInput
         private TextBox txtPreview;
         private NotifyIcon trayIcon;
 
+        private sealed class PhoneSession
+        {
+            public readonly string Ip;
+            public readonly int Port;
+            public TcpClient Client;
+            public StreamWriter Writer;
+            public readonly object WriteLock = new object();
+            public volatile bool StreamActive = false;
+            public volatile string StreamMode = "fast";
+            public volatile bool PadTouchActive = false;
+            public volatile bool Alive = true;
+
+            public readonly object StreamFrameLock = new object();
+            public readonly AutoResetEvent StreamSignal = new AutoResetEvent(false);
+            public byte[] PendingFrame = null;
+            public int PendingLen = 0;
+            public int PendingW = 0;
+            public int PendingH = 0;
+            public int PendingEncX = 0;
+            public int PendingEncY = 0;
+            public long PendingSeq = 0;
+            public volatile bool StreamSenderRunning = false;
+            public TcpClient StreamClient = null;
+
+            public PhoneSession(string ip, int port)
+            {
+                Ip = ip;
+                Port = port;
+            }
+
+            public bool TrySendLine(string line)
+            {
+                try
+                {
+                    lock (WriteLock)
+                    {
+                        if (Writer != null && Alive)
+                        {
+                            Writer.WriteLine(line);
+                            return true;
+                        }
+                    }
+                }
+                catch { }
+                return false;
+            }
+
+            public void PushStreamFrame(byte[] buf, int len, int w, int h, int encX, int encY, long seq)
+            {
+                lock (StreamFrameLock)
+                {
+                    if (seq > PendingSeq)
+                    {
+                        PendingFrame = buf;
+                        PendingLen = len;
+                        PendingW = w;
+                        PendingH = h;
+                        PendingEncX = encX;
+                        PendingEncY = encY;
+                        PendingSeq = seq;
+                        try { StreamSignal.Set(); } catch { }
+                    }
+                }
+            }
+
+            public void CloseAll()
+            {
+                Alive = false;
+                StreamActive = false;
+                PadTouchActive = false;
+                try { StreamSignal.Set(); } catch { }
+                lock (WriteLock)
+                {
+                    Writer = null;
+                    if (Client != null)
+                    {
+                        try { Client.Close(); } catch { }
+                        Client = null;
+                    }
+                }
+                TcpClient sc = StreamClient;
+                StreamClient = null;
+                if (sc != null)
+                {
+                    try { sc.Close(); } catch { }
+                }
+            }
+        }
+
         private volatile bool appRunning = true;
         private volatile bool syncPaused = false;
-        private volatile bool padTouchActive = false;
-        private volatile bool isConnected = false;
         private volatile bool lockInputEnabled = true;
-        private volatile bool remoteStreamActive = false;
-        private volatile string remoteStreamMode = "fast";
-        private volatile string targetIp = "";
-        private volatile int targetPort = DEFAULT_TCP_PORT;
         private IntPtr selfHwnd = IntPtr.Zero;
         private IntPtr lockedHwnd = IntPtr.Zero;
         private string lockedTitle = "";
         private readonly object lockTargetSync = new object();
+        private readonly object win32InputLock = new object();
 
-        private TcpClient activeTcp;
-        private StreamWriter activeWriter;
-        private readonly object tcpLock = new object();
+        private readonly object sessionsLock = new object();
+        private readonly Dictionary<string, PhoneSession> phoneSessions = new Dictionary<string, PhoneSession>();
+        private readonly HashSet<string> connectingIps = new HashSet<string>();
+        private readonly List<string> knownIps = new List<string>();
+        private volatile int lastKnownSelState = -1;
         private readonly object profileSyncLock = new object();
         private long savedProfileUpdatedAt = 0;
         private string savedProfileRaw = "";
@@ -910,7 +996,7 @@ namespace PocketHubInput
             this.TopMost = true;
 
             lblStatus = new Label();
-            lblStatus.Text = "○ 正在自动直连手机...";
+            lblStatus.Text = "○ 正在自动直连多台手机...";
             lblStatus.Location = new Point(14, 10);
             lblStatus.Size = new Size(350, 22);
             lblStatus.ForeColor = Color.FromArgb(251, 191, 36);
@@ -993,7 +1079,7 @@ namespace PocketHubInput
             txtPreview.BackColor = Color.FromArgb(30, 41, 59);
             txtPreview.ForeColor = Color.FromArgb(203, 213, 225);
             txtPreview.BorderStyle = BorderStyle.FixedSingle;
-            txtPreview.Text = "提示：手机开始输入即自动锁定当前输入窗口，点别的窗口看内容也不会误输；当你用鼠标点进另一个输入栏（I型光标）时自动切换目标。";
+            txtPreview.Text = "提示：已支持多台手机同时连接并并发操控（各自滑动/输入/控屏互不顶号）；手机开始输入即自动锁定目标窗口。";
             this.Controls.Add(txtPreview);
         }
 
@@ -1119,20 +1205,53 @@ namespace PocketHubInput
             SendLockStateToPhone(enabled, (hwnd != IntPtr.Zero && Win32Input.IsWindow(hwnd)) ? title : "");
         }
 
-        private void SendSelectionStateToPhone(bool hasSel)
+        private List<PhoneSession> GetActiveSessionsSnapshot()
         {
-            try
+            lock (sessionsLock)
             {
-                string line = hasSel ? "{\"type\":\"sel_state\",\"has_sel\":true}" : "{\"type\":\"sel_state\",\"has_sel\":false}";
-                lock (tcpLock)
+                return new List<PhoneSession>(phoneSessions.Values);
+            }
+        }
+
+        private void BroadcastLineToAllPhones(string line)
+        {
+            List<PhoneSession> list = GetActiveSessionsSnapshot();
+            for (int i = 0; i < list.Count; i++)
+            {
+                list[i].TrySendLine(line);
+            }
+        }
+
+        private void UpdateConnectedStatusUi()
+        {
+            List<string> ips = new List<string>();
+            lock (sessionsLock)
+            {
+                foreach (KeyValuePair<string, PhoneSession> kv in phoneSessions)
                 {
-                    if (activeWriter != null)
-                    {
-                        activeWriter.WriteLine(line);
-                    }
+                    if (kv.Value.Alive) ips.Add(kv.Key);
                 }
             }
-            catch { }
+            if (ips.Count == 0)
+            {
+                UpdateStatus("○ 正在自动直连多台手机...", Color.FromArgb(251, 191, 36));
+            }
+            else if (ips.Count == 1)
+            {
+                UpdateStatus("● 已直连 1 台手机 (" + ips[0] + ")", Color.FromArgb(52, 211, 153));
+            }
+            else
+            {
+                string joined = string.Join(", ", ips.ToArray());
+                if (joined.Length > 34) joined = ips[0] + " 等";
+                UpdateStatus("● 已同时连接 " + ips.Count + " 台手机 (" + joined + ")", Color.FromArgb(52, 211, 153));
+            }
+        }
+
+        private void SendSelectionStateToPhone(bool hasSel)
+        {
+            string line = hasSel ? "{\"type\":\"sel_state\",\"has_sel\":true}" : "{\"type\":\"sel_state\",\"has_sel\":false}";
+            BroadcastLineToAllPhones(line);
         }
 
         private void SelectionMonitorWorker()
@@ -1142,21 +1261,33 @@ namespace PocketHubInput
             {
                 try
                 {
-                    bool connected = false;
-                    lock (tcpLock) { connected = (activeWriter != null); }
-                    if (!connected)
+                    List<PhoneSession> sessions = GetActiveSessionsSnapshot();
+                    if (sessions.Count == 0)
                     {
                         lastSent = -1;
-                        padTouchActive = false;
+                        lastKnownSelState = -1;
                         Thread.Sleep(250);
                         continue;
                     }
-                    if (padTouchActive && !syncPaused)
+                    bool anyPadTouch = false;
+                    for (int i = 0; i < sessions.Count; i++)
                     {
-                        Win32Input.ActivateWindowUnderCursor(selfHwnd);
+                        if (sessions[i].Alive && sessions[i].PadTouchActive)
+                        {
+                            anyPadTouch = true;
+                            break;
+                        }
+                    }
+                    if (anyPadTouch && !syncPaused)
+                    {
+                        lock (win32InputLock)
+                        {
+                            Win32Input.ActivateWindowUnderCursor(selfHwnd);
+                        }
                     }
                     bool hasSel = Win32Input.HasActiveSelection();
                     int stateInt = hasSel ? 1 : 0;
+                    lastKnownSelState = stateInt;
                     if (stateInt != lastSent)
                     {
                         lastSent = stateInt;
@@ -1178,12 +1309,34 @@ namespace PocketHubInput
                 payload["enabled"] = enabled;
                 payload["title"] = title ?? "";
                 string line = json.Serialize(payload);
-                lock (tcpLock)
+                BroadcastLineToAllPhones(line);
+            }
+            catch { }
+        }
+
+        private void SendInitialStateToSession(PhoneSession session)
+        {
+            try
+            {
+                bool enabled = lockInputEnabled;
+                string title;
+                IntPtr hwnd;
+                lock (lockTargetSync)
                 {
-                    if (activeWriter != null)
-                    {
-                        activeWriter.WriteLine(line);
-                    }
+                    hwnd = lockedHwnd;
+                    title = lockedTitle;
+                }
+                JavaScriptSerializer json = new JavaScriptSerializer();
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["type"] = "lock_state";
+                payload["enabled"] = enabled;
+                payload["title"] = (hwnd != IntPtr.Zero && Win32Input.IsWindow(hwnd)) ? (title ?? "") : "";
+                session.TrySendLine(json.Serialize(payload));
+
+                int sel = lastKnownSelState;
+                if (sel >= 0)
+                {
+                    session.TrySendLine(sel == 1 ? "{\"type\":\"sel_state\",\"has_sel\":true}" : "{\"type\":\"sel_state\",\"has_sel\":false}");
                 }
             }
             catch { }
@@ -1219,10 +1372,17 @@ namespace PocketHubInput
             {
                 try
                 {
-                    string savedIp = File.ReadAllText(configPath, Encoding.UTF8).Trim();
-                    if (!string.IsNullOrEmpty(savedIp))
+                    string[] lines = File.ReadAllLines(configPath, Encoding.UTF8);
+                    lock (sessionsLock)
                     {
-                        targetIp = savedIp;
+                        for (int i = 0; i < lines.Length; i++)
+                        {
+                            string savedIp = lines[i].Trim();
+                            if (!string.IsNullOrEmpty(savedIp) && savedIp != "127.0.0.1" && !knownIps.Contains(savedIp))
+                            {
+                                knownIps.Add(savedIp);
+                            }
+                        }
                     }
                 }
                 catch { }
@@ -1233,7 +1393,7 @@ namespace PocketHubInput
             {
                 ApplyAutoStartRegistry(true);
                 regEnabled = true;
-                try { File.WriteAllText(configPath, targetIp ?? "", Encoding.UTF8); } catch { }
+                try { File.WriteAllText(configPath, "", Encoding.UTF8); } catch { }
             }
             chkAutoStart.Checked = regEnabled;
         }
@@ -1275,19 +1435,36 @@ namespace PocketHubInput
 
         private void SaveIpConfig(string ip)
         {
-            try { File.WriteAllText(configPath, ip, Encoding.UTF8); } catch { }
+            if (string.IsNullOrEmpty(ip) || ip == "127.0.0.1") return;
+            try
+            {
+                List<string> snapshot;
+                lock (sessionsLock)
+                {
+                    if (!knownIps.Contains(ip))
+                    {
+                        knownIps.Add(ip);
+                        while (knownIps.Count > 12) knownIps.RemoveAt(0);
+                    }
+                    snapshot = new List<string>(knownIps);
+                }
+                File.WriteAllLines(configPath, snapshot.ToArray(), Encoding.UTF8);
+            }
+            catch { }
         }
 
         private void CloseActiveTcp()
         {
-            lock (tcpLock)
+            List<PhoneSession> list;
+            lock (sessionsLock)
             {
-                activeWriter = null;
-                if (activeTcp != null)
-                {
-                    try { activeTcp.Close(); } catch { }
-                    activeTcp = null;
-                }
+                list = new List<PhoneSession>(phoneSessions.Values);
+                phoneSessions.Clear();
+                connectingIps.Clear();
+            }
+            for (int i = 0; i < list.Count; i++)
+            {
+                list[i].CloseAll();
             }
         }
 
@@ -1360,6 +1537,44 @@ namespace PocketHubInput
             }
         }
 
+        private static HashSet<string> GetLocalLanIps()
+        {
+            HashSet<string> locals = new HashSet<string>();
+            try
+            {
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    if (nics[i].OperationalStatus != OperationalStatus.Up) continue;
+                    IPInterfaceProperties props = nics[i].GetIPProperties();
+                    for (int j = 0; j < props.UnicastAddresses.Count; j++)
+                    {
+                        UnicastIPAddressInformation ua = props.UnicastAddresses[j];
+                        if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            locals.Add(ua.Address.ToString());
+                        }
+                    }
+                }
+            }
+            catch { }
+            return locals;
+        }
+
+        private void EnsurePhoneConnection(string ip, int port)
+        {
+            if (!appRunning || string.IsNullOrEmpty(ip) || ip == "127.0.0.1") return;
+            if (port <= 0) port = DEFAULT_TCP_PORT;
+            lock (sessionsLock)
+            {
+                if (phoneSessions.ContainsKey(ip) || connectingIps.Contains(ip)) return;
+                connectingIps.Add(ip);
+            }
+            Thread t = new Thread(new ThreadStart(delegate { PhoneControlWorker(ip, port); }));
+            t.IsBackground = true;
+            t.Start();
+        }
+
         private void UdpDiscoveryWorker()
         {
             UdpClient udp = null;
@@ -1369,7 +1584,7 @@ namespace PocketHubInput
                 udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                 udp.Client.Bind(new IPEndPoint(IPAddress.Any, UDP_DISCOVERY_PORT));
                 udp.EnableBroadcast = true;
-                udp.Client.ReceiveTimeout = 1500;
+                udp.Client.ReceiveTimeout = 1200;
             }
             catch
             {
@@ -1377,17 +1592,21 @@ namespace PocketHubInput
                 {
                     udp = new UdpClient(0);
                     udp.EnableBroadcast = true;
-                    udp.Client.ReceiveTimeout = 1500;
+                    udp.Client.ReceiveTimeout = 1200;
                 }
                 catch { return; }
             }
 
             byte[] probe = Encoding.UTF8.GetBytes("POCKETHUB_INPUT_DISCOVER");
+            Stopwatch bcastSw = Stopwatch.StartNew();
+            long nextBcastMs = 0;
 
             while (appRunning)
             {
-                if (!isConnected)
+                // 即使已连接 1 台手机，仍每 2.2 秒持续广播发现，让第 2、3、4 台手机随时秒连！
+                if (bcastSw.ElapsedMilliseconds >= nextBcastMs)
                 {
+                    nextBcastMs = bcastSw.ElapsedMilliseconds + 2200;
                     List<IPAddress> bcasts = GetLanBroadcastAddresses();
                     for (int i = 0; i < bcasts.Count; i++)
                     {
@@ -1413,10 +1632,7 @@ namespace PocketHubInput
                             int.TryParse(parts[2].Trim(), out foundPort);
                             if (!string.IsNullOrEmpty(foundIp) && foundIp != "127.0.0.1")
                             {
-                                bool changed = (targetIp != foundIp || targetPort != foundPort);
-                                targetIp = foundIp;
-                                targetPort = foundPort;
-                                if (changed) SaveIpConfig(foundIp);
+                                EnsurePhoneConnection(foundIp, foundPort);
                             }
                         }
                     }
@@ -1501,18 +1717,19 @@ namespace PocketHubInput
             return prefixes;
         }
 
-        // 当 UDP 广播被防火墙或代理(Clash/TUN)拦截时，自动并发扫描局域网 /24 网段的 8099 端口（<1秒）
+        // 持续扫描局域网 /24 的 8099 端口（即使已连 1 台也会跳过已连 IP 继续发现新手机，彻底支持多台同时打开秒连）
         private void LanSubnetScannerWorker()
         {
             while (appRunning)
             {
-                Thread.Sleep(2500);
-                if (!appRunning || isConnected) continue;
+                Thread.Sleep(4000);
+                if (!appRunning) break;
+                HashSet<string> localIps = GetLocalLanIps();
                 List<string> prefixes = GetLanSubnetPrefixes();
-                for (int p = 0; p < prefixes.Count && appRunning && !isConnected; p++)
+                for (int p = 0; p < prefixes.Count && appRunning; p++)
                 {
                     string prefix = prefixes[p];
-                    for (int batchStart = 1; batchStart <= 254 && appRunning && !isConnected; batchStart += 32)
+                    for (int batchStart = 1; batchStart <= 254 && appRunning; batchStart += 32)
                     {
                         int batchEnd = Math.Min(254, batchStart + 31);
                         List<TcpClient> probes = new List<TcpClient>();
@@ -1521,6 +1738,13 @@ namespace PocketHubInput
                         for (int host = batchStart; host <= batchEnd; host++)
                         {
                             string candidate = prefix + host;
+                            if (localIps.Contains(candidate)) continue;
+                            bool already = false;
+                            lock (sessionsLock)
+                            {
+                                already = phoneSessions.ContainsKey(candidate) || connectingIps.Contains(candidate);
+                            }
+                            if (already) continue;
                             try
                             {
                                 TcpClient c = new TcpClient();
@@ -1531,7 +1755,8 @@ namespace PocketHubInput
                             }
                             catch { }
                         }
-                        Thread.Sleep(320);
+                        if (probes.Count == 0) continue;
+                        Thread.Sleep(280);
                         for (int idx = 0; idx < probes.Count; idx++)
                         {
                             TcpClient c = probes[idx];
@@ -1548,12 +1773,9 @@ namespace PocketHubInput
                             }
                             catch { }
                             try { c.Close(); } catch { }
-                            if (hit && !isConnected)
+                            if (hit)
                             {
-                                targetIp = candidate;
-                                targetPort = DEFAULT_TCP_PORT;
-                                SaveIpConfig(candidate);
-                                break;
+                                EnsurePhoneConnection(candidate, DEFAULT_TCP_PORT);
                             }
                         }
                     }
@@ -1561,106 +1783,116 @@ namespace PocketHubInput
             }
         }
 
+        // 定时重连历史连接过的全部手机（支持多台手机同时息屏唤醒秒回连）
         private void TcpClientWorker()
         {
-            JavaScriptSerializer json = new JavaScriptSerializer();
             while (appRunning)
             {
-                string ip = targetIp;
-                int port = targetPort;
-                if (string.IsNullOrEmpty(ip))
-                {
-                    Thread.Sleep(500);
-                    continue;
-                }
-
-                TcpClient client = null;
                 try
                 {
-                    client = new TcpClient();
-                    client.NoDelay = true;
-                    IAsyncResult ar = client.BeginConnect(ip, port, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(2500, false))
+                    List<string> ips;
+                    lock (sessionsLock)
                     {
-                        client.Close();
-                        throw new TimeoutException("Connect timeout");
+                        ips = new List<string>(knownIps);
                     }
-                    client.EndConnect(ar);
-                    client.NoDelay = true;
-
-                    NetworkStream stream = client.GetStream();
-                    stream.ReadTimeout = 12000;
-                    StreamReader reader = new StreamReader(stream, Encoding.UTF8);
-                    StreamWriter writer = new StreamWriter(stream, new UTF8Encoding(false));
-                    writer.AutoFlush = true;
-
-                    lock (tcpLock)
+                    for (int i = 0; i < ips.Count && appRunning; i++)
                     {
-                        activeTcp = client;
-                        activeWriter = writer;
+                        EnsurePhoneConnection(ips[i], DEFAULT_TCP_PORT);
                     }
-                    isConnected = true;
-                    UpdateStatus("● 已直连手机 (" + ip + ")", Color.FromArgb(52, 211, 153));
-                    UpdateLockUiAndNotify();
+                }
+                catch { }
+                Thread.Sleep(2500);
+            }
+        }
 
-                    while (appRunning && client.Connected)
+        private void PhoneControlWorker(string ip, int port)
+        {
+            JavaScriptSerializer json = new JavaScriptSerializer();
+            PhoneSession session = null;
+            TcpClient client = null;
+            try
+            {
+                client = new TcpClient();
+                client.NoDelay = true;
+                IAsyncResult ar = client.BeginConnect(ip, port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(2200, false))
+                {
+                    try { client.Close(); } catch { }
+                    return;
+                }
+                client.EndConnect(ar);
+                client.NoDelay = true;
+
+                NetworkStream stream = client.GetStream();
+                stream.ReadTimeout = 12000;
+                StreamReader reader = new StreamReader(stream, Encoding.UTF8);
+                StreamWriter writer = new StreamWriter(stream, new UTF8Encoding(false));
+                writer.AutoFlush = true;
+
+                session = new PhoneSession(ip, port);
+                session.Client = client;
+                session.Writer = writer;
+
+                lock (sessionsLock)
+                {
+                    connectingIps.Remove(ip);
+                    PhoneSession old;
+                    if (phoneSessions.TryGetValue(ip, out old))
                     {
-                        string line = reader.ReadLine();
-                        if (line == null) break;
-                        line = line.Trim();
-                        if (line.Length == 0) continue;
+                        old.CloseAll();
+                    }
+                    phoneSessions[ip] = session;
+                }
+                SaveIpConfig(ip);
+                UpdateConnectedStatusUi();
+                SendInitialStateToSession(session);
 
-                        Dictionary<string, object> obj = null;
-                        try { obj = json.Deserialize<Dictionary<string, object>>(line); } catch { }
-                        if (obj == null || !obj.ContainsKey("type")) continue;
+                while (appRunning && session.Alive && client.Connected)
+                {
+                    string line = reader.ReadLine();
+                    if (line == null) break;
+                    line = line.Trim();
+                    if (line.Length == 0) continue;
 
-                        string type = Convert.ToString(obj["type"]);
-                        if (type == "ping")
+                    Dictionary<string, object> obj = null;
+                    try { obj = json.Deserialize<Dictionary<string, object>>(line); } catch { }
+                    if (obj == null || !obj.ContainsKey("type")) continue;
+
+                    string type = Convert.ToString(obj["type"]);
+                    if (type == "ping")
+                    {
+                        if (!session.TrySendLine("{\"type\":\"pong\"}")) break;
+                    }
+                    else if (type == "diff")
+                    {
+                        if (syncPaused) continue;
+                        int del = obj.ContainsKey("del") ? Convert.ToInt32(obj["del"]) : 0;
+                        string ins = obj.ContainsKey("ins") ? Convert.ToString(obj["ins"]) : "";
+                        lock (win32InputLock)
                         {
-                            try { lock (tcpLock) { if (activeWriter != null) activeWriter.WriteLine("{\"type\":\"pong\"}"); } } catch { break; }
-                        }
-                        else if (type == "diff")
-                        {
-                            if (syncPaused) continue;
-                            int del = obj.ContainsKey("del") ? Convert.ToInt32(obj["del"]) : 0;
-                            string ins = obj.ContainsKey("ins") ? Convert.ToString(obj["ins"]) : "";
                             EnsureLockedFocusBeforeTyping();
                             Win32Input.ApplyDiff(del, ins);
-                            if (!string.IsNullOrEmpty(ins))
-                            {
-                                AppendPreview(ins);
-                            }
                         }
-                        else if (type == "key")
+                        if (!string.IsNullOrEmpty(ins))
                         {
-                            if (syncPaused) continue;
-                            string code = obj.ContainsKey("code") ? Convert.ToString(obj["code"]) : "";
-                            string upper = code.ToUpperInvariant();
-                            if (upper == "SCREENSHOT_WINDOW")
-                            {
-                                IntPtr fg = Win32Input.GetForegroundWindow();
-                                if (fg != IntPtr.Zero && fg != selfHwnd)
-                                {
-                                    SafeUi(delegate
-                                    {
-                                        try
-                                        {
-                                            using (Bitmap bmp = Win32Input.CaptureWindowBitmap(fg))
-                                            {
-                                                if (bmp != null) Clipboard.SetImage(bmp);
-                                            }
-                                        }
-                                        catch { }
-                                    });
-                                }
-                            }
-                            else if (upper == "SCREENSHOT_FULL")
+                            AppendPreview(ins);
+                        }
+                    }
+                    else if (type == "key")
+                    {
+                        if (syncPaused) continue;
+                        string code = obj.ContainsKey("code") ? Convert.ToString(obj["code"]) : "";
+                        string upper = code.ToUpperInvariant();
+                        if (upper == "SCREENSHOT_WINDOW")
+                        {
+                            IntPtr fg = Win32Input.GetForegroundWindow();
+                            if (fg != IntPtr.Zero && fg != selfHwnd)
                             {
                                 SafeUi(delegate
                                 {
                                     try
                                     {
-                                        using (Bitmap bmp = Win32Input.CaptureFullScreenBitmap())
+                                        using (Bitmap bmp = Win32Input.CaptureWindowBitmap(fg))
                                         {
                                             if (bmp != null) Clipboard.SetImage(bmp);
                                         }
@@ -1668,7 +1900,24 @@ namespace PocketHubInput
                                     catch { }
                                 });
                             }
-                            else
+                        }
+                        else if (upper == "SCREENSHOT_FULL")
+                        {
+                            SafeUi(delegate
+                            {
+                                try
+                                {
+                                    using (Bitmap bmp = Win32Input.CaptureFullScreenBitmap())
+                                    {
+                                        if (bmp != null) Clipboard.SetImage(bmp);
+                                    }
+                                }
+                                catch { }
+                            });
+                        }
+                        else
+                        {
+                            lock (win32InputLock)
                             {
                                 IntPtr fgNow = Win32Input.GetForegroundWindow();
                                 if (fgNow == IntPtr.Zero || fgNow == selfHwnd)
@@ -1678,64 +1927,80 @@ namespace PocketHubInput
                                 Win32Input.SendSpecialKey(code);
                             }
                         }
-                        else if (type == "pad_touch")
+                    }
+                    else if (type == "pad_touch")
+                    {
+                        bool active = obj.ContainsKey("active") && Convert.ToBoolean(obj["active"]);
+                        session.PadTouchActive = active;
+                        if (active && !syncPaused)
                         {
-                            bool active = obj.ContainsKey("active") && Convert.ToBoolean(obj["active"]);
-                            padTouchActive = active;
-                            if (active && !syncPaused)
+                            lock (win32InputLock)
                             {
                                 Win32Input.ActivateWindowUnderCursor(selfHwnd);
                             }
                         }
-                        else if (type == "scroll")
+                    }
+                    else if (type == "scroll")
+                    {
+                        if (syncPaused) continue;
+                        int dy = obj.ContainsKey("dy") ? Convert.ToInt32(obj["dy"]) : 0;
+                        bool activate = obj.ContainsKey("activate") && Convert.ToBoolean(obj["activate"]);
+                        lock (win32InputLock)
                         {
-                            if (syncPaused) continue;
-                            int dy = obj.ContainsKey("dy") ? Convert.ToInt32(obj["dy"]) : 0;
-                            bool activate = obj.ContainsKey("activate") && Convert.ToBoolean(obj["activate"]);
                             if (activate)
                             {
                                 Win32Input.ActivateWindowUnderCursor(selfHwnd);
                             }
                             Win32Input.SendMouseWheel(dy);
                         }
-                        else if (type == "rtt_ping")
+                    }
+                    else if (type == "rtt_ping")
+                    {
+                        long ts = obj.ContainsKey("ts") ? Convert.ToInt64(obj["ts"]) : 0;
+                        if (!session.TrySendLine("{\"type\":\"rtt_pong\",\"ts\":" + ts + "}")) break;
+                    }
+                    else if (type == "profile_push")
+                    {
+                        long ts = obj.ContainsKey("updatedAt") ? Convert.ToInt64(obj["updatedAt"]) : 0;
+                        bool force = obj.ContainsKey("force") && Convert.ToBoolean(obj["force"]);
+                        string rawB64 = obj.ContainsKey("raw") ? Convert.ToString(obj["raw"]) : "";
+                        if (ts > 0 && !string.IsNullOrEmpty(rawB64))
                         {
-                            long ts = obj.ContainsKey("ts") ? Convert.ToInt64(obj["ts"]) : 0;
-                            try { lock (tcpLock) { if (activeWriter != null) activeWriter.WriteLine("{\"type\":\"rtt_pong\",\"ts\":" + ts + "}"); } } catch { break; }
-                        }
-                        else if (type == "profile_push")
-                        {
-                            long ts = obj.ContainsKey("updatedAt") ? Convert.ToInt64(obj["updatedAt"]) : 0;
-                            bool force = obj.ContainsKey("force") && Convert.ToBoolean(obj["force"]);
-                            string rawB64 = obj.ContainsKey("raw") ? Convert.ToString(obj["raw"]) : "";
-                            if (ts > 0 && !string.IsNullOrEmpty(rawB64))
+                            SaveProfileSync(ts, rawB64, force);
+                            // 同步推送给其他已连接的手机，保持多台设备按键配置一致
+                            string relay = "{\"type\":\"profile_data\",\"updatedAt\":" + ts + ",\"raw\":\"" + rawB64 + "\"}";
+                            List<PhoneSession> others = GetActiveSessionsSnapshot();
+                            for (int i = 0; i < others.Count; i++)
                             {
-                                SaveProfileSync(ts, rawB64, force);
+                                if (others[i].Ip != session.Ip) others[i].TrySendLine(relay);
                             }
                         }
-                        else if (type == "profile_pull")
+                    }
+                    else if (type == "profile_pull")
+                    {
+                        long since = obj.ContainsKey("since") ? Convert.ToInt64(obj["since"]) : 0;
+                        if (savedProfileUpdatedAt == 0) LoadSavedProfileSync();
+                        string respRaw = "";
+                        long respTs = 0;
+                        lock (profileSyncLock)
                         {
-                            long since = obj.ContainsKey("since") ? Convert.ToInt64(obj["since"]) : 0;
-                            if (savedProfileUpdatedAt == 0) LoadSavedProfileSync();
-                            string respRaw = "";
-                            long respTs = 0;
-                            lock (profileSyncLock)
+                            if (savedProfileUpdatedAt > since && !string.IsNullOrEmpty(savedProfileRaw))
                             {
-                                if (savedProfileUpdatedAt > since && !string.IsNullOrEmpty(savedProfileRaw))
-                                {
-                                    respTs = savedProfileUpdatedAt;
-                                    respRaw = savedProfileRaw;
-                                }
-                            }
-                            if (respTs > 0 && !string.IsNullOrEmpty(respRaw))
-                            {
-                                try { lock (tcpLock) { if (activeWriter != null) activeWriter.WriteLine("{\"type\":\"profile_data\",\"updatedAt\":" + respTs + ",\"raw\":\"" + respRaw + "\"}"); } } catch { break; }
+                                respTs = savedProfileUpdatedAt;
+                                respRaw = savedProfileRaw;
                             }
                         }
-                        else if (type == "mouse_move")
+                        if (respTs > 0 && !string.IsNullOrEmpty(respRaw))
                         {
-                            if (syncPaused) continue;
-                            string mode = obj.ContainsKey("mode") ? Convert.ToString(obj["mode"]) : "rel";
+                            if (!session.TrySendLine("{\"type\":\"profile_data\",\"updatedAt\":" + respTs + ",\"raw\":\"" + respRaw + "\"}")) break;
+                        }
+                    }
+                    else if (type == "mouse_move")
+                    {
+                        if (syncPaused) continue;
+                        string mode = obj.ContainsKey("mode") ? Convert.ToString(obj["mode"]) : "rel";
+                        lock (win32InputLock)
+                        {
                             if (mode == "abs")
                             {
                                 double nx = obj.ContainsKey("nx") ? Convert.ToDouble(obj["nx"]) : 0.5;
@@ -1749,71 +2014,225 @@ namespace PocketHubInput
                                 Win32Input.SendMouseMoveRel(dx, dy);
                             }
                         }
-                        else if (type == "mouse_btn")
+                    }
+                    else if (type == "mouse_btn")
+                    {
+                        if (syncPaused) continue;
+                        string btn = obj.ContainsKey("btn") ? Convert.ToString(obj["btn"]) : "left";
+                        string action = obj.ContainsKey("action") ? Convert.ToString(obj["action"]) : "click";
+                        lock (win32InputLock)
                         {
-                            if (syncPaused) continue;
-                            string btn = obj.ContainsKey("btn") ? Convert.ToString(obj["btn"]) : "left";
-                            string action = obj.ContainsKey("action") ? Convert.ToString(obj["action"]) : "click";
                             Win32Input.SendMouseButton(btn, action);
                         }
-                        else if (type == "stream_cmd")
+                    }
+                    else if (type == "stream_cmd")
+                    {
+                        bool act = obj.ContainsKey("active") && Convert.ToBoolean(obj["active"]);
+                        string md = obj.ContainsKey("mode") ? Convert.ToString(obj["mode"]) : "fast";
+                        session.StreamMode = string.IsNullOrEmpty(md) ? "fast" : md;
+                        session.StreamActive = act;
+                        if (act)
                         {
-                            bool act = obj.ContainsKey("active") && Convert.ToBoolean(obj["active"]);
-                            string md = obj.ContainsKey("mode") ? Convert.ToString(obj["mode"]) : "fast";
-                            remoteStreamMode = string.IsNullOrEmpty(md) ? "fast" : md;
-                            remoteStreamActive = act;
+                            EnsurePhoneStreamSender(session);
                         }
-                        else if (type == "sys_cmd")
+                        else
                         {
-                            string cmd = obj.ContainsKey("cmd") ? Convert.ToString(obj["cmd"]).ToUpperInvariant() : "";
-                            if (cmd == "SHOW_DESKTOP") Win32Input.SendSpecialKey("SHOW_DESKTOP");
-                            else if (cmd == "LOCK_PC") { try { Win32Input.LockWorkStation(); } catch { } }
-                            else if (cmd == "REBOOT_PC") { try { Process.Start("shutdown", "/r /t 3"); } catch { } }
-                            else if (cmd == "SHUTDOWN_PC") { try { Process.Start("shutdown", "/s /t 3"); } catch { } }
-                            else if (cmd == "SCREENSHOT_FULL")
-                            {
-                                SafeUi(delegate
-                                {
-                                    try
-                                    {
-                                        using (Bitmap bmp = Win32Input.CaptureFullScreenBitmap())
-                                        {
-                                            if (bmp != null) Clipboard.SetImage(bmp);
-                                        }
-                                    }
-                                    catch { }
-                                });
-                            }
-                        }
-                        else if (type == "lock_cmd")
-                        {
-                            string action = obj.ContainsKey("action") ? Convert.ToString(obj["action"]) : "";
-                            if (action == "toggle")
-                            {
-                                lockInputEnabled = !lockInputEnabled;
-                                SafeUi(delegate { chkLockInput.Checked = lockInputEnabled; });
-                                if (!lockInputEnabled) ClearLockTarget();
-                                else UpdateLockUiAndNotify();
-                            }
-                            else if (action == "clear")
-                            {
-                                ClearLockTarget();
-                            }
+                            try { session.StreamSignal.Set(); } catch { }
                         }
                     }
-                }
-                catch { }
-                finally
-                {
-                    isConnected = false;
-                    CloseActiveTcp();
-                    if (appRunning)
+                    else if (type == "sys_cmd")
                     {
-                        UpdateStatus("○ 正在自动直连手机...", Color.FromArgb(251, 191, 36));
-                        Thread.Sleep(1200);
+                        string cmd = obj.ContainsKey("cmd") ? Convert.ToString(obj["cmd"]).ToUpperInvariant() : "";
+                        if (cmd == "SHOW_DESKTOP") { lock (win32InputLock) { Win32Input.SendSpecialKey("SHOW_DESKTOP"); } }
+                        else if (cmd == "LOCK_PC") { try { Win32Input.LockWorkStation(); } catch { } }
+                        else if (cmd == "REBOOT_PC") { try { Process.Start("shutdown", "/r /t 3"); } catch { } }
+                        else if (cmd == "SHUTDOWN_PC") { try { Process.Start("shutdown", "/s /t 3"); } catch { } }
+                        else if (cmd == "SCREENSHOT_FULL")
+                        {
+                            SafeUi(delegate
+                            {
+                                try
+                                {
+                                    using (Bitmap bmp = Win32Input.CaptureFullScreenBitmap())
+                                    {
+                                        if (bmp != null) Clipboard.SetImage(bmp);
+                                    }
+                                }
+                                catch { }
+                            });
+                        }
+                    }
+                    else if (type == "lock_cmd")
+                    {
+                        string action = obj.ContainsKey("action") ? Convert.ToString(obj["action"]) : "";
+                        if (action == "toggle")
+                        {
+                            lockInputEnabled = !lockInputEnabled;
+                            SafeUi(delegate { chkLockInput.Checked = lockInputEnabled; });
+                            if (!lockInputEnabled) ClearLockTarget();
+                            else UpdateLockUiAndNotify();
+                        }
+                        else if (action == "clear")
+                        {
+                            ClearLockTarget();
+                        }
                     }
                 }
             }
+            catch { }
+            finally
+            {
+                lock (sessionsLock)
+                {
+                    connectingIps.Remove(ip);
+                    PhoneSession cur;
+                    if (session != null && phoneSessions.TryGetValue(ip, out cur) && cur == session)
+                    {
+                        phoneSessions.Remove(ip);
+                    }
+                }
+                if (session != null)
+                {
+                    session.CloseAll();
+                }
+                else if (client != null)
+                {
+                    try { client.Close(); } catch { }
+                }
+                if (appRunning)
+                {
+                    UpdateConnectedStatusUi();
+                }
+            }
+        }
+
+        private void EnsurePhoneStreamSender(PhoneSession session)
+        {
+            if (session == null || !session.Alive || session.StreamSenderRunning) return;
+            lock (session.StreamFrameLock)
+            {
+                if (session.StreamSenderRunning) return;
+                session.StreamSenderRunning = true;
+            }
+            Thread t = new Thread(new ThreadStart(delegate { PhoneStreamSenderWorker(session); }));
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        // 每台开启向日葵控屏的手机拥有独立 TCP 8100 发送线程：慢手机绝不拖慢快手机！
+        private void PhoneStreamSenderWorker(PhoneSession session)
+        {
+            byte[] hdr = new byte[12];
+            try
+            {
+                while (appRunning && session.Alive && session.StreamActive)
+                {
+                    TcpClient sc = null;
+                    try
+                    {
+                        sc = new TcpClient();
+                        sc.NoDelay = true;
+                        sc.SendBufferSize = 524288;
+                        sc.ReceiveBufferSize = 4096;
+                        sc.SendTimeout = 3000;
+                        sc.ReceiveTimeout = 2500;
+                        IAsyncResult ar = sc.BeginConnect(session.Ip, STREAM_TCP_PORT, null, null);
+                        if (!ar.AsyncWaitHandle.WaitOne(2000, false))
+                        {
+                            try { sc.Close(); } catch { }
+                            Thread.Sleep(350);
+                            continue;
+                        }
+                        sc.EndConnect(ar);
+                        session.StreamClient = sc;
+                        NetworkStream ns = sc.GetStream();
+
+                        long lastSentSeq = 0;
+                        int inFlight = 0;
+
+                        while (appRunning && session.Alive && session.StreamActive && sc.Connected)
+                        {
+                            byte[] sendData = null;
+                            int sLen = 0; int sW = 0; int sH = 0; int sEx = 0; int sEy = 0;
+                            lock (session.StreamFrameLock)
+                            {
+                                if (session.PendingFrame != null && session.PendingSeq > lastSentSeq)
+                                {
+                                    sendData = session.PendingFrame;
+                                    sLen = session.PendingLen;
+                                    sW = session.PendingW;
+                                    sH = session.PendingH;
+                                    sEx = session.PendingEncX;
+                                    sEy = session.PendingEncY;
+                                    lastSentSeq = session.PendingSeq;
+                                    session.PendingFrame = null;
+                                }
+                            }
+                            if (sendData == null)
+                            {
+                                session.StreamSignal.WaitOne(25);
+                                continue;
+                            }
+                            while (ns.DataAvailable && inFlight > 0)
+                            {
+                                int ack = ns.ReadByte();
+                                if (ack < 0) throw new IOException("Stream closed");
+                                inFlight--;
+                            }
+                            if (inFlight >= 3)
+                            {
+                                int ack = ns.ReadByte();
+                                if (ack < 0) throw new IOException("Stream closed");
+                                inFlight--;
+                            }
+                            WriteBeInt(hdr, 0, sLen);
+                            WriteBeUShort(hdr, 4, sW);
+                            WriteBeUShort(hdr, 6, sH);
+                            WriteBeUShort(hdr, 8, sEx);
+                            WriteBeUShort(hdr, 10, sEy);
+                            ns.Write(hdr, 0, 12);
+                            ns.Write(sendData, 0, sLen);
+                            inFlight++;
+                        }
+                    }
+                    catch { Thread.Sleep(300); }
+                    finally
+                    {
+                        if (session.StreamClient == sc) session.StreamClient = null;
+                        if (sc != null) { try { sc.Close(); } catch { } }
+                    }
+                }
+            }
+            finally
+            {
+                session.StreamSenderRunning = false;
+            }
+        }
+
+        private List<PhoneSession> GetActiveStreamingSessions(out string bestMode)
+        {
+            List<PhoneSession> streaming = new List<PhoneSession>();
+            bestMode = "fast";
+            int bestRank = -1;
+            List<PhoneSession> all = GetActiveSessionsSnapshot();
+            for (int i = 0; i < all.Count; i++)
+            {
+                PhoneSession s = all[i];
+                if (!s.Alive || !s.StreamActive) continue;
+                streaming.Add(s);
+                string md = s.StreamMode ?? "fast";
+                int rank = 1;
+                if (md == "1080p") rank = 4;
+                else if (md == "720p" || md == "balanced" || md == "game") rank = 3;
+                else if (md == "360p" || md == "fast") rank = 2;
+                else if (md == "240p") rank = 1;
+                if (rank > bestRank)
+                {
+                    bestRank = rank;
+                    bestMode = md;
+                }
+            }
+            return streaming;
         }
 
         private static ImageCodecInfo GetJpegEncoder()
@@ -1840,25 +2259,25 @@ namespace PocketHubInput
             buf[off + 1] = (byte)(v & 0xFF);
         }
 
+        // 一次 4 核并行抓屏编码，广播分发给全部开启控屏的手机（多台同看 60 帧零额外编码开销！）
         private void ScreenStreamWorker()
         {
             const uint SRCCOPY = 0x00CC0020;
-            const int COLORONCOLOR = 3;
             ImageCodecInfo jpegCodec = GetJpegEncoder();
             if (jpegCodec == null) return;
-            byte[] header = new byte[12];
             while (appRunning)
             {
-                if (!isConnected || !remoteStreamActive || string.IsNullOrEmpty(targetIp))
+                string initialMode;
+                List<PhoneSession> initialTargets = GetActiveStreamingSessions(out initialMode);
+                if (initialTargets.Count == 0)
                 {
-                    Thread.Sleep(150);
+                    Thread.Sleep(120);
                     continue;
                 }
-                TcpClient sc = null;
+
                 Bitmap srcBmp = null;
                 Graphics gSrc = null;
                 bool timerBoosted = false;
-                // 4 核并行 JPEG 编码槽位：突破单核 GDI+ 编码瓶颈，拖动窗口流畅 40~60 FPS！
                 const int SLOT_COUNT = 4;
                 Bitmap[] slotBmps = new Bitmap[SLOT_COUNT];
                 Graphics[] slotGs = new Graphics[SLOT_COUNT];
@@ -1868,19 +2287,6 @@ namespace PocketHubInput
                 int[] slotWs = new int[SLOT_COUNT];
                 int[] slotHs = new int[SLOT_COUNT];
                 int[] slotBusy = new int[SLOT_COUNT];
-
-                object sendLock = new object();
-                AutoResetEvent sendSignal = new AutoResetEvent(false);
-                byte[] readyBuf = null;
-                int readyLen = 0;
-                int readyW = 0;
-                int readyH = 0;
-                int readyEncX = 0;
-                int readyEncY = 0;
-                long readySeq = 0;
-                bool senderAlive = true;
-                bool senderFault = false;
-                Thread senderThread = null;
 
                 try
                 {
@@ -1894,75 +2300,6 @@ namespace PocketHubInput
                         slotQuals[i] = -1L;
                     }
 
-                    sc = new TcpClient();
-                    sc.NoDelay = true;
-                    sc.SendBufferSize = 524288;
-                    sc.ReceiveBufferSize = 4096;
-                    sc.SendTimeout = 3000;
-                    sc.ReceiveTimeout = 2500;
-                    IAsyncResult ar = sc.BeginConnect(targetIp, STREAM_TCP_PORT, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(2000, false)) { sc.Close(); Thread.Sleep(350); continue; }
-                    sc.EndConnect(ar);
-                    NetworkStream ns = sc.GetStream();
-
-                    // 独立发送线程：只发最新一帧，彻底解耦抓屏/编码与网络发送
-                    senderThread = new Thread(new ThreadStart(delegate
-                    {
-                        byte[] hdr = new byte[12];
-                        long lastSentSeq = 0;
-                        int inFlight = 0;
-                        try
-                        {
-                            while (senderAlive && appRunning && isConnected && remoteStreamActive && sc.Connected)
-                            {
-                                byte[] sendData = null;
-                                int sLen = 0; int sW = 0; int sH = 0; int sEx = 0; int sEy = 0;
-                                lock (sendLock)
-                                {
-                                    if (readyBuf != null && readySeq > lastSentSeq)
-                                    {
-                                        sendData = readyBuf;
-                                        sLen = readyLen;
-                                        sW = readyW;
-                                        sH = readyH;
-                                        sEx = readyEncX;
-                                        sEy = readyEncY;
-                                        lastSentSeq = readySeq;
-                                        readyBuf = null;
-                                    }
-                                }
-                                if (sendData == null)
-                                {
-                                    sendSignal.WaitOne(20);
-                                    continue;
-                                }
-                                while (ns.DataAvailable && inFlight > 0)
-                                {
-                                    int ack = ns.ReadByte();
-                                    if (ack < 0) throw new IOException("Stream closed");
-                                    inFlight--;
-                                }
-                                if (inFlight >= 3)
-                                {
-                                    int ack = ns.ReadByte();
-                                    if (ack < 0) throw new IOException("Stream closed");
-                                    inFlight--;
-                                }
-                                WriteBeInt(hdr, 0, sLen);
-                                WriteBeUShort(hdr, 4, sW);
-                                WriteBeUShort(hdr, 6, sH);
-                                WriteBeUShort(hdr, 8, sEx);
-                                WriteBeUShort(hdr, 10, sEy);
-                                ns.Write(hdr, 0, 12);
-                                ns.Write(sendData, 0, sLen);
-                                inFlight++;
-                            }
-                        }
-                        catch { senderFault = true; }
-                    }));
-                    senderThread.IsBackground = true;
-                    senderThread.Start();
-
                     int curSrcW = 0;
                     int curSrcH = 0;
                     int nextSlot = 0;
@@ -1973,8 +2310,20 @@ namespace PocketHubInput
                     Stopwatch sw = new Stopwatch();
                     Stopwatch clockSw = Stopwatch.StartNew();
 
-                    while (appRunning && isConnected && remoteStreamActive && sc.Connected && !senderFault)
+                    while (appRunning)
                     {
+                        string mode;
+                        List<PhoneSession> targets = GetActiveStreamingSessions(out mode);
+                        if (targets.Count == 0) break;
+
+                        for (int tIdx = 0; tIdx < targets.Count; tIdx++)
+                        {
+                            if (!targets[tIdx].StreamSenderRunning)
+                            {
+                                EnsurePhoneStreamSender(targets[tIdx]);
+                            }
+                        }
+
                         sw.Reset();
                         sw.Start();
 
@@ -1990,8 +2339,6 @@ namespace PocketHubInput
                         }
                         bool inMotion = (nowTick - lastMotionTick) < 240;
 
-                        // 向日葵/ToDesk 同款动态分辨率：拖动窗口时自动降采保高帧率，停手 0.24 秒立刻恢复原生超清！
-                        string mode = remoteStreamMode;
                         int maxW = 1280;
                         long quality = 60L;
                         if (mode == "1080p")
@@ -2113,19 +2460,12 @@ namespace PocketHubInput
                                     int jLen = (int)lms.Length;
                                     byte[] copy = new byte[jLen];
                                     Buffer.BlockCopy(lms.GetBuffer(), 0, copy, 0, jLen);
-                                    lock (sendLock)
+
+                                    string unusedMode;
+                                    List<PhoneSession> fanout = GetActiveStreamingSessions(out unusedMode);
+                                    for (int f = 0; f < fanout.Count; f++)
                                     {
-                                        if (capSeq > readySeq)
-                                        {
-                                            readyBuf = copy;
-                                            readyLen = jLen;
-                                            readyW = capW;
-                                            readyH = capH;
-                                            readyEncX = capEncX;
-                                            readyEncY = capEncY;
-                                            readySeq = capSeq;
-                                            sendSignal.Set();
-                                        }
+                                        fanout[f].PushStreamFrame(copy, jLen, capW, capH, capEncX, capEncY, capSeq);
                                     }
                                 }
                                 catch { }
@@ -2147,9 +2487,6 @@ namespace PocketHubInput
                 catch { Thread.Sleep(300); }
                 finally
                 {
-                    senderAlive = false;
-                    sendSignal.Set();
-                    if (senderThread != null) { try { senderThread.Join(300); } catch { } }
                     for (int w = 0; w < 25; w++)
                     {
                         bool anyBusy = false;
@@ -2165,10 +2502,8 @@ namespace PocketHubInput
                         if (slotGs[i] != null) { try { slotGs[i].Dispose(); } catch { } }
                         if (slotBmps[i] != null) { try { slotBmps[i].Dispose(); } catch { } }
                     }
-                    try { sendSignal.Close(); } catch { }
                     if (gSrc != null) { try { gSrc.Dispose(); } catch { } }
                     if (srcBmp != null) { try { srcBmp.Dispose(); } catch { } }
-                    if (sc != null) { try { sc.Close(); } catch { } }
                 }
             }
         }
