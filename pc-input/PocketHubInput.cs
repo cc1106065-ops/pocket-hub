@@ -1286,8 +1286,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 38;
-        private const string CURRENT_VERSION_NAME = "1.9.11";
+        private const int CURRENT_VERSION_CODE = 39;
+        private const string CURRENT_VERSION_NAME = "1.9.12";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -1310,6 +1310,8 @@ namespace PocketHubInput
         private Button btnVirtualMic;
         private Label lblVoiceHotkey;
         private ComboBox cmbVoiceHotkey;
+        private CheckBox chkKeepMicHot;
+        private volatile bool keepMicHot = true;
         private volatile bool installingVbCable = false;
         private volatile bool phoneTriggeredImeHotkey = false;
         private string voiceHotkeyMode = "doubao_ralt";
@@ -1534,7 +1536,7 @@ namespace PocketHubInput
         private void InitUi()
         {
             this.Text = "极客中枢 · 电脑同步输入 v" + CURRENT_VERSION_NAME;
-            this.Size = new Size(392, 360);
+            this.Size = new Size(392, 388);
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
             this.MaximizeBox = false;
             this.StartPosition = FormStartPosition.CenterScreen;
@@ -1663,9 +1665,33 @@ namespace PocketHubInput
             };
             this.Controls.Add(cmbVoiceHotkey);
 
+            keepMicHot = LoadKeepMicHot();
+            chkKeepMicHot = new CheckBox();
+            chkKeepMicHot.Text = "麦克风常驻热待机（按热键0秒瞬录，取消省电）";
+            chkKeepMicHot.Location = new Point(14, 220);
+            chkKeepMicHot.Size = new Size(350, 24);
+            chkKeepMicHot.Checked = keepMicHot;
+            chkKeepMicHot.ForeColor = Color.FromArgb(52, 211, 153);
+            chkKeepMicHot.CheckedChanged += delegate
+            {
+                keepMicHot = chkKeepMicHot.Checked;
+                SaveKeepMicHot(keepMicHot);
+                if (keepMicHot)
+                {
+                    liveMicAppName = "热待机·随时可说";
+                    AppendPreview("[已开启麦克风常驻热待机：按 Ctrl+Win / 语音键 0 延迟秒录]\r\n");
+                }
+                else
+                {
+                    AppendPreview("[已关闭常驻热待机：恢复按需极速唤醒(60ms检测)]\r\n");
+                }
+                UpdateLiveMicState();
+            };
+            this.Controls.Add(chkKeepMicHot);
+
             txtPreview = new TextBox();
-            txtPreview.Location = new Point(14, 224);
-            txtPreview.Size = new Size(348, 86);
+            txtPreview.Location = new Point(14, 248);
+            txtPreview.Size = new Size(348, 88);
             txtPreview.Multiline = true;
             txtPreview.ReadOnly = true;
             txtPreview.ScrollBars = ScrollBars.Vertical;
@@ -2100,6 +2126,35 @@ namespace PocketHubInput
                 using (RegistryKey key = Registry.CurrentUser.CreateSubKey(APP_REG_PATH))
                 {
                     if (key != null) key.SetValue("VoiceHotkeyMode", mode ?? "doubao_ralt", RegistryValueKind.String);
+                }
+            }
+            catch { }
+        }
+
+        private bool LoadKeepMicHot()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(APP_REG_PATH, false))
+                {
+                    if (key != null)
+                    {
+                        object val = key.GetValue("KeepMicHot");
+                        if (val != null) return Convert.ToInt32(val) != 0;
+                    }
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        private void SaveKeepMicHot(bool enable)
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(APP_REG_PATH))
+                {
+                    if (key != null) key.SetValue("KeepMicHot", enable ? 1 : 0, RegistryValueKind.DWord);
                 }
             }
             catch { }
@@ -2638,13 +2693,19 @@ namespace PocketHubInput
                                         Thread.Sleep(100);
                                     }
                                     catch { }
-                                    StopLiveMicStream(true);
+                                    if (!keepMicHot) StopLiveMicStream(true);
                                 }));
                                 ht.IsBackground = true;
                                 ht.Start();
                             }
                             else
                             {
+                                if (keepMicHot)
+                                {
+                                    keepMicHot = false;
+                                    SaveKeepMicHot(false);
+                                    SafeUi(delegate { if (chkKeepMicHot != null) chkKeepMicHot.Checked = false; });
+                                }
                                 StopLiveMicStream(true);
                             }
                         }
@@ -3723,7 +3784,7 @@ namespace PocketHubInput
 
         private void UpdateLiveMicState()
         {
-            bool shouldBeActive = pcMicAutoActive || phoneMicManualActive;
+            bool shouldBeActive = keepMicHot || pcMicAutoActive || phoneMicManualActive;
             if (shouldBeActive && !liveMicStreaming)
             {
                 List<PhoneSession> sessions = GetActiveSessionsSnapshot();
@@ -3744,7 +3805,7 @@ namespace PocketHubInput
                 }
 
                 liveMicStreaming = true;
-                string app = string.IsNullOrEmpty(liveMicAppName) ? "语音转文字" : liveMicAppName;
+                string app = string.IsNullOrEmpty(liveMicAppName) ? (keepMicHot ? "热待机·随时可说" : "语音转文字") : liveMicAppName;
                 JavaScriptSerializer js = new JavaScriptSerializer();
                 Dictionary<string, object> cmd = new Dictionary<string, object>();
                 cmd["type"] = "mic_stream_cmd";
@@ -3792,15 +3853,16 @@ namespace PocketHubInput
                         }
                         UpdateLiveMicState();
                     }
-                    else if (nowInUse && !liveMicStreaming && GetActiveSessionsSnapshot().Count > 0)
+                    else if ((keepMicHot || nowInUse) && !liveMicStreaming && GetActiveSessionsSnapshot().Count > 0)
                     {
+                        if (keepMicHot && !nowInUse && string.IsNullOrEmpty(liveMicAppName)) liveMicAppName = "热待机·随时可说";
                         UpdateLiveMicState();
                     }
                 }
                 catch { }
                 uiTick++;
-                if (uiTick % 12 == 0) RefreshVirtualMicButtonUi();
-                Thread.Sleep(350);
+                if (uiTick % 50 == 0) RefreshVirtualMicButtonUi();
+                Thread.Sleep(60);
             }
         }
 
@@ -3830,10 +3892,10 @@ namespace PocketHubInput
                         tc.ReceiveBufferSize = 16384;
                         tc.ReceiveTimeout = 4000;
                         IAsyncResult ar = tc.BeginConnect(phoneIp, MIC_TCP_PORT, null, null);
-                        if (!ar.AsyncWaitHandle.WaitOne(1800, false))
+                        if (!ar.AsyncWaitHandle.WaitOne(1200, false))
                         {
                             try { tc.Close(); } catch { }
-                            Thread.Sleep(300);
+                            Thread.Sleep(40);
                             continue;
                         }
                         tc.EndConnect(ar);
@@ -3851,7 +3913,7 @@ namespace PocketHubInput
                         byte[] rateHdr = new byte[4];
                         if (!ReadExactBytes(ns, rateHdr, 4))
                         {
-                            Thread.Sleep(250);
+                            Thread.Sleep(40);
                             continue;
                         }
                         int sampleRate = rateHdr[0] | (rateHdr[1] << 8) | (rateHdr[2] << 16) | (rateHdr[3] << 24);
@@ -3874,7 +3936,7 @@ namespace PocketHubInput
                     }
                     catch
                     {
-                        if (liveMicStreaming) Thread.Sleep(250);
+                        if (liveMicStreaming) Thread.Sleep(50);
                     }
                     finally
                     {
