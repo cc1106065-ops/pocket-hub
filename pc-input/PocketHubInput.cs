@@ -782,7 +782,7 @@ namespace PocketHubInput
             inp.type = INPUT_KEYBOARD;
             inp.u.ki.wVk = vk;
             ushort scan = (ushort)MapVirtualKey(vk, 0);
-            if (vk == VK_LCONTROL) scan = 0x1D;
+            if (vk == VK_LCONTROL || vk == VK_RCONTROL) scan = 0x1D;
             else if (vk == VK_LWIN) scan = 0x5B;
             else if (vk == VK_RMENU) scan = 0x38;
             inp.u.ki.wScan = scan;
@@ -798,6 +798,11 @@ namespace PocketHubInput
         {
             INPUT[] arr = new INPUT[] { MakeVk(vk, keyUp) };
             SendInput(1, arr, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        public static void SendRightCtrlHold(bool down)
+        {
+            SendKeyEvent(VK_RCONTROL, !down);
         }
 
         private static void SendSingleVk(ushort vk)
@@ -1630,8 +1635,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 53;
-        private const string CURRENT_VERSION_NAME = "1.9.26";
+        private const int CURRENT_VERSION_CODE = 54;
+        private const string CURRENT_VERSION_NAME = "1.9.27";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -1676,6 +1681,7 @@ namespace PocketHubInput
         private volatile bool phoneTriggeredImeHotkey = false;
         private volatile VirtualMicPlayer activeMicPlayer = null;
         private volatile bool voiceCtrlWinActive = false;
+        private volatile bool rctrlHeldByPhone = false;
         private volatile int lastFlushedPreRollMs = 0;
         private IntPtr lastVoiceBoundHwnd = IntPtr.Zero;
         private volatile bool rebindingDoubaoVoice = false;
@@ -2218,6 +2224,11 @@ namespace PocketHubInput
 
         private void ExitApp()
         {
+            if (rctrlHeldByPhone)
+            {
+                rctrlHeldByPhone = false;
+                try { Win32Input.SendRightCtrlHold(false); } catch { }
+            }
             forceExit = true;
             this.Close();
         }
@@ -2788,6 +2799,11 @@ namespace PocketHubInput
 
         private void CloseActiveTcp()
         {
+            if (rctrlHeldByPhone)
+            {
+                rctrlHeldByPhone = false;
+                try { Win32Input.SendRightCtrlHold(false); } catch { }
+            }
             CloseActiveMicTcp();
             List<PhoneSession> list;
             lock (sessionsLock)
@@ -3553,7 +3569,70 @@ namespace PocketHubInput
                         if (syncPaused) continue;
                         string code = obj.ContainsKey("code") ? Convert.ToString(obj["code"]) : "";
                         string upper = code.ToUpperInvariant();
-                        if (upper == "VOICE_CTRL_WIN_START" || upper == "VOICE_CTRL_WIN_STOP" || upper == "VOICE_CTRL_WIN")
+                        if (upper == "VOICE_RCTRL_DOWN")
+                        {
+                            if (!liveMicStreaming)
+                            {
+                                phoneMicManualActive = true;
+                                liveMicAppName = "热待机·随时可说";
+                                UpdateLiveMicState();
+                            }
+                            if (!rctrlHeldByPhone)
+                            {
+                                rctrlHeldByPhone = true;
+                                voiceCtrlWinActive = true;
+                                voiceSessionWanted = true;
+                                Thread rtDown = new Thread(new ThreadStart(delegate
+                                {
+                                    try
+                                    {
+                                        lock (win32InputLock)
+                                        {
+                                            IntPtr fgCheck = Win32Input.GetForegroundWindow();
+                                            if (lockInputEnabled && fgCheck != IntPtr.Zero && fgCheck != selfHwnd && (Win32Input.WindowHasCaret(fgCheck) || Win32Input.IsFocusedEditableControl()))
+                                            {
+                                                UnpinViewWindow();
+                                                SetLockTarget(fgCheck);
+                                            }
+                                            EnsureLockedFocusBeforeTyping();
+                                            Win32Input.SendRightCtrlHold(true);
+                                        }
+                                        AppendPreview("[语音右Ctrl -> 已持续按住 (说话中...)]\r\n");
+                                    }
+                                    catch { }
+                                }));
+                                rtDown.IsBackground = true;
+                                rtDown.Start();
+                            }
+                        }
+                        else if (upper == "VOICE_RCTRL_UP")
+                        {
+                            bool wasHeld = rctrlHeldByPhone;
+                            rctrlHeldByPhone = false;
+                            voiceCtrlWinActive = false;
+                            voiceSessionWanted = false;
+                            if (wasHeld)
+                            {
+                                Thread rtUp = new Thread(new ThreadStart(delegate
+                                {
+                                    try
+                                    {
+                                        Thread.Sleep(60);
+                                        lock (win32InputLock)
+                                        {
+                                            Win32Input.SendRightCtrlHold(false);
+                                        }
+                                        VirtualMicPlayer p = activeMicPlayer;
+                                        if (p != null) p.ResetWaveQueue();
+                                        AppendPreview("[语音右Ctrl -> 已松开]\r\n");
+                                    }
+                                    catch { }
+                                }));
+                                rtUp.IsBackground = true;
+                                rtUp.Start();
+                            }
+                        }
+                        else if (upper == "VOICE_CTRL_WIN_START" || upper == "VOICE_CTRL_WIN_STOP" || upper == "VOICE_CTRL_WIN")
                         {
                             string modeSnap = voiceHotkeyMode;
                             bool useDoubao = IsDoubaoMode(modeSnap);
