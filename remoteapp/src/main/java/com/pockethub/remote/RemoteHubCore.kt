@@ -104,8 +104,8 @@ internal object RemoteControlServer {
     @Volatile var pcLockedTitle: String = ""
         private set
     @Volatile var lastRttMs: Long = -1L
-    @Volatile var onProfileDataReceived: ((String) -> Unit)? = null
         private set
+    @Volatile var onProfileDataReceived: ((String) -> Unit)? = null
 
     private class ClientSession(
         val socket: Socket,
