@@ -652,7 +652,7 @@ namespace PocketHubInput
             SendKeyEvent(vk, true);
         }
 
-        private static void SendVoiceCombo(ushort[] modifiers, ushort key)
+        public static void SendVoiceCombo(ushort[] modifiers, ushort key)
         {
             for (int i = 0; i < modifiers.Length; i++)
             {
@@ -939,7 +939,7 @@ namespace PocketHubInput
     {
         private const uint CALLBACK_NULL = 0x00000000;
         private const uint WHDR_DONE = 0x00000001;
-        private const int SLOT_COUNT = 12;
+        private const int SLOT_COUNT = 48;
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct WAVEOUTCAPS
@@ -1013,10 +1013,15 @@ namespace PocketHubInput
         }
 
         private IntPtr hWaveOut = IntPtr.Zero;
+        private readonly object waveLock = new object();
         private readonly WaveSlot[] slots = new WaveSlot[SLOT_COUNT];
         private int nextSlot = 0;
         private bool disposed = false;
         private readonly int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
+        private int openSampleRate = 16000;
+        private byte[] preRollRing = new byte[32000];
+        private int preRollWritePos = 0;
+        private int preRollFilled = 0;
 
         // Real-time DSP voice optimizer state (for Lenovo A278t / legacy phone mics)
         private float hpPrevX = 0f;
@@ -1080,8 +1085,17 @@ namespace PocketHubInput
             IntPtr handle;
             uint res = waveOutOpen(out handle, (uint)deviceId, ref fmt, IntPtr.Zero, IntPtr.Zero, CALLBACK_NULL);
             if (res != 0 || handle == IntPtr.Zero) return false;
-            hWaveOut = handle;
-            disposed = false;
+            lock (waveLock)
+            {
+                hWaveOut = handle;
+                disposed = false;
+                openSampleRate = sampleRate;
+                int ringBytes = sampleRate * 2; // exact 1.00 second of 16-bit mono PCM
+                if (ringBytes < 16000) ringBytes = 16000;
+                preRollRing = new byte[ringBytes];
+                preRollWritePos = 0;
+                preRollFilled = 0;
+            }
             hpPrevX = 0f;
             hpPrevY = 0f;
             agcGain = 1.6f;
@@ -1149,10 +1163,101 @@ namespace PocketHubInput
             }
         }
 
+        private void AppendPreRollLocked(byte[] data, int count)
+        {
+            if (preRollRing == null || preRollRing.Length == 0 || count <= 0) return;
+            int cap = preRollRing.Length;
+            int offset = 0;
+            int rem = count;
+            if (rem >= cap)
+            {
+                offset = count - cap;
+                rem = cap;
+            }
+            while (rem > 0)
+            {
+                int chunk = Math.Min(rem, cap - preRollWritePos);
+                Buffer.BlockCopy(data, offset, preRollRing, preRollWritePos, chunk);
+                preRollWritePos = (preRollWritePos + chunk) % cap;
+                offset += chunk;
+                rem -= chunk;
+                preRollFilled = Math.Min(cap, preRollFilled + chunk);
+            }
+        }
+
+        public void ResetWaveQueue()
+        {
+            lock (waveLock)
+            {
+                if (hWaveOut == IntPtr.Zero) return;
+                try { waveOutReset(hWaveOut); } catch { }
+                for (int i = 0; i < SLOT_COUNT; i++)
+                {
+                    WaveSlot s = slots[i];
+                    if (s != null && s.InUse && s.HdrPtr != IntPtr.Zero)
+                    {
+                        try { waveOutUnprepareHeader(hWaveOut, s.HdrPtr, (uint)hdrSize); } catch { }
+                        s.InUse = false;
+                    }
+                }
+            }
+        }
+
+        public int FlushPreRoll()
+        {
+            lock (waveLock)
+            {
+                if (hWaveOut == IntPtr.Zero || preRollRing == null || preRollFilled <= 0) return 0;
+                int cap = preRollRing.Length;
+                int total = preRollFilled;
+                byte[] snap = new byte[total];
+                int start = (preRollWritePos - total + cap) % cap;
+                int firstPart = Math.Min(total, cap - start);
+                Buffer.BlockCopy(preRollRing, start, snap, 0, firstPart);
+                if (total > firstPart)
+                {
+                    Buffer.BlockCopy(preRollRing, 0, snap, firstPart, total - firstPart);
+                }
+
+                try { waveOutReset(hWaveOut); } catch { }
+                for (int i = 0; i < SLOT_COUNT; i++)
+                {
+                    WaveSlot s = slots[i];
+                    if (s != null && s.InUse && s.HdrPtr != IntPtr.Zero)
+                    {
+                        try { waveOutUnprepareHeader(hWaveOut, s.HdrPtr, (uint)hdrSize); } catch { }
+                        s.InUse = false;
+                    }
+                }
+
+                int pos = 0;
+                while (pos < total)
+                {
+                    int len = Math.Min(4096, total - pos);
+                    byte[] chunk = new byte[len];
+                    Buffer.BlockCopy(snap, pos, chunk, 0, len);
+                    WritePcmRawLocked(chunk, len);
+                    pos += len;
+                }
+                return (total * 1000) / Math.Max(1, openSampleRate * 2);
+            }
+        }
+
         public void WritePcm(byte[] data, int count)
         {
-            if (hWaveOut == IntPtr.Zero || data == null || count <= 0) return;
+            if (data == null || count <= 0) return;
             OptimizeVoicePcmInPlace(data, count);
+            lock (waveLock)
+            {
+                if (hWaveOut == IntPtr.Zero) return;
+                AppendPreRollLocked(data, count);
+                WritePcmRawLocked(data, count);
+            }
+        }
+
+        private void WritePcmRawLocked(byte[] data, int count)
+        {
+            if (hWaveOut == IntPtr.Zero || data == null || count <= 0) return;
 
             for (int i = 0; i < SLOT_COUNT; i++)
             {
@@ -1283,8 +1388,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 40;
-        private const string CURRENT_VERSION_NAME = "1.9.13";
+        private const int CURRENT_VERSION_CODE = 41;
+        private const string CURRENT_VERSION_NAME = "1.9.14";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -1311,6 +1416,8 @@ namespace PocketHubInput
         private volatile bool keepMicHot = true;
         private volatile bool installingVbCable = false;
         private volatile bool phoneTriggeredImeHotkey = false;
+        private volatile VirtualMicPlayer activeMicPlayer = null;
+        private volatile bool voiceCtrlWinActive = false;
         private string voiceHotkeyMode = "doubao_ralt";
         private const string APP_REG_PATH = @"Software\PocketHubInput";
         private static readonly string[] VOICE_HOTKEY_KEYS = new string[]
@@ -2727,7 +2834,66 @@ namespace PocketHubInput
                         if (syncPaused) continue;
                         string code = obj.ContainsKey("code") ? Convert.ToString(obj["code"]) : "";
                         string upper = code.ToUpperInvariant();
-                        if (upper == "SCREENSHOT_WINDOW")
+                        if (upper == "VOICE_CTRL_WIN_START" || upper == "VOICE_CTRL_WIN_STOP" || upper == "VOICE_CTRL_WIN")
+                        {
+                            bool isStart;
+                            if (upper == "VOICE_CTRL_WIN_START") isStart = true;
+                            else if (upper == "VOICE_CTRL_WIN_STOP") isStart = false;
+                            else isStart = !voiceCtrlWinActive;
+                            voiceCtrlWinActive = isStart;
+
+                            if (isStart)
+                            {
+                                if (!liveMicStreaming)
+                                {
+                                    phoneMicManualActive = true;
+                                    liveMicAppName = "热待机·随时可说";
+                                    UpdateLiveMicState();
+                                }
+                                Thread vt = new Thread(new ThreadStart(delegate
+                                {
+                                    try
+                                    {
+                                        lock (win32InputLock)
+                                        {
+                                            EnsureLockedFocusBeforeTyping();
+                                            Thread.Sleep(35);
+                                            Win32Input.SendVoiceCombo(new ushort[] { 0xA2 }, 0x5B);
+                                        }
+                                        Thread.Sleep(100);
+                                        VirtualMicPlayer p = activeMicPlayer;
+                                        int preMs = (p != null) ? p.FlushPreRoll() : 0;
+                                        AppendPreview("[语音开始 Ctrl+Win · 已自动补录前 " + preMs + "ms 音频]\r\n");
+                                    }
+                                    catch { }
+                                }));
+                                vt.IsBackground = true;
+                                vt.Start();
+                            }
+                            else
+                            {
+                                Thread vt = new Thread(new ThreadStart(delegate
+                                {
+                                    try
+                                    {
+                                        // Wait ~950ms so the buffered 1s tail finishes feeding into IME before stopping
+                                        Thread.Sleep(950);
+                                        lock (win32InputLock)
+                                        {
+                                            Win32Input.SendVoiceCombo(new ushort[] { 0xA2 }, 0x5B);
+                                        }
+                                        Thread.Sleep(60);
+                                        VirtualMicPlayer p = activeMicPlayer;
+                                        if (p != null) p.ResetWaveQueue();
+                                        AppendPreview("[语音停止 Ctrl+Win · 尾音已播完并归零延迟]\r\n");
+                                    }
+                                    catch { }
+                                }));
+                                vt.IsBackground = true;
+                                vt.Start();
+                            }
+                        }
+                        else if (upper == "SCREENSHOT_WINDOW")
                         {
                             IntPtr fg = Win32Input.GetForegroundWindow();
                             if (fg != IntPtr.Zero && fg != selfHwnd)
@@ -3922,6 +4088,7 @@ namespace PocketHubInput
                             Thread.Sleep(500);
                             continue;
                         }
+                        activeMicPlayer = player;
 
                         byte[] pcmBuf = new byte[1280];
                         while (appRunning && liveMicStreaming && tc.Connected)
@@ -3941,6 +4108,7 @@ namespace PocketHubInput
                         {
                             if (activeMicTcp == tc) activeMicTcp = null;
                         }
+                        if (activeMicPlayer == player) activeMicPlayer = null;
                         if (tc != null) { try { tc.Close(); } catch { } }
                         player.Close();
                     }
