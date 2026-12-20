@@ -115,6 +115,44 @@ private fun computeVideoRect(
     return VideoRect(left, top, w, h)
 }
 
+// 放大后光标防丢失 + 四周边缘自动推屏跟随：光标始终保持在可见屏幕范围内，靠近上下左右边缘自动平移画面
+private fun followCursorInViewport(
+    canvasW: Float,
+    canvasH: Float,
+    vidW: Int,
+    vidH: Int,
+    scale: Float,
+    panX: Float,
+    panY: Float,
+    cursorNx: Float,
+    cursorNy: Float
+): Pair<Float, Float> {
+    if (scale <= 1.01f || canvasW <= 0f || canvasH <= 0f) return 0f to 0f
+    val rect = computeVideoRect(canvasW, canvasH, vidW, vidH, scale, panX, panY)
+    val maxPanX = ((rect.width - canvasW) * 0.5f).coerceAtLeast(0f)
+    val maxPanY = ((rect.height - canvasH) * 0.5f).coerceAtLeast(0f)
+    val px = rect.left + cursorNx.coerceIn(0f, 1f) * rect.width
+    val py = rect.top + cursorNy.coerceIn(0f, 1f) * rect.height
+    val marginX = minOf(canvasW * 0.14f, 52f)
+    val marginY = minOf(canvasH * 0.14f, 52f)
+
+    var nextPanX = panX
+    if (px < marginX) {
+        nextPanX += (marginX - px)
+    } else if (px > canvasW - marginX) {
+        nextPanX -= (px - (canvasW - marginX))
+    }
+
+    var nextPanY = panY
+    if (py < marginY) {
+        nextPanY += (marginY - py)
+    } else if (py > canvasH - marginY) {
+        nextPanY -= (py - (canvasH - marginY))
+    }
+
+    return nextPanX.coerceIn(-maxPanX, maxPanX) to nextPanY.coerceIn(-maxPanY, maxPanY)
+}
+
 @Composable
 internal fun SunflowerRemoteView(
     p: RemotePalette,
@@ -349,12 +387,29 @@ internal fun SunflowerRemoteView(
                                         viewScale = nextScale
                                         if (nextScale <= 1.03f) {
                                             viewScale = 1f; viewPanX = 0f; viewPanY = 0f
+                                        } else {
+                                            val curNx = if (System.currentTimeMillis() - lastLocalMoveAtMs < 220L) localCurX else RemoteStreamServer.cursorNormXState.floatValue
+                                            val curNy = if (System.currentTimeMillis() - lastLocalMoveAtMs < 220L) localCurY else RemoteStreamServer.cursorNormYState.floatValue
+                                            val (fpX, fpY) = followCursorInViewport(
+                                                size.width.toFloat(), size.height.toFloat(),
+                                                RemoteStreamServer.streamWidthState.intValue,
+                                                RemoteStreamServer.streamHeightState.intValue,
+                                                nextScale, curViewPanX, curViewPanY, curNx, curNy
+                                            )
+                                            viewPanX = fpX
+                                            viewPanY = fpY
                                         }
                                     } else if (curViewScale > 1.05f && (abs(dMidX) > 2f || abs(dMidY) > 2f)) {
-                                        // 放大状态下双指平移画布
+                                        // 放大状态下双指平移画布（按实际放大画面边界精准限位）
                                         twoFingerMoved = true
-                                        val maxPanX = size.width * (curViewScale - 1f) * 0.55f
-                                        val maxPanY = size.height * (curViewScale - 1f) * 0.55f
+                                        val rectNow = computeVideoRect(
+                                            size.width.toFloat(), size.height.toFloat(),
+                                            RemoteStreamServer.streamWidthState.intValue,
+                                            RemoteStreamServer.streamHeightState.intValue,
+                                            curViewScale, 0f, 0f
+                                        )
+                                        val maxPanX = ((rectNow.width - size.width.toFloat()) * 0.5f).coerceAtLeast(0f)
+                                        val maxPanY = ((rectNow.height - size.height.toFloat()) * 0.5f).coerceAtLeast(0f)
                                         viewPanX = (curViewPanX + dMidX).coerceIn(-maxPanX, maxPanX)
                                         viewPanY = (curViewPanY + dMidY).coerceIn(-maxPanY, maxPanY)
                                     } else if (abs(dMidY) > 2.2f) {
@@ -401,6 +456,17 @@ internal fun SunflowerRemoteView(
                                         localCurX = nextNx
                                         localCurY = nextNy
                                         lastLocalMoveAtMs = now
+                                        // 放大状态下光标靠近屏幕上下左右边缘时，自动平移画面跟随光标，彻底避免光标跑出屏幕找不到！
+                                        if (curViewScale > 1.01f) {
+                                            val (fpX, fpY) = followCursorInViewport(
+                                                size.width.toFloat(), size.height.toFloat(),
+                                                RemoteStreamServer.streamWidthState.intValue,
+                                                RemoteStreamServer.streamHeightState.intValue,
+                                                curViewScale, curViewPanX, curViewPanY, nextNx, nextNy
+                                            )
+                                            if (fpX != curViewPanX) viewPanX = fpX
+                                            if (fpY != curViewPanY) viewPanY = fpY
+                                        }
                                         // 用绝对归一化坐标同步，彻底消除 Windows 鼠标加速漂移，保证手机光标与电脑指针 100% 像素重合！
                                         RemoteControlServer.sendMouseMoveAbs(nextNx, nextNy)
                                     } else {
@@ -507,7 +573,7 @@ internal fun SunflowerRemoteView(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = if (isConnected) "正在接收 60 帧电脑画面..." else "等待电脑 PocketHubInput v1.3.0 自动直连",
+                        text = if (isConnected) "正在接收 60 帧电脑画面..." else "等待电脑 PocketHubInput v1.5.0 自动直连",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White

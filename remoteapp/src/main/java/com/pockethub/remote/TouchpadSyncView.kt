@@ -257,6 +257,57 @@ private fun findNearestHitButton(
     return best
 }
 
+// 按钮右侧边界 X 坐标（用于判断手指是否往右滑出按钮区进入右侧滑动板以取消执行）
+private fun buttonRightPx(
+    btn: PadButtonItem,
+    padWidthPx: Float,
+    densityScale: Float
+): Float {
+    val wPx = btn.widthDp * densityScale
+    val availW = (padWidthPx - wPx).coerceAtLeast(1f)
+    return btn.xPct.coerceIn(0f, 1f) * availW + wPx
+}
+
+// 同列垂直滑选辅助：当手指在按钮列内上下滑动（哪怕略微偏左贴边或滑过按钮间距），仍按 Y 轴精准匹配同列按钮
+private fun findVerticalColumnButton(
+    pos: Offset,
+    anchorBtn: PadButtonItem,
+    buttons: List<PadButtonItem>,
+    padWidthPx: Float,
+    padHeightPx: Float,
+    densityScale: Float,
+    currentId: String? = null
+): PadButtonItem? {
+    val anchorW = anchorBtn.widthDp * densityScale
+    val anchorAvailW = (padWidthPx - anchorW).coerceAtLeast(1f)
+    val anchorCx = anchorBtn.xPct.coerceIn(0f, 1f) * anchorAvailW + anchorW * 0.5f
+
+    var best: PadButtonItem? = null
+    var bestDistY = Float.MAX_VALUE
+    for (btn in buttons) {
+        val wPx = btn.widthDp * densityScale
+        val hPx = btn.heightDp * densityScale
+        val availW = (padWidthPx - wPx).coerceAtLeast(1f)
+        val availH = (padHeightPx - hPx).coerceAtLeast(1f)
+        val left = btn.xPct.coerceIn(0f, 1f) * availW
+        val top = btn.yPct.coerceIn(0f, 1f) * availH
+        val bottom = top + hPx
+        val cx = left + wPx * 0.5f
+        if (abs(cx - anchorCx) <= maxOf(wPx, anchorW) * 0.85f && pos.y in top..bottom) {
+            val cy = top + hPx * 0.5f
+            var dy = abs(pos.y - cy)
+            if (currentId != null && btn.id == currentId) {
+                dy = (dy - 6f).coerceAtLeast(0f)
+            }
+            if (dy < bestDistY) {
+                bestDistY = dy
+                best = btn
+            }
+        }
+    }
+    return best
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun TouchpadSyncView(
@@ -313,6 +364,7 @@ internal fun TouchpadSyncView(
     var btnLongPressAction by remember { mutableStateOf(prefs.getString("pad_btn_lp_action_v2", "NONE") ?: "NONE") }
     var autoFocusOnScroll by remember { mutableStateOf(prefs.getBoolean("pad_auto_focus_scroll", true)) }
     var voiceMode by remember { mutableStateOf(prefs.getBoolean("pad_voice_mode", false)) }
+    var voiceHeightPct by remember { mutableFloatStateOf(prefs.getFloat("pad_voice_height_pct", 0.46f).coerceIn(0.28f, 0.72f)) }
     var btnLongPressMs by remember { mutableIntStateOf(prefs.getInt("pad_btn_lp_ms", 480).coerceIn(300, 800)) }
     var activeHoverButtonId by remember { mutableStateOf<String?>(null) }
 
@@ -541,23 +593,7 @@ internal fun TouchpadSyncView(
                 .focusRequester(focusRequester)
         )
 
-        if (voiceMode) {
-            GiantVoicePadView(
-                p = p,
-                isConnected = isConnected,
-                vibrateEnabled = vibrateEnabled,
-                vibrateLevel = vibrateLevel,
-                onSwitchToNormal = {
-                    voiceMode = false
-                    prefs.edit().putBoolean("pad_voice_mode", false).apply()
-                },
-                onSwitchToSunflower = onSwitchToSunflower,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-            )
-        } else {
-        // 主体：满屏精致上下滚动滑板 + 自由可调的独立悬浮按钮
+        // 主体：正常模式（全屏滑板+左侧悬浮按钮）或 分屏语音模式（上方正常滑板+按钮，下方可调高度语音区）
         val padBorderColor = when {
             editLayoutMode -> p.amber
             isDragging -> p.cyan
@@ -571,11 +607,12 @@ internal fun TouchpadSyncView(
                 p.card
             )
         )
+        val topPadWeight = if (voiceMode) (1f - voiceHeightPct).coerceIn(0.28f, 0.72f) else 1f
 
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
+                .weight(topPadWeight)
                 .clip(RoundedCornerShape(22.dp))
                 .background(padBrush)
                 .border(if (isDragging || editLayoutMode) 2.dp else 1.2.dp, padBorderColor, RoundedCornerShape(22.dp))
@@ -787,12 +824,16 @@ internal fun TouchpadSyncView(
                 }
             }
 
-            // 统一滑动触感路由层（非排版模式下启用：摸到即震、滑到下一个即震、边缘微叠按最近中心裁决不串台）
+            // 统一滑动触感路由层（非排版模式下启用：
+            // 1. 摸到即震、滑到下一个即震、边缘微叠按最近中心裁决不串台
+            // 2. 上下滑动（含滑出上下边界/按钮间距）始终保持锁定，松手直接执行
+            // 3. 往右滑到右侧滑动板区域立刻取消选中，松手不执行；滑回左边可重新选中）
             if (!editLayoutMode) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .pointerInput(padWidthPx, padHeightPx, density.density) {
+                            val cancelSwipeRightMarginPx = 26f * density.density
                             awaitEachGesture {
                                 val firstDown = awaitFirstDown(requireUnconsumed = false)
                                 val hit0 = findNearestHitButton(
@@ -803,6 +844,8 @@ internal fun TouchpadSyncView(
 
                                 firstDown.consume()
                                 var currentBtn: PadButtonItem? = hit0
+                                var lastValidBtn: PadButtonItem = hit0
+                                var cancelledBySwipeRight = false
                                 var longPressFired = false
                                 var lpJob: Job? = null
 
@@ -827,6 +870,7 @@ internal fun TouchpadSyncView(
                                 }
 
                                 activeHoverButtonId = hit0.id
+                                dragHint = "松手执行：${shortcutByCode(hit0.code).shortLabel}（右滑取消）"
                                 triggerPadVibration(context, curVibeEnabled, curVibeLevel)
                                 armLongPress(hit0)
 
@@ -838,18 +882,47 @@ internal fun TouchpadSyncView(
                                     p0.consume()
                                     if (longPressFired && curBtnLpAction == "SETTINGS") continue
 
-                                    val nextHit = findNearestHitButton(
+                                    val directHit = findNearestHitButton(
                                         p0.position, curButtonsState, padWidthPx, padHeightPx, density.density, currentBtn?.id
                                     )
-                                    if (nextHit?.id != currentBtn?.id) {
+                                    val nextBtn: PadButtonItem?
+                                    if (directHit != null) {
+                                        cancelledBySwipeRight = false
+                                        lastValidBtn = directHit
+                                        nextBtn = directHit
+                                    } else {
+                                        val rightEdge = buttonRightPx(lastValidBtn, padWidthPx, density.density)
+                                        if (p0.position.x > rightEdge + cancelSwipeRightMarginPx) {
+                                            // 往右滑到右侧滑动板区域 -> 取消执行
+                                            cancelledBySwipeRight = true
+                                            nextBtn = null
+                                        } else {
+                                            // 上下滑动（即使滑过按钮间隙或超出顶部/底部，甚至略微贴左边缘）-> 继续锁定并执行
+                                            cancelledBySwipeRight = false
+                                            val colHit = findVerticalColumnButton(
+                                                p0.position, lastValidBtn, curButtonsState, padWidthPx, padHeightPx, density.density, currentBtn?.id
+                                            )
+                                            if (colHit != null) {
+                                                lastValidBtn = colHit
+                                                nextBtn = colHit
+                                            } else {
+                                                nextBtn = lastValidBtn
+                                            }
+                                        }
+                                    }
+
+                                    if (nextBtn?.id != currentBtn?.id) {
                                         lpJob?.cancel()
                                         lpJob = null
                                         longPressFired = false
-                                        currentBtn = nextHit
-                                        activeHoverButtonId = nextHit?.id
-                                        if (nextHit != null) {
+                                        currentBtn = nextBtn
+                                        activeHoverButtonId = nextBtn?.id
+                                        if (nextBtn != null) {
+                                            dragHint = "松手执行：${shortcutByCode(nextBtn.code).shortLabel}（右滑取消）"
                                             triggerPadVibration(context, curVibeEnabled, curVibeLevel)
-                                            armLongPress(nextHit)
+                                            armLongPress(nextBtn)
+                                        } else if (cancelledBySwipeRight) {
+                                            dragHint = "✕ 已右滑取消（松手不执行）"
                                         }
                                     }
                                 }
@@ -859,12 +932,47 @@ internal fun TouchpadSyncView(
                                 val finalBtn = currentBtn
                                 if (!longPressFired && finalBtn != null) {
                                     fireShortcutCode(finalBtn.code, "⚡ 按钮", skipVibe = true)
+                                } else if (cancelledBySwipeRight) {
+                                    dragHint = "✕ 已取消"
+                                    scope.launch {
+                                        delay(700L)
+                                        if (!isDragging && activeHoverButtonId == null) {
+                                            dragHint = "上下滑动 · 单击/双击/长按触发指令"
+                                        }
+                                    }
+                                } else {
+                                    dragHint = "上下滑动 · 单击/双击/长按触发指令"
                                 }
                             }
                         }
                 )
             }
         }
+
+        if (voiceMode) {
+            VoiceDockPanel(
+                p = p,
+                isConnected = isConnected,
+                vibrateEnabled = vibrateEnabled,
+                vibrateLevel = vibrateLevel,
+                heightPct = voiceHeightPct,
+                onChangeHeightPct = { next ->
+                    val clamped = next.coerceIn(0.28f, 0.72f)
+                    voiceHeightPct = clamped
+                    prefs.edit().putFloat("pad_voice_height_pct", clamped).apply()
+                },
+                onOpenImeFallback = {
+                    imeOpen = true
+                    try {
+                        focusRequester.requestFocus()
+                    } catch (_: Throwable) {
+                    }
+                    keyboardController?.show()
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(voiceHeightPct.coerceIn(0.28f, 0.72f))
+            )
         }
     }
 

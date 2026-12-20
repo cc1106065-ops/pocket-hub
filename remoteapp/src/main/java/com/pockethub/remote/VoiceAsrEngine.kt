@@ -24,10 +24,13 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.sqrt
 
 internal data class VoiceApiConfig(
-    val engine: String = "SYSTEM", // "SYSTEM" (系统免Key) or "CLOUD" (免费云端 Whisper/SenseVoice)
+    val engine: String = "SYSTEM", // "SYSTEM" (系统免Key) or "CLOUD" (免费云端 SenseVoice / TeleSpeech / Whisper)
     val apiUrl: String = "https://api.siliconflow.cn/v1/audio/transcriptions",
     val apiKey: String = "",
     val model: String = "FunAudioLLM/SenseVoiceSmall"
@@ -35,74 +38,143 @@ internal data class VoiceApiConfig(
 
 internal object VoiceAsrEngine {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val uploadExecutor = Executors.newSingleThreadExecutor()
+    private val chunkCounter = AtomicInteger(0)
+
+    // 连续听写总开关
+    private val active = AtomicBoolean(false)
+    private var continuousMode = true
 
     // 系统语音识别状态
     private var speechRecognizer: SpeechRecognizer? = null
+    private var restartRunnable: Runnable? = null
 
-    // 云端免费 API 录音状态（纯原生 AudioRecord 16kHz 单声道 WAV，零外部依赖）
-    private val recording = AtomicBoolean(false)
+    // 云端免费 API 连续录音 + 智能静音断句 (VAD) 状态
     private var recordThread: Thread? = null
-    private var pcmOut: ByteArrayOutputStream? = null
-    private var recordStartMs: Long = 0L
+    private var holdPcmOut: ByteArrayOutputStream? = null
+    private var holdStartMs: Long = 0L
 
     fun hasAudioPermission(context: Context): Boolean {
         return ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun startListening(
+    fun isListening(): Boolean = active.get()
+
+    /**
+     * 点一下开始持续实时听写：
+     * - CLOUD 模式：持续录音 + 智能静音断句（停顿约 0.75s 或满 6.5s 自动切片上传，按顺序实时上屏电脑，无需松手/重按）
+     * - SYSTEM 模式：开启系统语音并实时回传 onPartial（边说边上屏电脑），每句结束自动续听直到点击停止
+     */
+    fun startContinuous(
         context: Context,
         config: VoiceApiConfig,
         onPartial: (String) -> Unit,
         onAmplitude: (Float) -> Unit,
-        onResult: (String) -> Unit,
-        onError: (String) -> Unit
+        onStatus: (String) -> Unit,
+        onCommitText: (String) -> Unit,
+        onError: (String, Boolean) -> Unit // (message, fatalStop)
     ) {
         if (!hasAudioPermission(context)) {
-            onError("请先允许麦克风权限")
+            onError("请先允许麦克风权限", true)
             return
         }
+        stopAll(flushCloud = false)
+        continuousMode = true
+        active.set(true)
+
         if (config.engine == "CLOUD") {
             if (config.apiKey.isBlank()) {
-                onError("请先在语音设置中填入免费 API Key，或切回「系统免Key语音」")
+                active.set(false)
+                onError("尚未填写免费语音 API Key：点「⚙ 语音」填入硅基流动免费 Key（带标点+方言），或点「⌨ 输入法」用百度语音", true)
                 return
             }
-            startWavRecording(onAmplitude, onError)
+            startCloudContinuousVad(context.applicationContext, config, onAmplitude, onStatus, onCommitText, onError)
         } else {
-            startSystemSpeech(context, onPartial, onAmplitude, onResult, onError)
+            startSystemLoop(context.applicationContext, onPartial, onAmplitude, onStatus, onCommitText, onError)
         }
     }
 
-    fun stopAndTranscribe(
+    fun stopContinuous(
+        context: Context,
+        config: VoiceApiConfig,
+        onStatus: (String) -> Unit,
+        onCommitText: (String) -> Unit,
+        onError: (String, Boolean) -> Unit
+    ) {
+        active.set(false)
+        restartRunnable?.let { mainHandler.removeCallbacks(it) }
+        restartRunnable = null
+
+        if (config.engine == "CLOUD") {
+            // 录音线程在退出循环时会自动把最后一段未发送的尾音提交上传
+            runCatching { recordThread?.join(600L) }
+            recordThread = null
+            onStatus("已停止听写")
+        } else {
+            mainHandler.post {
+                runCatching {
+                    speechRecognizer?.stopListening()
+                    speechRecognizer?.destroy()
+                    speechRecognizer = null
+                }
+            }
+            onStatus("已停止听写")
+        }
+    }
+
+    /** 按住说话模式（兼容保留） */
+    fun startHold(
+        context: Context,
+        config: VoiceApiConfig,
+        onPartial: (String) -> Unit,
+        onAmplitude: (Float) -> Unit,
+        onCommitText: (String) -> Unit,
+        onError: (String, Boolean) -> Unit
+    ) {
+        if (!hasAudioPermission(context)) {
+            onError("请先允许麦克风权限", true)
+            return
+        }
+        stopAll(flushCloud = false)
+        continuousMode = false
+        active.set(true)
+
+        if (config.engine == "CLOUD") {
+            if (config.apiKey.isBlank()) {
+                active.set(false)
+                onError("尚未填写免费语音 API Key：点「⚙ 语音」填入免费 Key，或点「⌨ 输入法」用百度语音", true)
+                return
+            }
+            startHoldWavRecording(onAmplitude, onError)
+        } else {
+            startSystemLoop(context.applicationContext, onPartial, onAmplitude, {}, onCommitText, onError)
+        }
+    }
+
+    fun stopHold(
         context: Context,
         config: VoiceApiConfig,
         cancel: Boolean,
         onStatus: (String) -> Unit,
-        onResult: (String) -> Unit,
-        onError: (String) -> Unit
+        onCommitText: (String) -> Unit,
+        onError: (String, Boolean) -> Unit
     ) {
+        active.set(false)
         if (config.engine == "CLOUD") {
-            val pcmBytes = stopWavRecording()
+            runCatching { recordThread?.join(500L) }
+            recordThread = null
+            val pcmBytes = holdPcmOut?.toByteArray()
+            holdPcmOut = null
             if (cancel) return
-            val durMs = System.currentTimeMillis() - recordStartMs
+            val durMs = System.currentTimeMillis() - holdStartMs
             if (pcmBytes == null || pcmBytes.size < 3200 || durMs < 250L) {
-                onError("说话时间太短")
+                onError("说话时间太短", false)
                 return
             }
             onStatus("正在极速识别...")
-            Thread({
-                runCatching {
-                    val wavFile = File(context.cacheDir, "voice_asr_tmp.wav")
-                    writeWavFile(wavFile, pcmBytes, 16000, 1, 16)
-                    val text = uploadToOpenAiCompatibleAsr(wavFile, config)
-                    runCatching { wavFile.delete() }
-                    mainHandler.post {
-                        if (text.isNotBlank()) onResult(text.trim())
-                        else onError("未识别到有效语音")
-                    }
-                }.onFailure { e ->
-                    mainHandler.post { onError("识别失败：${e.message ?: "网络异常"}") }
-                }
-            }, "VoiceAsr-Upload").start()
+            submitPcmChunk(context.applicationContext, pcmBytes, config, onCommitText) { err ->
+                onError(err, false)
+            }
         } else {
             mainHandler.post {
                 runCatching {
@@ -114,7 +186,18 @@ internal object VoiceAsrEngine {
     }
 
     fun release() {
-        recording.set(false)
+        stopAll(flushCloud = false)
+    }
+
+    private fun stopAll(flushCloud: Boolean) {
+        active.set(false)
+        restartRunnable?.let { mainHandler.removeCallbacks(it) }
+        restartRunnable = null
+        if (!flushCloud) {
+            holdPcmOut = null
+        }
+        runCatching { recordThread?.join(350L) }
+        recordThread = null
         mainHandler.post {
             runCatching {
                 speechRecognizer?.destroy()
@@ -123,24 +206,29 @@ internal object VoiceAsrEngine {
         }
     }
 
-    private fun startSystemSpeech(
-        context: Context,
+    private fun startSystemLoop(
+        appContext: Context,
         onPartial: (String) -> Unit,
         onAmplitude: (Float) -> Unit,
-        onResult: (String) -> Unit,
-        onError: (String) -> Unit
+        onStatus: (String) -> Unit,
+        onCommitText: (String) -> Unit,
+        onError: (String, Boolean) -> Unit
     ) {
         mainHandler.post {
-            if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                onError("当前手机未内置系统语音服务，点右上角⚙可切「免费云端语音 API」")
+            if (!active.get()) return@post
+            if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                active.set(false)
+                onError("本机未内置系统语音服务！点「⚙ 语音」填免费硅基流动 Key（最准带标点），或点「⌨ 输入法」用百度语音", true)
                 return@post
             }
             runCatching {
                 speechRecognizer?.destroy()
-                val sr = SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
+                val sr = SpeechRecognizer.createSpeechRecognizer(appContext)
                 speechRecognizer = sr
                 sr.setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) {}
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        onStatus("🔴 正在实时听写 · 直接说话即可上屏电脑")
+                    }
                     override fun onBeginningOfSpeech() {}
                     override fun onRmsChanged(rmsdB: Float) {
                         val norm = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
@@ -149,20 +237,32 @@ internal object VoiceAsrEngine {
                     override fun onBufferReceived(buffer: ByteArray?) {}
                     override fun onEndOfSpeech() {}
                     override fun onError(error: Int) {
+                        if (!active.get()) return
+                        val recoverable = (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                        if (continuousMode && recoverable) {
+                            scheduleSystemRestart(appContext, onPartial, onAmplitude, onStatus, onCommitText, onError)
+                            return
+                        }
                         val msg = when (error) {
                             SpeechRecognizer.ERROR_NO_MATCH -> "未听清，请重试"
                             SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "未检测到说话"
-                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "网络超时"
-                            SpeechRecognizer.ERROR_AUDIO -> "麦克风被占用"
+                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "系统语音网络超时，建议切免费云端API"
+                            SpeechRecognizer.ERROR_AUDIO -> "麦克风被其他应用占用"
                             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "缺少麦克风权限"
-                            else -> "系统语音暂不可用(码$error)，可切免费云端API"
+                            else -> "本机系统语音不可用(码$error)，点「⚙ 语音」填免费硅基流动Key，或点「⌨ 输入法」"
                         }
-                        onError(msg)
+                        active.set(false)
+                        onError(msg, true)
                     }
                     override fun onResults(results: Bundle?) {
                         val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         val text = list?.firstOrNull()?.trim().orEmpty()
-                        if (text.isNotEmpty()) onResult(text) else onError("未识别到内容")
+                        if (text.isNotEmpty()) {
+                            onCommitText(text)
+                        }
+                        if (continuousMode && active.get()) {
+                            scheduleSystemRestart(appContext, onPartial, onAmplitude, onStatus, onCommitText, onError)
+                        }
                     }
                     override fun onPartialResults(partialResults: Bundle?) {
                         val list = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -179,16 +279,38 @@ internal object VoiceAsrEngine {
                 }
                 sr.startListening(intent)
             }.onFailure {
-                onError("启动系统语音失败：${it.message ?: "请切免费云端API"}")
+                active.set(false)
+                onError("系统语音启动失败，请切「免费云端语音 API」或点「⌨ 输入法」", true)
             }
         }
     }
 
-    private fun startWavRecording(
+    private fun scheduleSystemRestart(
+        appContext: Context,
+        onPartial: (String) -> Unit,
         onAmplitude: (Float) -> Unit,
-        onError: (String) -> Unit
+        onStatus: (String) -> Unit,
+        onCommitText: (String) -> Unit,
+        onError: (String, Boolean) -> Unit
     ) {
-        if (recording.get()) return
+        restartRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (active.get() && continuousMode) {
+                startSystemLoop(appContext, onPartial, onAmplitude, onStatus, onCommitText, onError)
+            }
+        }
+        restartRunnable = r
+        mainHandler.postDelayed(r, 180L)
+    }
+
+    private fun startCloudContinuousVad(
+        appContext: Context,
+        config: VoiceApiConfig,
+        onAmplitude: (Float) -> Unit,
+        onStatus: (String) -> Unit,
+        onCommitText: (String) -> Unit,
+        onError: (String, Boolean) -> Unit
+    ) {
         val sampleRate = 16000
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
@@ -204,59 +326,185 @@ internal object VoiceAsrEngine {
                 minBuf * 2
             )
         } catch (e: Throwable) {
-            onError("打开麦克风失败：${e.message}")
+            active.set(false)
+            onError("打开麦克风失败：${e.message}", true)
             return
         }
         if (ar.state != AudioRecord.STATE_INITIALIZED) {
             runCatching { ar.release() }
-            onError("麦克风初始化失败")
+            active.set(false)
+            onError("麦克风初始化失败，请检查录音权限", true)
+            return
+        }
+
+        mainHandler.post { onStatus("🔴 持续听写中 · 停顿自动断句并直发电脑") }
+
+        recordThread = Thread({
+            val buf = ByteArray(minBuf)
+            var segBuf = ByteArrayOutputStream(64 * 1024)
+            var hasSpeech = false
+            var speechStartMs = 0L
+            var lastSpeechMs = 0L
+            val speechRmsThreshold = 620.0
+            val silenceSplitMs = 750L
+            val maxSegmentMs = 6500L
+
+            try {
+                ar.startRecording()
+                while (active.get()) {
+                    val n = ar.read(buf, 0, buf.size)
+                    if (n <= 0) continue
+
+                    val rms = calcPcm16Rms(buf, n)
+                    val level = (rms / 5500.0).toFloat().coerceIn(0f, 1f)
+                    mainHandler.post { onAmplitude(level) }
+
+                    val now = System.currentTimeMillis()
+                    if (rms >= speechRmsThreshold) {
+                        if (!hasSpeech) {
+                            hasSpeech = true
+                            speechStartMs = now
+                        }
+                        lastSpeechMs = now
+                    }
+
+                    if (hasSpeech) {
+                        segBuf.write(buf, 0, n)
+                        val speechDur = now - speechStartMs
+                        val silenceDur = now - lastSpeechMs
+                        val shouldFlush = (silenceDur >= silenceSplitMs && speechDur >= 420L) || (speechDur >= maxSegmentMs)
+                        if (shouldFlush) {
+                            val pcm = segBuf.toByteArray()
+                            segBuf = ByteArrayOutputStream(64 * 1024)
+                            hasSpeech = false
+                            speechStartMs = 0L
+                            lastSpeechMs = 0L
+                            if (pcm.size >= 4800) {
+                                mainHandler.post { onStatus("⚡ 识别中（麦克风继续收音）...") }
+                                submitPcmChunk(appContext, pcm, config, onCommitText) { err ->
+                                    onError(err, false)
+                                }
+                            }
+                        }
+                    } else {
+                        // 静默期间保留极短前导缓冲（约 0.25 秒 = 8000 字节），防止吞掉句首第一个字
+                        if (segBuf.size() > 8000) {
+                            val raw = segBuf.toByteArray()
+                            segBuf = ByteArrayOutputStream(64 * 1024)
+                            segBuf.write(raw, raw.size - 8000, 8000)
+                        }
+                        segBuf.write(buf, 0, n)
+                    }
+                }
+                // 停止时若还有最后一句尾音，自动补发
+                if (hasSpeech && segBuf.size() >= 4800) {
+                    val tail = segBuf.toByteArray()
+                    submitPcmChunk(appContext, tail, config, onCommitText) { err ->
+                        onError(err, false)
+                    }
+                }
+            } catch (e: Throwable) {
+                if (active.get()) {
+                    active.set(false)
+                    mainHandler.post { onError("录音异常：${e.message}", true) }
+                }
+            } finally {
+                runCatching { ar.stop() }
+                runCatching { ar.release() }
+                mainHandler.post { onAmplitude(0f) }
+            }
+        }, "VoiceAsr-CloudVAD").apply { start() }
+    }
+
+    private fun startHoldWavRecording(
+        onAmplitude: (Float) -> Unit,
+        onError: (String, Boolean) -> Unit
+    ) {
+        val sampleRate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(3200)
+        val ar = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2
+            )
+        } catch (e: Throwable) {
+            active.set(false)
+            onError("打开麦克风失败：${e.message}", true)
+            return
+        }
+        if (ar.state != AudioRecord.STATE_INITIALIZED) {
+            runCatching { ar.release() }
+            active.set(false)
+            onError("麦克风初始化失败", true)
             return
         }
         val out = ByteArrayOutputStream(64 * 1024)
-        pcmOut = out
-        recordStartMs = System.currentTimeMillis()
-        recording.set(true)
+        holdPcmOut = out
+        holdStartMs = System.currentTimeMillis()
 
         recordThread = Thread({
             val buf = ByteArray(minBuf)
             try {
                 ar.startRecording()
-                while (recording.get()) {
+                while (active.get()) {
                     val n = ar.read(buf, 0, buf.size)
                     if (n > 0) {
                         out.write(buf, 0, n)
-                        // 计算实时音量用于大圆圈声波动画
-                        var sumSq = 0.0
-                        var samples = 0
-                        var idx = 0
-                        while (idx + 1 < n) {
-                            val s = ((buf[idx + 1].toInt() shl 8) or (buf[idx].toInt() and 0xFF)).toShort().toDouble()
-                            sumSq += s * s
-                            samples++
-                            idx += 2
-                        }
-                        if (samples > 0) {
-                            val rms = kotlin.math.sqrt(sumSq / samples)
-                            val level = (rms / 6000.0).toFloat().coerceIn(0f, 1f)
-                            mainHandler.post { onAmplitude(level) }
-                        }
+                        val rms = calcPcm16Rms(buf, n)
+                        val level = (rms / 5500.0).toFloat().coerceIn(0f, 1f)
+                        mainHandler.post { onAmplitude(level) }
                     }
                 }
             } catch (_: Throwable) {
             } finally {
                 runCatching { ar.stop() }
                 runCatching { ar.release() }
+                mainHandler.post { onAmplitude(0f) }
             }
-        }, "VoiceAsr-Rec").apply { start() }
+        }, "VoiceAsr-HoldRec").apply { start() }
     }
 
-    private fun stopWavRecording(): ByteArray? {
-        recording.set(false)
-        runCatching { recordThread?.join(500L) }
-        recordThread = null
-        val data = pcmOut?.toByteArray()
-        pcmOut = null
-        return data
+    private fun submitPcmChunk(
+        appContext: Context,
+        pcmBytes: ByteArray,
+        config: VoiceApiConfig,
+        onCommitText: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val seq = chunkCounter.incrementAndGet()
+        uploadExecutor.execute {
+            val wavFile = File(appContext.cacheDir, "voice_asr_$seq.wav")
+            runCatching {
+                writeWavFile(wavFile, pcmBytes, 16000, 1, 16)
+                val text = uploadToOpenAiCompatibleAsr(wavFile, config)
+                if (text.isNotBlank()) {
+                    mainHandler.post { onCommitText(text.trim()) }
+                }
+            }.onFailure { e ->
+                mainHandler.post { onError("云端识别失败：${e.message ?: "请检查网络或Key"}") }
+            }
+            runCatching { wavFile.delete() }
+        }
+    }
+
+    private fun calcPcm16Rms(buf: ByteArray, len: Int): Double {
+        var sumSq = 0.0
+        var samples = 0
+        var idx = 0
+        while (idx + 1 < len) {
+            val s = ((buf[idx + 1].toInt() shl 8) or (buf[idx].toInt() and 0xFF)).toShort().toDouble()
+            sumSq += s * s
+            samples++
+            idx += 2
+        }
+        return if (samples > 0) sqrt(sumSq / samples) else 0.0
     }
 
     private fun writeWavFile(file: File, pcm: ByteArray, sampleRate: Int, channels: Int, bitsPerSample: Int) {
@@ -293,7 +541,7 @@ internal object VoiceAsrEngine {
             readTimeout = 20000
             setRequestProperty("Authorization", "Bearer ${config.apiKey.trim()}")
             setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-            setRequestProperty("User-Agent", "RemoteControl-ASR/1.4")
+            setRequestProperty("User-Agent", "RemoteControl-ASR/1.5")
         }
         DataOutputStream(conn.outputStream).use { dos ->
             fun writeField(name: String, value: String) {
@@ -332,7 +580,7 @@ internal object VoiceAsrEngine {
         }
         val obj = JSONObject(body)
         val raw = obj.optString("text", "")
-        // 清理 SenseVoice 可能自带的 <|zh|><|NEUTRAL|> 等情感/语种标签，只留纯净带标点中文
+        // 清理 SenseVoice 自带的 <|zh|><|NEUTRAL|> 等标签，只保留纯净带标点中文
         return raw.replace(Regex("<\\|[^|]+\\|>"), "").trim()
     }
 }

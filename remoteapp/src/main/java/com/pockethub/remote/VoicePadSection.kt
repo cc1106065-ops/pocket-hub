@@ -13,10 +13,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -60,14 +58,24 @@ import kotlinx.coroutines.launch
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+private fun computeVoiceStreamDiff(oldStr: String, newStr: String): Pair<Int, String> {
+    var i = 0
+    val minLen = minOf(oldStr.length, newStr.length)
+    while (i < minLen && oldStr[i] == newStr[i]) i++
+    if (i > 0 && i < oldStr.length && Character.isLowSurrogate(oldStr[i])) i--
+    val delCount = Character.codePointCount(oldStr, i, oldStr.length)
+    return delCount to newStr.substring(i)
+}
+
 @Composable
-internal fun GiantVoicePadView(
+internal fun VoiceDockPanel(
     p: RemotePalette,
     isConnected: Boolean,
     vibrateEnabled: Boolean,
     vibrateLevel: Int,
-    onSwitchToNormal: () -> Unit,
-    onSwitchToSunflower: () -> Unit,
+    heightPct: Float,
+    onChangeHeightPct: (Float) -> Unit,
+    onOpenImeFallback: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -75,52 +83,84 @@ internal fun GiantVoicePadView(
     val prefs = remember { context.getSharedPreferences("remote_voice_prefs", Context.MODE_PRIVATE) }
     val scope = rememberCoroutineScope()
 
-    // 高度占比（0.35 ~ 0.85，默认 0.58 占满下半屏）与样式（CIRCLE 圆圈 / SQUARE 方块 / LIST 列表+大按钮）
-    var heightPct by remember { mutableFloatStateOf(prefs.getFloat("voice_height_pct", 0.58f).coerceIn(0.35f, 0.85f)) }
     var styleMode by remember { mutableStateOf(prefs.getString("voice_style_mode", "CIRCLE") ?: "CIRCLE") }
+    var tapToggleMode by remember { mutableStateOf(prefs.getBoolean("voice_tap_toggle", true)) }
     var autoEnter by remember { mutableStateOf(prefs.getBoolean("voice_auto_enter", false)) }
 
-    // 免费语音 API 配置（默认 SYSTEM 免 Key，或 CLOUD 免费硅基流动 SenseVoiceSmall / Groq Whisper）
-    var engine by remember { mutableStateOf(prefs.getString("voice_engine", "SYSTEM") ?: "SYSTEM") }
+    // 免费语音 API 配置（支持 CLOUD 免费硅基流动 SenseVoiceSmall / TeleSpeechASR / Groq Whisper，及 SYSTEM 系统免Key）
+    var engine by remember { mutableStateOf(prefs.getString("voice_engine", "CLOUD") ?: "CLOUD") }
     var apiUrl by remember { mutableStateOf(prefs.getString("voice_api_url", "https://api.siliconflow.cn/v1/audio/transcriptions") ?: "https://api.siliconflow.cn/v1/audio/transcriptions") }
     var apiKey by remember { mutableStateOf(prefs.getString("voice_api_key", "") ?: "") }
     var apiModel by remember { mutableStateOf(prefs.getString("voice_api_model", "FunAudioLLM/SenseVoiceSmall") ?: "FunAudioLLM/SenseVoiceSmall") }
 
     var showVoiceSettings by remember { mutableStateOf(false) }
 
-    var isPressing by remember { mutableStateOf(false) }
+    var isListening by remember { mutableStateOf(false) }
     var isCancelling by remember { mutableStateOf(false) }
     var amplitude by remember { mutableFloatStateOf(0f) }
-    var statusText by remember { mutableStateOf("按住下方大按钮说话，松手直发电脑") }
+    var statusText by remember {
+        mutableStateOf(
+            if (engine == "CLOUD" && apiKey.isBlank()) {
+                "点右上「⚙ 语音」填免费硅基流动Key，或点下方「⌨ 百度语音」直输"
+            } else {
+                "点一下开始持续听写，边说边实时发到电脑"
+            }
+        )
+    }
     var livePreview by remember { mutableStateOf("") }
-    var pressStartMs by remember { mutableLongStateOf(0L) }
+    var lastStreamedPartial by remember { mutableStateOf("") }
+    var startMs by remember { mutableLongStateOf(0L) }
     var elapsedSec by remember { mutableFloatStateOf(0f) }
     var historyList by remember { mutableStateOf<List<String>>(emptyList()) }
 
     val curConfig by rememberUpdatedState(VoiceApiConfig(engine, apiUrl, apiKey, apiModel))
+    val curTapToggle by rememberUpdatedState(tapToggleMode)
     val curAutoEnter by rememberUpdatedState(autoEnter)
     val curVibeEnabled by rememberUpdatedState(vibrateEnabled)
     val curVibeLevel by rememberUpdatedState(vibrateLevel)
+    val curIsConnected by rememberUpdatedState(isConnected)
 
     DisposableEffect(Unit) {
         onDispose { VoiceAsrEngine.release() }
     }
 
-    LaunchedEffect(isPressing) {
-        if (!isPressing) {
+    LaunchedEffect(isListening) {
+        if (!isListening) {
             elapsedSec = 0f
             return@LaunchedEffect
         }
-        while (isPressing) {
-            elapsedSec = ((System.currentTimeMillis() - pressStartMs) / 100L) / 10f
+        while (isListening) {
+            elapsedSec = ((System.currentTimeMillis() - startMs) / 100L) / 10f
             delay(100L)
         }
     }
 
-    fun sendRecognizedText(text: String) {
+    // 系统语音实时增量流式发送到电脑（边说边上屏）
+    fun streamPartialToPc(partial: String) {
+        val clean = partial.trim()
+        if (clean.isEmpty()) return
+        livePreview = clean
+        val (delCount, insText) = computeVoiceStreamDiff(lastStreamedPartial, clean)
+        if (delCount > 0 || insText.isNotEmpty()) {
+            RemoteControlServer.sendDiff(delCount, insText)
+            lastStreamedPartial = clean
+        }
+        statusText = if (curIsConnected) "🔴 实时上屏中..." else "⚠ 已识别（未连电脑）"
+    }
+
+    // 一句完成（云端 VAD 断句或系统语音整句定稿）
+    fun commitSentenceToPc(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
-        RemoteControlServer.sendDiff(0, clean)
+        if (curConfig.engine == "SYSTEM" && lastStreamedPartial.isNotEmpty()) {
+            val (delCount, insText) = computeVoiceStreamDiff(lastStreamedPartial, clean)
+            if (delCount > 0 || insText.isNotEmpty()) {
+                RemoteControlServer.sendDiff(delCount, insText)
+            }
+            lastStreamedPartial = ""
+        } else {
+            RemoteControlServer.sendDiff(0, clean)
+        }
         if (curAutoEnter) {
             scope.launch {
                 delay(40L)
@@ -129,13 +169,60 @@ internal fun GiantVoicePadView(
         }
         historyList = (listOf(clean) + historyList).distinct().take(12)
         livePreview = clean
-        statusText = if (isConnected) "✅ 已发送至电脑" else "⚠ 已识别（未连电脑）"
+        statusText = if (curIsConnected) "✅ 已发电脑（继续说即可）" else "⚠ 已识别（未连电脑）"
     }
 
-    fun saveHeight(next: Float) {
-        val clamped = next.coerceIn(0.35f, 0.85f)
-        heightPct = clamped
-        prefs.edit().putFloat("voice_height_pct", clamped).apply()
+    fun toggleContinuousListen() {
+        if (isListening) {
+            isListening = false
+            amplitude = 0f
+            lastStreamedPartial = ""
+            triggerPadVibration(context, curVibeEnabled, curVibeLevel)
+            VoiceAsrEngine.stopContinuous(
+                context = context,
+                config = curConfig,
+                onStatus = { st -> statusText = st },
+                onCommitText = { txt -> commitSentenceToPc(txt) },
+                onError = { err, _ -> statusText = "⚠ $err" }
+            )
+            return
+        }
+
+        if (!VoiceAsrEngine.hasAudioPermission(context)) {
+            if (activity != null) {
+                ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
+            }
+            statusText = "请先在弹窗允许麦克风权限后再点一次"
+            return
+        }
+        if (curConfig.engine == "CLOUD" && curConfig.apiKey.isBlank()) {
+            showVoiceSettings = true
+            statusText = "请先填入免费硅基流动 Key（或切系统语音）"
+            return
+        }
+
+        isListening = true
+        isCancelling = false
+        startMs = System.currentTimeMillis()
+        lastStreamedPartial = ""
+        livePreview = ""
+        triggerPadVibration(context, curVibeEnabled, curVibeLevel)
+        VoiceAsrEngine.startContinuous(
+            context = context,
+            config = curConfig,
+            onPartial = { part -> streamPartialToPc(part) },
+            onAmplitude = { amp -> amplitude = amp },
+            onStatus = { st -> statusText = st },
+            onCommitText = { txt -> commitSentenceToPc(txt) },
+            onError = { err, fatal ->
+                statusText = "⚠ $err"
+                if (fatal) {
+                    isListening = false
+                    amplitude = 0f
+                    lastStreamedPartial = ""
+                }
+            }
+        )
     }
 
     fun saveStyle(next: String) {
@@ -144,334 +231,300 @@ internal fun GiantVoicePadView(
     }
 
     Column(
-        modifier = modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(p.card)
+            .border(1.2.dp, if (isListening) p.green else p.border, RoundedCornerShape(18.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        // 模式切换条：圆圈 / 方块 / 列表 + 高度快调 + 语音设置
+        // 顶部紧凑控制条：圆圈 / 方块 / 列表 + 高度－＋ + 语音设置
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            listOf("CIRCLE" to "● 圆圈", "SQUARE" to "■ 方块", "LIST" to "☰ 列表").forEach { (m, lbl) ->
+            listOf("CIRCLE" to "●圆", "SQUARE" to "■方", "LIST" to "☰列").forEach { (m, lbl) ->
                 val sel = styleMode == m
                 Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(if (sel) p.cyan.copy(alpha = 0.22f) else p.card)
-                        .border(1.dp, if (sel) p.cyan else p.border, RoundedCornerShape(9.dp))
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (sel) p.cyan.copy(alpha = 0.22f) else p.cardInner)
+                        .border(1.dp, if (sel) p.cyan else p.border, RoundedCornerShape(7.dp))
                         .clickable { saveStyle(m) }
-                        .padding(vertical = 7.dp),
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(lbl, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (sel) p.cyan else p.textMain)
+                    Text(lbl, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.cyan else p.textMain)
                 }
             }
+
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(p.card)
-                    .border(1.dp, p.amber.copy(alpha = 0.7f), RoundedCornerShape(9.dp))
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(p.cardInner)
+                    .border(1.dp, p.border, RoundedCornerShape(7.dp))
+                    .clickable { onChangeHeightPct(heightPct - 0.06f) }
+                    .padding(horizontal = 7.dp, vertical = 4.dp)
+            ) { Text("－", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = p.textMain) }
+
+            Text("${(heightPct * 100).roundToInt()}%", fontSize = 10.sp, color = p.textSub)
+
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(p.cardInner)
+                    .border(1.dp, p.border, RoundedCornerShape(7.dp))
+                    .clickable { onChangeHeightPct(heightPct + 0.06f) }
+                    .padding(horizontal = 7.dp, vertical = 4.dp)
+            ) { Text("＋", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = p.textMain) }
+
+            Box(modifier = Modifier.weight(1f))
+
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(p.cardInner)
+                    .border(1.dp, p.border, RoundedCornerShape(7.dp))
+                    .clickable { onOpenImeFallback() }
+                    .padding(horizontal = 7.dp, vertical = 4.dp)
+            ) { Text("⌨输入法", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = p.textMain) }
+
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(p.amber.copy(alpha = 0.16f))
+                    .border(1.dp, p.amber.copy(alpha = 0.8f), RoundedCornerShape(7.dp))
                     .clickable { showVoiceSettings = true }
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("⚙ 语音", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.amber)
-            }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) { Text("⚙ 语音", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = p.amber) }
         }
 
-        // 上半区（随下方语音区高度自动伸缩）：状态/识别预览 + 列表历史 + 快捷操作
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-        ) {
-            val totalH = maxHeight
-            val bottomH = totalH * heightPct
-            val topH = (totalH - bottomH).coerceAtLeast(56.dp)
-
-            Column(modifier = Modifier.fillMaxSize()) {
-                // 上半部分区域
+        // 实时识别文本与状态条（列表模式显示历史记录+快捷重发；圆/方模式显示当前实时文本）
+        if (styleMode == "LIST") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(0.42f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(p.cardInner)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(topH)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(p.card)
-                        .border(1.dp, p.border, RoundedCornerShape(14.dp))
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.SpaceBetween
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    if (historyList.isEmpty()) {
                         Text(
-                            text = if (engine == "CLOUD") "☁ 云端免费API" else "🎙 系统免Key语音",
+                            text = livePreview.ifEmpty { statusText },
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = p.cyan
+                            color = if (statusText.startsWith("⚠")) p.amber else p.textSub,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("高${(heightPct * 100).roundToInt()}%", fontSize = 11.sp, color = p.textSub)
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(p.cardInner)
-                                    .border(1.dp, p.border, RoundedCornerShape(6.dp))
-                                    .clickable { saveHeight(heightPct - 0.05f) }
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                            ) { Text("－", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.textMain) }
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(p.cardInner)
-                                    .border(1.dp, p.border, RoundedCornerShape(6.dp))
-                                    .clickable { saveHeight(heightPct + 0.05f) }
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                            ) { Text("＋", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.textMain) }
-                        }
-                    }
-
-                    if (styleMode == "LIST") {
-                        // 列表模式：展示语音历史记录（点一下重发电脑）+ 常用快捷按钮
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f)
-                                .padding(vertical = 4.dp)
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            if (historyList.isEmpty()) {
-                                Text(
-                                    text = livePreview.ifEmpty { statusText },
-                                    fontSize = 13.sp,
-                                    color = p.textSub
-                                )
-                            } else {
-                                historyList.forEach { item ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(p.cardInner)
-                                            .clickable {
-                                                RemoteControlServer.sendDiff(0, item)
-                                                statusText = "✅ 已重发：$item"
-                                            }
-                                            .padding(horizontal = 9.dp, vertical = 6.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = item,
-                                            fontSize = 12.sp,
-                                            color = p.textMain,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Text("重发", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = p.cyan)
-                                    }
-                                }
-                            }
-                        }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("ENTER" to "回车", "BACKSPACE" to "退格", "SELECT_ALL" to "全选", "PASTE" to "粘贴").forEach { (code, lbl) ->
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .background(p.cardInner)
-                                        .border(1.dp, p.border, RoundedCornerShape(7.dp))
-                                        .clickable { RemoteControlServer.sendKey(code) }
-                                        .padding(vertical = 5.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(lbl, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = p.textMain)
-                                }
-                            }
-                        }
                     } else {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().weight(1f),
-                            verticalArrangement = Arrangement.Center,
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(
-                                text = livePreview.ifEmpty { statusText },
-                                fontSize = if (livePreview.isNotEmpty()) 15.sp else 12.sp,
-                                fontWeight = if (livePreview.isNotEmpty()) FontWeight.Bold else FontWeight.Normal,
-                                color = if (isCancelling) Color(0xFFEF4444) else if (livePreview.isNotEmpty()) p.textMain else p.textSub,
-                                textAlign = TextAlign.Center,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                        historyList.forEach { item ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(p.card)
+                                    .clickable {
+                                        RemoteControlServer.sendDiff(0, item)
+                                        statusText = "✅ 已重发：$item"
+                                    }
+                                    .padding(horizontal = 7.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(item, fontSize = 11.sp, color = p.textMain, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                Text("重发", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                            }
                         }
                     }
                 }
+                Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    listOf("ENTER" to "回车", "BACKSPACE" to "退格", "SELECT_ALL" to "全选", "PASTE" to "粘贴").forEach { (code, lbl) ->
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(p.card)
+                                .border(1.dp, p.border, RoundedCornerShape(6.dp))
+                                .clickable { RemoteControlServer.sendKey(code) }
+                                .padding(vertical = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) { Text(lbl, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = p.textMain) }
+                    }
+                }
+            }
+        } else {
+            Text(
+                text = if (livePreview.isNotEmpty()) "「$livePreview」 · $statusText" else statusText,
+                fontSize = 11.sp,
+                fontWeight = if (livePreview.isNotEmpty() || isListening) FontWeight.SemiBold else FontWeight.Normal,
+                color = when {
+                    isCancelling -> Color(0xFFEF4444)
+                    statusText.startsWith("⚠") -> p.amber
+                    isListening -> p.green
+                    else -> p.textSub
+                },
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
 
-                Spacer(modifier = Modifier.height(8.dp))
+        // 核心大语音交互区：默认「点一下开始持续听写 → 实时不断上屏电脑 → 再点一下停止」，也可在设置切回「按住说话」
+        val touchModifier = if (tapToggleMode) {
+            Modifier.clickable { toggleContinuousListen() }
+        } else {
+            Modifier.pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    if (!VoiceAsrEngine.hasAudioPermission(context)) {
+                        if (activity != null) {
+                            ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
+                        }
+                        statusText = "请先允许麦克风权限"
+                        return@awaitEachGesture
+                    }
+                    if (curConfig.engine == "CLOUD" && curConfig.apiKey.isBlank()) {
+                        showVoiceSettings = true
+                        statusText = "请先填入免费语音 API Key"
+                        return@awaitEachGesture
+                    }
+                    val startY = down.position.y
+                    isListening = true
+                    isCancelling = false
+                    startMs = System.currentTimeMillis()
+                    lastStreamedPartial = ""
+                    livePreview = ""
+                    statusText = "正在说话 · 松手直发电脑，上滑取消"
+                    triggerPadVibration(context, curVibeEnabled, curVibeLevel)
+                    VoiceAsrEngine.startHold(
+                        context = context,
+                        config = curConfig,
+                        onPartial = { part -> streamPartialToPc(part) },
+                        onAmplitude = { amp -> amplitude = amp },
+                        onCommitText = { txt -> commitSentenceToPc(txt) },
+                        onError = { err, _ -> statusText = "⚠ $err" }
+                    )
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        val active = ev.changes.filter { it.pressed }
+                        if (active.isEmpty()) break
+                        isCancelling = (startY - active[0].position.y) > 120f
+                        active.forEach { it.consume() }
+                    }
+                    val cancelled = isCancelling
+                    isListening = false
+                    isCancelling = false
+                    amplitude = 0f
+                    triggerPadVibration(context, curVibeEnabled, curVibeLevel)
+                    VoiceAsrEngine.stopHold(
+                        context = context,
+                        config = curConfig,
+                        cancel = cancelled,
+                        onStatus = { st -> statusText = st },
+                        onCommitText = { txt -> commitSentenceToPc(txt) },
+                        onError = { err, _ -> statusText = "⚠ $err" }
+                    )
+                }
+            }
+        }
 
-                // 下半部分：占满可调高度的巨型「按住说话」语音区（圆圈 / 方块 / 列表底栏）
-                BoxWithConstraints(
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(if (styleMode == "LIST") 0.58f else 1f)
+                .then(touchModifier),
+            contentAlignment = Alignment.Center
+        ) {
+            val activeAccent = when {
+                isCancelling -> Color(0xFFEF4444)
+                isListening -> p.green
+                else -> p.cyan
+            }
+            val pulseExtra = if (isListening) (amplitude * 14f).dp else 0.dp
+            val titleLabel = when {
+                isCancelling -> "松手取消"
+                isListening && tapToggleMode -> "正在实时听写 ${elapsedSec}s"
+                isListening -> "正在说话 ${elapsedSec}s"
+                tapToggleMode -> "点一下开始持续说"
+                else -> "按住说话"
+            }
+            val subLabel = when {
+                isListening && tapToggleMode -> "边说边直发电脑 · 再点一下停止"
+                isListening -> "松手直发电脑 · 上滑取消"
+                tapToggleMode -> if (engine == "CLOUD") "智能断句 · 自动带逗号句号发电脑" else "系统实时流式直输电脑"
+                else -> "松手即发电脑"
+            }
+
+            if (styleMode == "CIRCLE") {
+                val baseDia = (min(maxWidth.value, maxHeight.value) - 10f).coerceAtLeast(72f).dp
+                val ringDia = (baseDia + pulseExtra).coerceAtMost(min(maxWidth.value, maxHeight.value).dp)
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                down.consume()
-                                if (!VoiceAsrEngine.hasAudioPermission(context)) {
-                                    if (activity != null) {
-                                        ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
-                                    }
-                                    statusText = "请在弹窗允许麦克风权限后再按住说话"
-                                    return@awaitEachGesture
-                                }
-
-                                val startY = down.position.y
-                                isPressing = true
-                                isCancelling = false
-                                pressStartMs = System.currentTimeMillis()
-                                livePreview = ""
-                                statusText = "正在聆听 · 松手发送，上滑取消"
-                                triggerPadVibration(context, curVibeEnabled, curVibeLevel)
-
-                                VoiceAsrEngine.startListening(
-                                    context = context,
-                                    config = curConfig,
-                                    onPartial = { part -> livePreview = part },
-                                    onAmplitude = { amp -> amplitude = amp },
-                                    onResult = { txt -> sendRecognizedText(txt) },
-                                    onError = { err -> statusText = "⚠ $err" }
-                                )
-
-                                while (true) {
-                                    val ev = awaitPointerEvent()
-                                    val active = ev.changes.filter { it.pressed }
-                                    if (active.isEmpty()) break
-                                    val curY = active[0].position.y
-                                    isCancelling = (startY - curY) > 130f
-                                    active.forEach { it.consume() }
-                                }
-
-                                val cancelled = isCancelling
-                                isPressing = false
-                                isCancelling = false
-                                amplitude = 0f
-                                triggerPadVibration(context, curVibeEnabled, curVibeLevel)
-
-                                if (cancelled) {
-                                    statusText = "已取消发送"
-                                }
-                                VoiceAsrEngine.stopAndTranscribe(
-                                    context = context,
-                                    config = curConfig,
-                                    cancel = cancelled,
-                                    onStatus = { st -> statusText = st },
-                                    onResult = { txt -> sendRecognizedText(txt) },
-                                    onError = { err -> statusText = "⚠ $err" }
-                                )
-                            }
-                        },
+                        .size(ringDia)
+                        .clip(CircleShape)
+                        .background(activeAccent.copy(alpha = if (isListening) 0.28f else 0.14f))
+                        .border(if (isListening) 3.dp else 2.dp, activeAccent, CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    val activeAccent = when {
-                        isCancelling -> Color(0xFFEF4444)
-                        isPressing -> p.green
-                        else -> p.cyan
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp)
+                    ) {
+                        Text(if (isCancelling) "✕" else if (isListening) "⏹" else "🎙", fontSize = 30.sp, color = activeAccent)
+                        Text(titleLabel, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color.White, textAlign = TextAlign.Center)
+                        Text(subLabel, fontSize = 10.sp, color = p.textSub, textAlign = TextAlign.Center, maxLines = 2)
                     }
-                    val pulseExtra = if (isPressing) (amplitude * 16f).dp else 0.dp
-
-                    if (styleMode == "CIRCLE") {
-                        val baseDia = min(maxWidth.value, maxHeight.value).dp - 12.dp
-                        val ringDia = (baseDia + pulseExtra).coerceAtMost(min(maxWidth.value, maxHeight.value).dp)
-                        Box(
-                            modifier = Modifier
-                                .size(ringDia)
-                                .clip(CircleShape)
-                                .background(activeAccent.copy(alpha = if (isPressing) 0.28f else 0.14f))
-                                .border(if (isPressing) 3.dp else 2.dp, activeAccent, CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = if (isCancelling) "✕" else "🎙",
-                                    fontSize = 40.sp,
-                                    color = activeAccent
-                                )
-                                Text(
-                                    text = when {
-                                        isCancelling -> "松手取消"
-                                        isPressing -> "正在说话 ${elapsedSec}s"
-                                        else -> "按住说话"
-                                    },
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = if (isPressing) "松手直发电脑 · 上滑取消" else "松手即发电脑",
-                                    fontSize = 12.sp,
-                                    color = p.textSub
-                                )
-                            }
-                        }
-                    } else {
-                        // SQUARE 方块模式 或 LIST 模式的底部巨型大按钮
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(RoundedCornerShape(22.dp))
-                                .background(activeAccent.copy(alpha = if (isPressing) 0.28f else 0.14f))
-                                .border(if (isPressing) 3.dp else 2.dp, activeAccent, RoundedCornerShape(22.dp)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = if (isCancelling) "✕" else "🎙",
-                                    fontSize = 36.sp,
-                                    color = activeAccent
-                                )
-                                Text(
-                                    text = when {
-                                        isCancelling -> "松手取消"
-                                        isPressing -> "正在说话 ${elapsedSec}s"
-                                        else -> "按住说话（松手直发电脑）"
-                                    },
-                                    fontSize = 17.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = "上滑取消 · 右上角可随时调高度或切回正常界面",
-                                    fontSize = 11.sp,
-                                    color = p.textSub
-                                )
-                            }
-                        }
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(activeAccent.copy(alpha = if (isListening) 0.28f else 0.14f))
+                        .border(if (isListening) 3.dp else 2.dp, activeAccent, RoundedCornerShape(16.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp)
+                    ) {
+                        Text(if (isCancelling) "✕" else if (isListening) "⏹" else "🎙", fontSize = 28.sp, color = activeAccent)
+                        Text(titleLabel, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color.White, textAlign = TextAlign.Center)
+                        Text(subLabel, fontSize = 11.sp, color = p.textSub, textAlign = TextAlign.Center)
                     }
                 }
             }
         }
     }
 
-    // 语音 API 与高度/样式设置弹窗
+    // ⚙ 语音设置弹窗
     if (showVoiceSettings) {
+        var tmpEngine by remember(showVoiceSettings) { mutableStateOf(engine) }
+        var tmpUrl by remember(showVoiceSettings) { mutableStateOf(apiUrl) }
+        var tmpKey by remember(showVoiceSettings) { mutableStateOf(apiKey) }
+        var tmpModel by remember(showVoiceSettings) { mutableStateOf(apiModel) }
+
         AlertDialog(
             onDismissRequest = { showVoiceSettings = false },
             containerColor = p.card,
-            title = { Text("免费语音 API 与高度设置", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.textMain) },
+            titleContentColor = p.textMain,
+            textContentColor = p.textSub,
+            title = { Text("语音识别与操作设置", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.textMain) },
             text = {
                 Column(
                     modifier = Modifier
@@ -479,164 +532,145 @@ internal fun GiantVoicePadView(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("语音区高度占比：${(heightPct * 100).roundToInt()}%", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = p.cyan)
-                    Slider(
-                        value = heightPct,
-                        onValueChange = { v -> saveHeight((v * 20f).roundToInt() / 20f) },
-                        valueRange = 0.35f..0.85f,
-                        colors = SliderDefaults.colors(thumbColor = p.cyan, activeTrackColor = p.cyan)
-                    )
-
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("识别完成后自动发回车", fontSize = 13.sp, color = p.textMain)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("点一下持续实时听写", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                            Text("开：点一下一直听写发电脑；关：按住说话", fontSize = 10.sp, color = p.textSub)
+                        }
                         Switch(
-                            checked = autoEnter,
-                            onCheckedChange = { on ->
-                                autoEnter = on
-                                prefs.edit().putBoolean("voice_auto_enter", on).apply()
+                            checked = tapToggleMode,
+                            onCheckedChange = {
+                                tapToggleMode = it
+                                prefs.edit().putBoolean("voice_tap_toggle", it).apply()
                             },
-                            colors = SwitchDefaults.colors(checkedThumbColor = p.onAccent, checkedTrackColor = p.cyan)
+                            colors = SwitchDefaults.colors(checkedThumbColor = p.cyan, checkedTrackColor = p.cyan.copy(alpha = 0.35f))
                         )
                     }
 
-                    Text("语音识别引擎（均支持免费）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("每句识别完自动回车", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                            Text("发微信/聊天时开启，停顿自动发出", fontSize = 10.sp, color = p.textSub)
+                        }
+                        Switch(
+                            checked = autoEnter,
+                            onCheckedChange = {
+                                autoEnter = it
+                                prefs.edit().putBoolean("voice_auto_enter", it).apply()
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = p.green, checkedTrackColor = p.green.copy(alpha = 0.35f))
+                        )
+                    }
+
+                    Text("下方语音区高度：${(heightPct * 100).roundToInt()}%", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                    Slider(
+                        value = heightPct,
+                        onValueChange = { onChangeHeightPct(it) },
+                        valueRange = 0.28f..0.72f,
+                        colors = SliderDefaults.colors(thumbColor = p.cyan, activeTrackColor = p.cyan)
+                    )
+
+                    Text("识别引擎（推荐云端免费 API：标点最准+支持方言）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("SYSTEM" to "系统免Key语音", "CLOUD" to "免费云端API").forEach { (eng, lbl) ->
-                            val sel = engine == eng
+                        listOf("CLOUD" to "☁ 云端免费API(推荐)", "SYSTEM" to "🎙 系统语音").forEach { (eng, lbl) ->
+                            val sel = tmpEngine == eng
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(if (sel) p.green.copy(alpha = 0.22f) else p.cardInner)
-                                    .border(1.dp, if (sel) p.green else p.border, RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        engine = eng
-                                        prefs.edit().putString("voice_engine", eng).apply()
-                                    }
-                                    .padding(vertical = 8.dp),
+                                    .background(if (sel) p.cyan.copy(alpha = 0.22f) else p.cardInner)
+                                    .border(1.dp, if (sel) p.cyan else p.border, RoundedCornerShape(8.dp))
+                                    .clickable { tmpEngine = eng }
+                                    .padding(vertical = 7.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(lbl, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (sel) p.green else p.textMain)
+                                Text(lbl, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.cyan else p.textMain)
                             }
                         }
                     }
 
-                    if (engine == "CLOUD") {
-                        Text("一键填入免费高准预设（支持中文标点与方言）", fontSize = 11.sp, color = p.textSub)
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(p.cardInner)
-                                    .border(1.dp, p.cyan.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        apiUrl = "https://api.siliconflow.cn/v1/audio/transcriptions"
-                                        apiModel = "FunAudioLLM/SenseVoiceSmall"
-                                        prefs.edit().putString("voice_api_url", apiUrl).putString("voice_api_model", apiModel).apply()
-                                    }
-                                    .padding(vertical = 7.dp),
-                                contentAlignment = Alignment.Center
-                            ) { Text("SenseVoice标点", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = p.cyan, maxLines = 1) }
-
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(p.cardInner)
-                                    .border(1.dp, p.green.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        apiUrl = "https://api.siliconflow.cn/v1/audio/transcriptions"
-                                        apiModel = "TeleAI/TeleSpeechASR"
-                                        prefs.edit().putString("voice_api_url", apiUrl).putString("voice_api_model", apiModel).apply()
-                                    }
-                                    .padding(vertical = 7.dp),
-                                contentAlignment = Alignment.Center
-                            ) { Text("TeleSpeech方言", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = p.green, maxLines = 1) }
-
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(p.cardInner)
-                                    .border(1.dp, p.amber.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        apiUrl = "https://api.groq.com/openai/v1/audio/transcriptions"
-                                        apiModel = "whisper-large-v3-turbo"
-                                        prefs.edit().putString("voice_api_url", apiUrl).putString("voice_api_model", apiModel).apply()
-                                    }
-                                    .padding(vertical = 7.dp),
-                                contentAlignment = Alignment.Center
-                            ) { Text("Groq Whisper", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = p.amber, maxLines = 1) }
+                    if (tmpEngine == "CLOUD") {
+                        Text("一键选免费高精度模型（自动加逗号句号）：", fontSize = 11.sp, color = p.textSub)
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            listOf(
+                                Triple("硅基流动 SenseVoiceSmall（免费·国内直连·标点极准）", "https://api.siliconflow.cn/v1/audio/transcriptions", "FunAudioLLM/SenseVoiceSmall"),
+                                Triple("硅基流动 TeleSpeechASR（免费·30+中国方言专精）", "https://api.siliconflow.cn/v1/audio/transcriptions", "TeleAI/TeleSpeechASR"),
+                                Triple("Groq Whisper-v3-Turbo（免费·高速多方言）", "https://api.groq.com/openai/v1/audio/transcriptions", "whisper-large-v3-turbo")
+                            ).forEach { (title, url, mdl) ->
+                                val picked = tmpModel == mdl
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(if (picked) p.green.copy(alpha = 0.18f) else p.cardInner)
+                                        .border(1.dp, if (picked) p.green else p.border, RoundedCornerShape(7.dp))
+                                        .clickable { tmpUrl = url; tmpModel = mdl }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Text(title, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (picked) p.green else p.textMain)
+                                }
+                            }
                         }
-
                         OutlinedTextField(
-                            value = apiKey,
-                            onValueChange = { v ->
-                                apiKey = v
-                                prefs.edit().putString("voice_api_key", v).apply()
-                            },
-                            label = { Text("免费 API Key", fontSize = 11.sp) },
+                            value = tmpKey,
+                            onValueChange = { tmpKey = it },
+                            label = { Text("免费 API Key（硅基流动 cloud.siliconflow.cn 免费领）", fontSize = 11.sp) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedTextField(
-                            value = apiUrl,
-                            onValueChange = { v ->
-                                apiUrl = v
-                                prefs.edit().putString("voice_api_url", v).apply()
-                            },
-                            label = { Text("接口地址", fontSize = 11.sp) },
+                            value = tmpUrl,
+                            onValueChange = { tmpUrl = it },
+                            label = { Text("API 地址", fontSize = 11.sp) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedTextField(
-                            value = apiModel,
-                            onValueChange = { v ->
-                                apiModel = v
-                                prefs.edit().putString("voice_api_model", v).apply()
-                            },
-                            label = { Text("模型名", fontSize = 11.sp) },
+                            value = tmpModel,
+                            onValueChange = { tmpModel = it },
+                            label = { Text("模型名称", fontSize = 11.sp) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                     } else {
                         Text(
-                            text = "系统免 Key 模式直接调用手机本地/系统语音服务，零配置免费使用；如果当前 ROM 精简掉了系统语音服务，切到右侧「免费云端 API」填入免费 Key 即可极速识别。",
+                            "提示：国产手机（华为/小米等）若未安装系统语音服务会导致无法识别，建议切回「云端免费API」，或在下方直接点「⌨输入法」用百度语音。",
                             fontSize = 11.sp,
-                            color = p.textSub
+                            color = p.amber
                         )
-                    }
-
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(p.cardInner)
-                                .border(1.dp, p.green.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-                                .clickable { showVoiceSettings = false; onSwitchToNormal() }
-                                .padding(vertical = 7.dp),
-                            contentAlignment = Alignment.Center
-                        ) { Text("切回正常滑板", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.green) }
-
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(p.cardInner)
-                                .border(1.dp, p.cyan.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-                                .clickable { showVoiceSettings = false; onSwitchToSunflower() }
-                                .padding(vertical = 7.dp),
-                            contentAlignment = Alignment.Center
-                        ) { Text("切向日葵控屏", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan) }
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showVoiceSettings = false }) {
-                    Text("完成", color = p.cyan, fontWeight = FontWeight.Bold)
-                }
+                TextButton(onClick = {
+                    engine = tmpEngine
+                    apiUrl = tmpUrl.trim()
+                    apiKey = tmpKey.trim()
+                    apiModel = tmpModel.trim()
+                    prefs.edit()
+                        .putString("voice_engine", engine)
+                        .putString("voice_api_url", apiUrl)
+                        .putString("voice_api_key", apiKey)
+                        .putString("voice_api_model", apiModel)
+                        .apply()
+                    statusText = if (engine == "CLOUD" && apiKey.isBlank()) {
+                        "请填入免费 API Key，或点「⌨输入法」用百度语音"
+                    } else {
+                        "已保存 · 点一下开始持续听写"
+                    }
+                    showVoiceSettings = false
+                }) { Text("保存", color = p.cyan, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showVoiceSettings = false }) { Text("取消", color = p.textSub) }
             }
         )
     }
