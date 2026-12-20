@@ -12,6 +12,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -525,9 +526,25 @@ internal fun TouchpadSyncView(
         if (target) {
             runCatching { focusRequester.requestFocus() }
             keyboardController?.show()
+            runCatching {
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                val view = activity?.currentFocus ?: activity?.window?.decorView
+                if (imm != null && view != null) {
+                    view.postDelayed({
+                        runCatching { imm.showSoftInput(view, InputMethodManager.SHOW_FORCED) }
+                    }, 80L)
+                }
+            }
         } else {
             keyboardController?.hide()
             focusManager.clearFocus()
+            runCatching {
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                val token = (activity?.currentFocus ?: activity?.window?.decorView)?.windowToken
+                if (imm != null && token != null) {
+                    imm.hideSoftInputFromWindow(token, 0)
+                }
+            }
         }
     }
 
@@ -570,17 +587,57 @@ internal fun TouchpadSyncView(
             modifier = Modifier.fillMaxSize(),
             horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            // ================= 左侧三张纯色大卡片（绿回车 / 红删除 / 蓝全选）=================
+            // ================= 左侧栏：左上角「⌨ 输入法」开关 + 下方三张纯色大卡片（绿回车 / 红删除 / 蓝全选）=================
             val curLeftCodes by rememberUpdatedState(leftCodes)
             val curVibeEnabled by rememberUpdatedState(vibrateEnabled)
             val curVibeLevel by rememberUpdatedState(vibrateLevel)
             val curSlideVibe by rememberUpdatedState(slideVibeLevel)
 
-            BoxWithConstraints(
+            Column(
                 modifier = Modifier
                     .weight(0.29f)
-                    .fillMaxHeight()
+                    .fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                // 左上角专属「⌨ 输入法」大按钮（带红绿灯连线状态点，一键弹起/收起手机自带输入法）
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(if (imeOpen) Color(0xFF0EA5E9).copy(alpha = 0.28f) else Color(0xFF1A2230))
+                        .border(
+                            width = if (imeOpen) 1.8.dp else 1.2.dp,
+                            color = if (imeOpen) Color(0xFF38BDF8) else Color(0xFF475569),
+                            shape = RoundedCornerShape(11.dp)
+                        )
+                        .clickable { toggleIme() }
+                        .padding(horizontal = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(statusDotColor)
+                            .border(1.dp, Color.White.copy(alpha = 0.7f), CircleShape)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = if (imeOpen) "⌨ 收起" else "⌨ 输入法",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (imeOpen) Color(0xFF38BDF8) else Color.White,
+                        maxLines = 1
+                    )
+                }
+
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                ) {
                 val density = LocalDensity.current
                 val colWidthPx = with(density) { maxWidth.toPx() }
                 val colHeightPx = with(density) { maxHeight.toPx() }
@@ -726,6 +783,8 @@ internal fun TouchpadSyncView(
                             }
                         }
                 )
+            }
+
             }
 
             // ================= 右侧大触控板（橙框深底 + 左上手势提示 + 右上≡菜单 + 电量续航）=================

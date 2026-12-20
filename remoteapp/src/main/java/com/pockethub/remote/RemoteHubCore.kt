@@ -5,7 +5,11 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.content.ContentValues
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.widget.Toast
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -717,14 +721,54 @@ internal object RemoteSelfUpdater {
                     }
                     conn.disconnect()
                     if (outFile.exists() && outFile.length() > 100_000L) {
+                        val savedPublic = copyApkToPublicDownloads(context, outFile, "RemoteControl_latest.apk")
                         onProgress(100)
-                        withContext(Dispatchers.Main) { installApk(context, outFile) }
+                        withContext(Dispatchers.Main) {
+                            if (savedPublic) {
+                                Toast.makeText(context, "安装包已保存到手机 Download/RemoteControl_latest.apk", Toast.LENGTH_LONG).show()
+                            }
+                            installApk(context, outFile)
+                        }
                         return@withContext Result.success(Unit)
                     }
                 } else conn.disconnect()
             } catch (e: Exception) { lastErr = e }
         }
         Result.failure(lastErr ?: Exception("下载安装包失败"))
+    }
+
+    @Suppress("DEPRECATION")
+    private fun copyApkToPublicDownloads(context: Context, srcFile: File, displayName: String): Boolean {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                runCatching {
+                    resolver.delete(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        "${MediaStore.Downloads.DISPLAY_NAME}=?",
+                        arrayOf(displayName)
+                    )
+                }
+                val cv = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: return@runCatching false
+                resolver.openOutputStream(uri)?.use { out ->
+                    srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                } ?: return@runCatching false
+                true
+            } else {
+                val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (!dlDir.exists()) dlDir.mkdirs()
+                val dst = File(dlDir, displayName)
+                srcFile.inputStream().use { inp ->
+                    FileOutputStream(dst).use { out -> inp.copyTo(out) }
+                }
+                dst.exists() && dst.length() > 100_000L
+            }
+        }.getOrDefault(false)
     }
 
     private fun installApk(context: Context, apkFile: File) {
