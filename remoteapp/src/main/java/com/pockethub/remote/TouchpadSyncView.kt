@@ -68,12 +68,16 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
@@ -480,13 +484,14 @@ internal fun TouchpadSyncView(
         autoFocusOnScroll = prefs.getBoolean("pad_auto_focus_scroll", true)
     }
 
-    // 输入法缓存闲置自动清空
-    LaunchedEffect(lastInputAtMs, autoClearIdle) {
-        if (!autoClearIdle || lastInputAtMs == 0L) return@LaunchedEffect
-        delay(6_000L)
-        if (textValue.text.isNotEmpty() && textValue.composition == null) {
-            textValue = TextFieldValue("")
-            lastSyncedText = ""
+    // 绝不中途清空输入框（避免打断百度/系统语音连续听写）；仅在文本超长且静默 60 秒后保留最后 8 字防无限增长
+    LaunchedEffect(lastInputAtMs) {
+        if (lastInputAtMs == 0L) return@LaunchedEffect
+        delay(60_000L)
+        if (textValue.text.length > 400 && textValue.composition == null) {
+            val tail = textValue.text.takeLast(8)
+            lastSyncedText = tail
+            textValue = TextFieldValue(tail, selection = TextRange(tail.length))
         }
     }
 
@@ -556,29 +561,6 @@ internal fun TouchpadSyncView(
             .imePadding()
             .padding(horizontal = 6.dp, vertical = 6.dp)
     ) {
-        // 隐形输入接收器（1dp 透明，承接系统输入法与系统语音输入实时同步到电脑）
-        BasicTextField(
-            value = textValue,
-            onValueChange = { newVal ->
-                markUserActive()
-                textValue = newVal
-                lastInputAtMs = System.currentTimeMillis()
-                if (!syncEnabled) {
-                    lastSyncedText = newVal.text
-                    return@BasicTextField
-                }
-                val (delCount, insText) = computeRealtimeDiff(lastSyncedText, newVal.text)
-                if (delCount > 0 || insText.isNotEmpty()) {
-                    RemoteControlServer.sendDiff(delCount, insText)
-                    lastSyncedText = newVal.text
-                }
-            },
-            modifier = Modifier
-                .size(1.dp)
-                .alpha(0f)
-                .focusRequester(focusRequester)
-        )
-
         val leftCodes = listOf(leftBtn0Code, leftBtn1Code, leftBtn2Code)
         val leftBaseColors = listOf(Color(0xFF288E56), Color(0xFFB92727), Color(0xFF2348BE))
         val leftActiveColors = listOf(Color(0xFF34C77B), Color(0xFFEF4444), Color(0xFF3B82F6))
@@ -599,37 +581,75 @@ internal fun TouchpadSyncView(
                     .fillMaxHeight(),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                // 左上角专属「⌨ 输入法」大按钮（带红绿灯连线状态点，一键弹起/收起手机自带输入法）
+                // 左上角实体单行小文本框（点一下直接弹起系统/百度输入法，保留文字不清空，连续语音说话不中断）
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(40.dp)
                         .clip(RoundedCornerShape(11.dp))
-                        .background(if (imeOpen) Color(0xFF0EA5E9).copy(alpha = 0.28f) else Color(0xFF1A2230))
+                        .background(if (imeOpen) Color(0xFF12263A) else Color(0xFF161E2B))
                         .border(
                             width = if (imeOpen) 1.8.dp else 1.2.dp,
                             color = if (imeOpen) Color(0xFF38BDF8) else Color(0xFF475569),
                             shape = RoundedCornerShape(11.dp)
                         )
-                        .clickable { toggleIme() }
                         .padding(horizontal = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(9.dp)
+                            .size(8.dp)
                             .clip(CircleShape)
                             .background(statusDotColor)
                             .border(1.dp, Color.White.copy(alpha = 0.7f), CircleShape)
                     )
                     Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = if (imeOpen) "⌨ 收起" else "⌨ 输入法",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = if (imeOpen) Color(0xFF38BDF8) else Color.White,
-                        maxLines = 1
+                    BasicTextField(
+                        value = textValue,
+                        onValueChange = { newVal ->
+                            markUserActive()
+                            textValue = newVal
+                            lastInputAtMs = System.currentTimeMillis()
+                            if (!syncEnabled) {
+                                lastSyncedText = newVal.text
+                                return@BasicTextField
+                            }
+                            val (delCount, insText) = computeRealtimeDiff(lastSyncedText, newVal.text)
+                            if (delCount > 0 || insText.isNotEmpty()) {
+                                RemoteControlServer.sendDiff(delCount, insText)
+                                lastSyncedText = newVal.text
+                            }
+                        },
+                        singleLine = true,
+                        textStyle = TextStyle(
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        cursorBrush = SolidColor(Color(0xFF38BDF8)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .focusRequester(focusRequester)
+                            .onFocusChanged { state ->
+                                imeOpen = state.isFocused
+                            },
+                        decorationBox = { innerTextField ->
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                if (textValue.text.isEmpty()) {
+                                    Text(
+                                        text = "点此输入",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF94A3B8),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                innerTextField()
+                            }
+                        }
                     )
                 }
 
@@ -696,7 +716,7 @@ internal fun TouchpadSyncView(
                             )
 
                             Text(
-                                text = if (isSel) "松手确认" else "滑选/长按",
+                                text = if (isSel) "松手确认" else "点击/滑选",
                                 fontSize = 10.sp,
                                 color = Color.White.copy(alpha = if (isSel) 0.95f else 0.65f),
                                 maxLines = 1,
@@ -725,25 +745,10 @@ internal fun TouchpadSyncView(
 
                                 var curIdx = idxForY(down.position.y)
                                 var cancelled = false
-                                var longPressTriggered = false
-                                var lpJob: Job? = null
-
-                                fun armLongPress(slot: Int) {
-                                    lpJob?.cancel()
-                                    lpJob = scope.launch {
-                                        delay(560L)
-                                        longPressTriggered = true
-                                        activeLeftIdx = -1
-                                        leftSwipeCancelled = false
-                                        triggerPadVibration(context, curVibeEnabled, curVibeLevel, strongBoost = true)
-                                        pickerMode = "LEFT$slot"
-                                    }
-                                }
 
                                 activeLeftIdx = curIdx
                                 leftSwipeCancelled = false
                                 triggerSlideTickVibration(context, curSlideVibe)
-                                armLongPress(curIdx)
 
                                 while (true) {
                                     val ev = awaitPointerEvent()
@@ -751,12 +756,10 @@ internal fun TouchpadSyncView(
                                     if (pressed.isEmpty()) break
                                     val p0 = pressed[0]
                                     p0.consume()
-                                    if (longPressTriggered) continue
 
                                     if (p0.position.x > colWidthPx + cancelRightMarginPx) {
                                         if (!cancelled) {
                                             cancelled = true
-                                            lpJob?.cancel()
                                             leftSwipeCancelled = true
                                             activeLeftIdx = -1
                                             showActionBadge("✕ 已右滑取消")
@@ -769,15 +772,13 @@ internal fun TouchpadSyncView(
                                             curIdx = nextIdx
                                             activeLeftIdx = nextIdx
                                             triggerSlideTickVibration(context, curSlideVibe)
-                                            armLongPress(nextIdx)
                                         }
                                     }
                                 }
 
-                                lpJob?.cancel()
                                 activeLeftIdx = -1
                                 leftSwipeCancelled = false
-                                if (!longPressTriggered && !cancelled && curIdx in 0..2) {
+                                if (!cancelled && curIdx in 0..2) {
                                     fireShortcutCode(curLeftCodes[curIdx], skipVibe = false)
                                 }
                             }
@@ -1290,7 +1291,7 @@ internal fun TouchpadSyncView(
                     }
 
                     // 5. 左侧三键功能自定义（主界面长按任意色块也可改）
-                    SettingSectionTitle("左侧三键功能（主界面长按也能改）", p.cyan)
+                    SettingSectionTitle("左侧三键功能（点击自定义）", p.cyan)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         val slotColors = listOf(Color(0xFF34C77B), Color(0xFFF87171), Color(0xFF60A5FA))
                         val slotCodes = listOf(leftBtn0Code, leftBtn1Code, leftBtn2Code)
