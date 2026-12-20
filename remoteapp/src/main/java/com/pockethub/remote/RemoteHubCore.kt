@@ -284,9 +284,9 @@ internal object RemoteControlServer {
         }.toString())
     }
 
-    fun sendScroll(wheelDelta: Int) {
+    fun sendScroll(wheelDelta: Int, activateUnderCursor: Boolean = false) {
         if (wheelDelta == 0 || clients.isEmpty()) return
-        broadcastLine("{\"type\":\"scroll\",\"dy\":$wheelDelta}")
+        broadcastLine("{\"type\":\"scroll\",\"dy\":$wheelDelta,\"activate\":$activateUnderCursor}")
     }
 
     fun sendMouseMoveRel(dx: Int, dy: Int) {

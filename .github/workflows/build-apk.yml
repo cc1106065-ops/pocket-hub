@@ -46,7 +46,7 @@ jobs:
           ls -lh RemoteControl.apk PocketHub.apk MonitorApp.apk DirectPrint.apk
           cat <<EOF > version.json
           {
-            "versionCode": 44,
+            "versionCode": 45,
             "versionName": "极速远控 v${REM_NAME} (独立小包)",
             "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RemoteControl.apk",
             "remoteVersionCode": ${REM_CODE},

@@ -255,6 +255,59 @@ namespace PocketHubInput
         private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
 
         [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(POINT Point);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        public static void ActivateWindowUnderCursor(IntPtr selfHwnd)
+        {
+            try
+            {
+                POINT pt = new POINT();
+                if (!GetCursorPos(out pt)) return;
+                IntPtr child = WindowFromPoint(pt);
+                if (child == IntPtr.Zero) return;
+                IntPtr top = GetAncestor(child, 2); // GA_ROOT
+                if (top == IntPtr.Zero) top = child;
+                if (top == IntPtr.Zero || !IsWindow(top) || top == selfHwnd) return;
+                IntPtr fg = GetForegroundWindow();
+                if (top == fg) return;
+
+                StringBuilder cls = new StringBuilder(64);
+                GetClassName(top, cls, cls.Capacity);
+                string clsName = cls.ToString();
+                if (clsName == "Progman" || clsName == "WorkerW" || clsName == "Shell_TrayWnd" || clsName == "Shell_SecondaryTrayWnd")
+                {
+                    return;
+                }
+
+                uint pidIgnored;
+                uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out pidIgnored) : 0;
+                uint tgtTid = GetWindowThreadProcessId(top, out pidIgnored);
+                uint curTid = GetCurrentThreadId();
+                bool a1 = false, a2 = false;
+                try
+                {
+                    if (fgTid != 0 && fgTid != curTid) a1 = AttachThreadInput(curTid, fgTid, true);
+                    if (tgtTid != 0 && tgtTid != curTid) a2 = AttachThreadInput(curTid, tgtTid, true);
+                    if (IsIconic(top)) ShowWindow(top, SW_RESTORE);
+                    BringWindowToTop(top);
+                    SetForegroundWindow(top);
+                }
+                finally
+                {
+                    if (a2) AttachThreadInput(curTid, tgtTid, false);
+                    if (a1) AttachThreadInput(curTid, fgTid, false);
+                }
+            }
+            catch { }
+        }
+
+        [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
 
         [DllImport("user32.dll")]
@@ -563,8 +616,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 12;
-        private const string CURRENT_VERSION_NAME = "1.3.0";
+        private const int CURRENT_VERSION_CODE = 13;
+        private const string CURRENT_VERSION_NAME = "1.4.0";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -1372,6 +1425,11 @@ namespace PocketHubInput
                         {
                             if (syncPaused) continue;
                             int dy = obj.ContainsKey("dy") ? Convert.ToInt32(obj["dy"]) : 0;
+                            bool activate = obj.ContainsKey("activate") && Convert.ToBoolean(obj["activate"]);
+                            if (activate)
+                            {
+                                Win32Input.ActivateWindowUnderCursor(selfHwnd);
+                            }
                             Win32Input.SendMouseWheel(dy);
                         }
                         else if (type == "rtt_ping")

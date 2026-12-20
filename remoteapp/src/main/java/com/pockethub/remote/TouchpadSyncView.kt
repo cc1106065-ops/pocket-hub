@@ -310,7 +310,8 @@ internal fun TouchpadSyncView(
     // 震动开关、震感强度（0轻柔/1清脆/2扎实/3强震）、按钮长按行为与判定时长
     var vibrateEnabled by remember { mutableStateOf(prefs.getBoolean("pad_vibrate_enabled", true)) }
     var vibrateLevel by remember { mutableIntStateOf(prefs.getInt("pad_vibrate_level", 1).coerceIn(0, 3)) }
-    var btnLongPressAction by remember { mutableStateOf(prefs.getString("pad_btn_lp_action", "SETTINGS") ?: "SETTINGS") }
+    var btnLongPressAction by remember { mutableStateOf(prefs.getString("pad_btn_lp_action_v2", "NONE") ?: "NONE") }
+    var autoFocusOnScroll by remember { mutableStateOf(prefs.getBoolean("pad_auto_focus_scroll", true)) }
     var btnLongPressMs by remember { mutableIntStateOf(prefs.getInt("pad_btn_lp_ms", 480).coerceIn(300, 800)) }
     var activeHoverButtonId by remember { mutableStateOf<String?>(null) }
 
@@ -563,7 +564,7 @@ internal fun TouchpadSyncView(
                         }
                     )
                 }
-                .pointerInput(scrollSpeed, naturalScroll, syncEnabled, editLayoutMode) {
+                .pointerInput(scrollSpeed, naturalScroll, autoFocusOnScroll, syncEnabled, editLayoutMode) {
                     if (editLayoutMode) return@pointerInput
                     var accum = 0f
                     detectVerticalDragGestures(
@@ -592,7 +593,7 @@ internal fun TouchpadSyncView(
                             accum += dragAmount * sign * scrollSpeed * 2.4f
                             val sendDelta = accum.roundToInt()
                             if (abs(sendDelta) >= 6) {
-                                RemoteControlServer.sendScroll(sendDelta)
+                                RemoteControlServer.sendScroll(sendDelta, autoFocusOnScroll)
                                 accum -= sendDelta
                                 if (dragAmount < 0f) {
                                     dragDirection = -1
@@ -842,7 +843,7 @@ internal fun TouchpadSyncView(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     // 独立悬浮按钮管理
-                    Text("独立悬浮按钮（长按按钮也可直接微调）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                    Text("独立悬浮按钮（滑选松手触发 · 点下方按钮微调位置/大小）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1005,6 +1006,46 @@ internal fun TouchpadSyncView(
                         )
                     }
 
+                    // 在设置里直接点选任意按钮进行位置/宽高/功能微调（不再依赖误触长按）
+                    if (buttons.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text("点按钮微调位置 / 宽度 / 高度 / 功能", fontSize = 12.sp, color = p.textSub)
+                            buttons.chunked(3).forEach { rowBtns ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    rowBtns.forEach { b ->
+                                        val bOpt = shortcutByCode(b.code)
+                                        val bAcc = accentForShortcut(b.code, p)
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(p.cardInner)
+                                                .border(1.dp, bAcc.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    showPadSettings = false
+                                                    editingButtonId = b.id
+                                                }
+                                                .padding(vertical = 7.dp, horizontal = 4.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = "${bOpt.shortLabel} ✎",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = bAcc,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    repeat(3 - rowBtns.size) {
+                                        Box(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // 震动反馈与震感强度设置
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("触摸/滑过按钮震动", fontSize = 13.sp, color = p.textMain)
@@ -1050,7 +1091,7 @@ internal fun TouchpadSyncView(
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("按钮长按设置", fontSize = 12.sp, color = p.textSub)
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("SETTINGS" to "长按进设置", "REPEAT" to "长按连发", "NONE" to "关闭长按").forEach { (act, lbl) ->
+                            listOf("NONE" to "关闭(松手选)", "SETTINGS" to "长按进设置", "REPEAT" to "长按连发").forEach { (act, lbl) ->
                                 val sel = btnLongPressAction == act
                                 Box(
                                     modifier = Modifier
@@ -1060,7 +1101,7 @@ internal fun TouchpadSyncView(
                                         .border(1.dp, if (sel) p.green else p.border, RoundedCornerShape(8.dp))
                                         .clickable {
                                             btnLongPressAction = act
-                                            prefs.edit().putString("pad_btn_lp_action", act).apply()
+                                            prefs.edit().putString("pad_btn_lp_action_v2", act).apply()
                                         }
                                         .padding(vertical = 7.dp),
                                     contentAlignment = Alignment.Center
@@ -1111,6 +1152,21 @@ internal fun TouchpadSyncView(
                             onCheckedChange = { on ->
                                 naturalScroll = on
                                 prefs.edit().putBoolean("natural_scroll", on).apply()
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = p.onAccent, checkedTrackColor = p.cyan)
+                        )
+                    }
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("滚动自动置顶激活光标下窗口", fontSize = 13.sp, color = p.textMain)
+                            Text("鼠标指到后台窗口时，滑一下立刻置顶启用", fontSize = 11.sp, color = p.textSub)
+                        }
+                        Switch(
+                            checked = autoFocusOnScroll,
+                            onCheckedChange = { on ->
+                                autoFocusOnScroll = on
+                                prefs.edit().putBoolean("pad_auto_focus_scroll", on).apply()
                             },
                             colors = SwitchDefaults.colors(checkedThumbColor = p.onAccent, checkedTrackColor = p.cyan)
                         )
