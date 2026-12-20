@@ -8,6 +8,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -489,7 +490,7 @@ namespace PocketHubInput
             return false;
         }
 
-        private static bool IsFocusedEditableControl()
+        public static bool IsFocusedEditableControl()
         {
             try
             {
@@ -562,6 +563,30 @@ namespace PocketHubInput
             return title;
         }
 
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        public static void SetWindowTopMost(IntPtr hWnd, bool topMost)
+        {
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return;
+            try
+            {
+                SetWindowPos(hWnd, topMost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            catch { }
+        }
+
+        public static bool IsCtrlWinPressed()
+        {
+            return (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0 && (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0;
+        }
+
         public static bool FocusWindow(IntPtr targetHwnd)
         {
             if (targetHwnd == IntPtr.Zero || !IsWindow(targetHwnd)) return false;
@@ -605,7 +630,11 @@ namespace PocketHubInput
             INPUT inp = new INPUT();
             inp.type = INPUT_KEYBOARD;
             inp.u.ki.wVk = vk;
-            inp.u.ki.wScan = (ushort)MapVirtualKey(vk, 0);
+            ushort scan = (ushort)MapVirtualKey(vk, 0);
+            if (vk == VK_LCONTROL) scan = 0x1D;
+            else if (vk == VK_LWIN) scan = 0x5B;
+            else if (vk == VK_RMENU) scan = 0x38;
+            inp.u.ki.wScan = scan;
             uint flags = keyUp ? KEYEVENTF_KEYUP : 0;
             if (IsExtendedKey(vk)) flags |= KEYEVENTF_EXTENDEDKEY;
             inp.u.ki.dwFlags = flags;
@@ -939,7 +968,7 @@ namespace PocketHubInput
     {
         private const uint CALLBACK_NULL = 0x00000000;
         private const uint WHDR_DONE = 0x00000001;
-        private const int SLOT_COUNT = 48;
+        private const int SLOT_COUNT = 128;
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct WAVEOUTCAPS
@@ -1019,7 +1048,7 @@ namespace PocketHubInput
         private bool disposed = false;
         private readonly int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
         private int openSampleRate = 16000;
-        private byte[] preRollRing = new byte[32000];
+        private byte[] preRollRing = new byte[160000];
         private int preRollWritePos = 0;
         private int preRollFilled = 0;
 
@@ -1090,7 +1119,7 @@ namespace PocketHubInput
                 hWaveOut = handle;
                 disposed = false;
                 openSampleRate = sampleRate;
-                int ringBytes = sampleRate * 2; // exact 1.00 second of 16-bit mono PCM
+                int ringBytes = sampleRate * 2 * 5; // 5.00 seconds max 16-bit mono PCM
                 if (ringBytes < 16000) ringBytes = 16000;
                 preRollRing = new byte[ringBytes];
                 preRollWritePos = 0;
@@ -1203,13 +1232,16 @@ namespace PocketHubInput
             }
         }
 
-        public int FlushPreRoll()
+        public int FlushPreRoll(int seconds)
         {
+            if (seconds <= 0) return 0;
+            if (seconds > 5) seconds = 5;
             lock (waveLock)
             {
                 if (hWaveOut == IntPtr.Zero || preRollRing == null || preRollFilled <= 0) return 0;
                 int cap = preRollRing.Length;
-                int total = preRollFilled;
+                int wantBytes = openSampleRate * 2 * seconds;
+                int total = Math.Min(preRollFilled, wantBytes);
                 byte[] snap = new byte[total];
                 int start = (preRollWritePos - total + cap) % cap;
                 int firstPart = Math.Min(total, cap - start);
@@ -1388,8 +1420,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 41;
-        private const string CURRENT_VERSION_NAME = "1.9.14";
+        private const int CURRENT_VERSION_CODE = 42;
+        private const string CURRENT_VERSION_NAME = "1.9.15";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -1414,6 +1446,22 @@ namespace PocketHubInput
         private ComboBox cmbVoiceHotkey;
         private CheckBox chkKeepMicHot;
         private volatile bool keepMicHot = true;
+        private Label lblPreRoll;
+        private ComboBox cmbPreRoll;
+        private volatile int preRollSeconds = 1;
+        private CheckBox chkBgNoSteal;
+        private volatile bool bgInputNoSteal = true;
+        private Button btnAdminElevate;
+        private IntPtr pinnedViewHwnd = IntPtr.Zero;
+        private static readonly string[] PREROLL_LABELS = new string[]
+        {
+            "关闭补录 (0秒)",
+            "补录前 1 秒 (推荐)",
+            "补录前 2 秒",
+            "补录前 3 秒",
+            "补录前 4 秒",
+            "补录前 5 秒"
+        };
         private volatile bool installingVbCable = false;
         private volatile bool phoneTriggeredImeHotkey = false;
         private volatile VirtualMicPlayer activeMicPlayer = null;
@@ -1640,7 +1688,7 @@ namespace PocketHubInput
         private void InitUi()
         {
             this.Text = "极客中枢 · 电脑同步输入 v" + CURRENT_VERSION_NAME;
-            this.Size = new Size(392, 388);
+            this.Size = new Size(392, 476);
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
             this.MaximizeBox = false;
             this.StartPosition = FormStartPosition.CenterScreen;
@@ -1793,9 +1841,95 @@ namespace PocketHubInput
             };
             this.Controls.Add(chkKeepMicHot);
 
+            lblPreRoll = new Label();
+            lblPreRoll.Text = "语音预录补发:";
+            lblPreRoll.Location = new Point(14, 248);
+            lblPreRoll.Size = new Size(92, 22);
+            lblPreRoll.ForeColor = Color.FromArgb(148, 163, 184);
+            this.Controls.Add(lblPreRoll);
+
+            cmbPreRoll = new ComboBox();
+            cmbPreRoll.DropDownStyle = ComboBoxStyle.DropDownList;
+            cmbPreRoll.Location = new Point(108, 244);
+            cmbPreRoll.Size = new Size(254, 24);
+            cmbPreRoll.BackColor = Color.FromArgb(30, 41, 59);
+            cmbPreRoll.ForeColor = Color.FromArgb(241, 245, 249);
+            cmbPreRoll.FlatStyle = FlatStyle.Flat;
+            for (int i = 0; i < PREROLL_LABELS.Length; i++)
+            {
+                cmbPreRoll.Items.Add(PREROLL_LABELS[i]);
+            }
+            preRollSeconds = LoadPreRollSec();
+            if (preRollSeconds < 0 || preRollSeconds > 5) preRollSeconds = 1;
+            cmbPreRoll.SelectedIndex = preRollSeconds;
+            cmbPreRoll.SelectedIndexChanged += delegate
+            {
+                int idx = cmbPreRoll.SelectedIndex;
+                if (idx >= 0 && idx <= 5)
+                {
+                    preRollSeconds = idx;
+                    SavePreRollSec(idx);
+                    AppendPreview("[语音预录补发已调整 -> " + PREROLL_LABELS[idx] + "]\r\n");
+                }
+            };
+            this.Controls.Add(cmbPreRoll);
+
+            bgInputNoSteal = LoadBgNoSteal();
+            chkBgNoSteal = new CheckBox();
+            chkBgNoSteal.Text = "后窗静默输入（看别的窗口时不抢前窗）";
+            chkBgNoSteal.Location = new Point(14, 274);
+            chkBgNoSteal.Size = new Size(350, 24);
+            chkBgNoSteal.Checked = bgInputNoSteal;
+            chkBgNoSteal.ForeColor = Color.FromArgb(96, 165, 250);
+            chkBgNoSteal.CheckedChanged += delegate
+            {
+                bgInputNoSteal = chkBgNoSteal.Checked;
+                SaveBgNoSteal(bgInputNoSteal);
+                if (!bgInputNoSteal) UnpinViewWindow();
+                AppendPreview(bgInputNoSteal ? "[已开启后窗静默输入：看别的窗口时锁定窗绝不抢前窗]\r\n" : "[已关闭后窗静默输入：输入时恢复切到前台]\r\n");
+            };
+            this.Controls.Add(chkBgNoSteal);
+
+            bool isAdmin = IsRunningAsAdmin();
+            btnAdminElevate = new Button();
+            btnAdminElevate.Text = isAdmin ? "✓ 已获管理员权限（豆包 Ctrl+Win 热键畅通）" : "⚠ 点击以管理员运行（解决手机触发豆包无反应）";
+            btnAdminElevate.Location = new Point(14, 302);
+            btnAdminElevate.Size = new Size(348, 28);
+            btnAdminElevate.FlatStyle = FlatStyle.Flat;
+            btnAdminElevate.BackColor = isAdmin ? Color.FromArgb(20, 83, 45) : Color.FromArgb(180, 83, 9);
+            btnAdminElevate.ForeColor = Color.White;
+            btnAdminElevate.FlatAppearance.BorderSize = 0;
+            btnAdminElevate.Click += delegate
+            {
+                if (IsRunningAsAdmin())
+                {
+                    AppendPreview("[当前已是管理员权限，直接测试发送 Ctrl+Win...]\r\n");
+                    Thread t = new Thread(new ThreadStart(delegate
+                    {
+                        try
+                        {
+                            lock (win32InputLock)
+                            {
+                                EnsureLockedFocusBeforeTyping();
+                                Thread.Sleep(40);
+                                Win32Input.SendVoiceCombo(new ushort[] { 0xA2 }, 0x5B);
+                            }
+                        }
+                        catch { }
+                    }));
+                    t.IsBackground = true;
+                    t.Start();
+                }
+                else
+                {
+                    RestartAsAdmin();
+                }
+            };
+            this.Controls.Add(btnAdminElevate);
+
             txtPreview = new TextBox();
-            txtPreview.Location = new Point(14, 248);
-            txtPreview.Size = new Size(348, 88);
+            txtPreview.Location = new Point(14, 336);
+            txtPreview.Size = new Size(348, 92);
             txtPreview.Multiline = true;
             txtPreview.ReadOnly = true;
             txtPreview.ScrollBars = ScrollBars.Vertical;
@@ -1839,6 +1973,7 @@ namespace PocketHubInput
                 trayIcon.ShowBalloonTip(1500, "极客中枢已最小化到托盘", "后台持续保持连接，双击托盘图标可重新打开。", ToolTipIcon.Info);
                 return;
             }
+            UnpinViewWindow();
             appRunning = false;
             CloseActiveTcp();
             if (trayIcon != null)
@@ -1893,6 +2028,7 @@ namespace PocketHubInput
 
         private void ClearLockTarget()
         {
+            UnpinViewWindow();
             lock (lockTargetSync)
             {
                 lockedHwnd = IntPtr.Zero;
@@ -2130,6 +2266,12 @@ namespace PocketHubInput
             }
             if (target != IntPtr.Zero && Win32Input.IsWindow(target))
             {
+                IntPtr fgNow = Win32Input.GetForegroundWindow();
+                if (bgInputNoSteal && fgNow != IntPtr.Zero && fgNow != selfHwnd && fgNow != target)
+                {
+                    // Keep the window user is currently reading visually on top while lockedHwnd receives input behind it!
+                    PinViewWindowAboveLocked(fgNow);
+                }
                 Win32Input.FocusWindow(target);
             }
         }
@@ -2233,6 +2375,134 @@ namespace PocketHubInput
                 }
             }
             catch { }
+        }
+
+        private static bool IsRunningAsAdmin()
+        {
+            try
+            {
+                WindowsIdentity id = WindowsIdentity.GetCurrent();
+                WindowsPrincipal p = new WindowsPrincipal(id);
+                return p.IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        private void RestartAsAdmin()
+        {
+            try
+            {
+                UnpinViewWindow();
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = Application.ExecutablePath;
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+                Process.Start(psi);
+                forceExit = true;
+                appRunning = false;
+                CloseActiveTcp();
+                Application.Exit();
+            }
+            catch (Exception ex)
+            {
+                AppendPreview("[管理员提权取消或失败: " + ex.Message + "]\r\n");
+            }
+        }
+
+        private int LoadPreRollSec()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(APP_REG_PATH, false))
+                {
+                    if (key != null)
+                    {
+                        object v = key.GetValue("PreRollSec");
+                        if (v != null)
+                        {
+                            int n;
+                            if (int.TryParse(v.ToString(), out n) && n >= 0 && n <= 5) return n;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return 1;
+        }
+
+        private void SavePreRollSec(int sec)
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(APP_REG_PATH))
+                {
+                    if (key != null) key.SetValue("PreRollSec", sec, RegistryValueKind.DWord);
+                }
+            }
+            catch { }
+        }
+
+        private bool LoadBgNoSteal()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(APP_REG_PATH, false))
+                {
+                    if (key != null)
+                    {
+                        object v = key.GetValue("BgInputNoSteal");
+                        if (v != null) return Convert.ToInt32(v) != 0;
+                    }
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        private void SaveBgNoSteal(bool enabled)
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(APP_REG_PATH))
+                {
+                    if (key != null) key.SetValue("BgInputNoSteal", enabled ? 1 : 0, RegistryValueKind.DWord);
+                }
+            }
+            catch { }
+        }
+
+        private void UnpinViewWindow()
+        {
+            IntPtr oldPin;
+            lock (lockTargetSync)
+            {
+                oldPin = pinnedViewHwnd;
+                pinnedViewHwnd = IntPtr.Zero;
+            }
+            if (oldPin != IntPtr.Zero && Win32Input.IsWindow(oldPin))
+            {
+                Win32Input.SetWindowTopMost(oldPin, false);
+            }
+        }
+
+        private void PinViewWindowAboveLocked(IntPtr viewHwnd)
+        {
+            if (viewHwnd == IntPtr.Zero || viewHwnd == selfHwnd || !Win32Input.IsWindow(viewHwnd)) return;
+            IntPtr oldPin = IntPtr.Zero;
+            lock (lockTargetSync)
+            {
+                if (viewHwnd == lockedHwnd) return;
+                if (pinnedViewHwnd != viewHwnd)
+                {
+                    oldPin = pinnedViewHwnd;
+                    pinnedViewHwnd = viewHwnd;
+                }
+            }
+            if (oldPin != IntPtr.Zero && oldPin != viewHwnd && Win32Input.IsWindow(oldPin))
+            {
+                Win32Input.SetWindowTopMost(oldPin, false);
+            }
+            Win32Input.SetWindowTopMost(viewHwnd, true);
         }
 
         private bool LoadKeepMicHot()
@@ -2351,29 +2621,79 @@ namespace PocketHubInput
         private void InputBarClickMonitorWorker()
         {
             bool wasDown = false;
+            bool wasCtrlWin = false;
+            long lastPhysPreRollMs = 0;
             while (appRunning)
             {
                 try
                 {
+                    // 1. Monitor physical PC Ctrl+Win press so physical hotkey ALSO flushes 1~5s pre-roll!
+                    bool ctrlWinNow = Win32Input.IsCtrlWinPressed();
+                    if (ctrlWinNow && !wasCtrlWin)
+                    {
+                        long nowTick = Environment.TickCount & 0x7FFFFFFF;
+                        if (Math.Abs(nowTick - lastPhysPreRollMs) > 600)
+                        {
+                            lastPhysPreRollMs = nowTick;
+                            int secSnap = preRollSeconds;
+                            if (secSnap > 0)
+                            {
+                                Thread pt = new Thread(new ThreadStart(delegate
+                                {
+                                    try
+                                    {
+                                        Thread.Sleep(110);
+                                        VirtualMicPlayer p = activeMicPlayer;
+                                        int preMs = (p != null) ? p.FlushPreRoll(secSnap) : 0;
+                                        if (preMs > 0) AppendPreview("[检测到物理 Ctrl+Win · 已自动补录前 " + preMs + "ms 音频]\r\n");
+                                    }
+                                    catch { }
+                                }));
+                                pt.IsBackground = true;
+                                pt.Start();
+                            }
+                        }
+                    }
+                    wasCtrlWin = ctrlWinNow;
+
+                    // 2. Monitor mouse click to switch lock ONLY when clicking a real blinking cursor / editable box
                     bool down = Win32Input.IsLeftMouseDown();
                     if (down && !wasDown && lockInputEnabled)
                     {
                         bool ibeamAtClick = Win32Input.IsIBeamCursor();
-                        Thread.Sleep(70);
+                        // Wait briefly for click release / focus settle (max 180ms)
+                        for (int w = 0; w < 6 && Win32Input.IsLeftMouseDown(); w++) Thread.Sleep(25);
+                        Thread.Sleep(85);
                         IntPtr fg = Win32Input.GetForegroundWindow();
                         if (fg != IntPtr.Zero && fg != selfHwnd)
                         {
                             bool hasCaret = Win32Input.WindowHasCaret(fg);
-                            if (ibeamAtClick || hasCaret)
+                            bool isEditable = hasCaret || Win32Input.IsFocusedEditableControl();
+                            if (ibeamAtClick || isEditable)
                             {
+                                UnpinViewWindow();
                                 SetLockTarget(fg);
+                            }
+                            else if (bgInputNoSteal)
+                            {
+                                IntPtr curLocked;
+                                lock (lockTargetSync) { curLocked = lockedHwnd; }
+                                if (curLocked != IntPtr.Zero && curLocked != fg && Win32Input.IsWindow(curLocked))
+                                {
+                                    // User brought another window forward just to view it -> keep it visually on top, return focus to locked window behind it!
+                                    PinViewWindowAboveLocked(fg);
+                                    lock (win32InputLock)
+                                    {
+                                        Win32Input.FocusWindow(curLocked);
+                                    }
+                                }
                             }
                         }
                     }
                     wasDown = down;
                 }
                 catch { }
-                Thread.Sleep(35);
+                Thread.Sleep(30);
             }
         }
 
@@ -2854,16 +3174,24 @@ namespace PocketHubInput
                                 {
                                     try
                                     {
+                                        int secSnap = preRollSeconds;
                                         lock (win32InputLock)
                                         {
+                                            IntPtr fgCheck = Win32Input.GetForegroundWindow();
+                                            if (lockInputEnabled && fgCheck != IntPtr.Zero && fgCheck != selfHwnd && (Win32Input.WindowHasCaret(fgCheck) || Win32Input.IsFocusedEditableControl()))
+                                            {
+                                                UnpinViewWindow();
+                                                SetLockTarget(fgCheck);
+                                            }
                                             EnsureLockedFocusBeforeTyping();
                                             Thread.Sleep(35);
                                             Win32Input.SendVoiceCombo(new ushort[] { 0xA2 }, 0x5B);
                                         }
-                                        Thread.Sleep(100);
+                                        Thread.Sleep(105);
                                         VirtualMicPlayer p = activeMicPlayer;
-                                        int preMs = (p != null) ? p.FlushPreRoll() : 0;
-                                        AppendPreview("[语音开始 Ctrl+Win · 已自动补录前 " + preMs + "ms 音频]\r\n");
+                                        int preMs = (p != null && secSnap > 0) ? p.FlushPreRoll(secSnap) : 0;
+                                        string admNote = IsRunningAsAdmin() ? "" : " (未提权如豆包无响应请点上方管理员按钮)";
+                                        AppendPreview("[语音开始 Ctrl+Win · 补录前 " + preMs + "ms" + admNote + "]\r\n");
                                     }
                                     catch { }
                                 }));
@@ -2876,8 +3204,9 @@ namespace PocketHubInput
                                 {
                                     try
                                     {
-                                        // Wait ~950ms so the buffered 1s tail finishes feeding into IME before stopping
-                                        Thread.Sleep(950);
+                                        int secSnap = preRollSeconds;
+                                        int waitTail = (secSnap <= 0) ? 120 : Math.Min(1800, secSnap * 850);
+                                        Thread.Sleep(waitTail);
                                         lock (win32InputLock)
                                         {
                                             Win32Input.SendVoiceCombo(new ushort[] { 0xA2 }, 0x5B);
