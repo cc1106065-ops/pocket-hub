@@ -107,7 +107,7 @@ jobs:
       - name: Compile PocketHubInput.exe (.NET 4.x Native WinForms)
         shell: cmd
         run: |
-          C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ /utf8output /lib:C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:WindowsBase.dll /r:UIAutomationClient.dll /r:UIAutomationTypes.dll /out:PocketHubInput.exe pc-input\PocketHubInput.cs
+          C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ /utf8output /lib:C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:WindowsBase.dll /r:UIAutomationClient.dll /r:UIAutomationTypes.dll /r:System.Speech.dll /out:PocketHubInput.exe pc-input\PocketHubInput.cs
           dir PocketHubInput.exe
 
       - name: Download version.json Artifact

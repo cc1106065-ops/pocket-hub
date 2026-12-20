@@ -842,8 +842,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 31;
-        private const string CURRENT_VERSION_NAME = "1.9.4";
+        private const int CURRENT_VERSION_CODE = 32;
+        private const string CURRENT_VERSION_NAME = "1.9.5";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -1373,7 +1373,7 @@ namespace PocketHubInput
         private void PcStatsAndClipMonitorWorker()
         {
             uint lastClipSeq = 0;
-            JavaScriptSerializer json = new JavaScriptSerializer();
+            JavaScriptSerializer json = new JavaScriptSerializer(); json.MaxJsonLength = 8 * 1024 * 1024;
             while (appRunning)
             {
                 try
@@ -2013,6 +2013,15 @@ namespace PocketHubInput
                                 Win32Input.ApplyDiff(0, txt);
                             }
                             AppendPreview(txt);
+                        }
+                    }
+                    else if (type == "voice_wav")
+                    {
+                        if (syncPaused) continue;
+                        string b64 = obj.ContainsKey("b64") ? Convert.ToString(obj["b64"]) : "";
+                        if (!string.IsNullOrEmpty(b64))
+                        {
+                            RecognizePhoneVoiceWavAsync(session, b64);
                         }
                     }
                     else if (type == "diff")
@@ -2793,6 +2802,85 @@ namespace PocketHubInput
                 catch
                 {
                     if (manual) SafeUi(delegate { MessageBox.Show("检查更新失败，请检查网络连接。", "检查更新"); });
+                }
+            }));
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void RecognizePhoneVoiceWavAsync(PhoneSession session, string b64Wav)
+        {
+            Thread t = new Thread(new ThreadStart(delegate
+            {
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                try
+                {
+                    byte[] wavBytes = Convert.FromBase64String(b64Wav);
+                    if (wavBytes == null || wavBytes.Length < 100)
+                    {
+                        if (session != null) session.TrySendLine("{\"type\":\"voice_result\",\"ok\":false,\"text\":\"录音过短\"}");
+                        return;
+                    }
+                    System.Speech.Recognition.RecognizerInfo chosen = null;
+                    foreach (System.Speech.Recognition.RecognizerInfo ri in System.Speech.Recognition.SpeechRecognitionEngine.InstalledRecognizers())
+                    {
+                        if (ri.Culture != null && ri.Culture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase))
+                        {
+                            chosen = ri;
+                            break;
+                        }
+                        if (chosen == null) chosen = ri;
+                    }
+                    if (chosen == null)
+                    {
+                        AppendPreview("[语音识别失败: Windows 未安装中文语音识别包，请在 系统设置->时间和语言->语音 安装]\r\n");
+                        if (session != null) session.TrySendLine("{\"type\":\"voice_result\",\"ok\":false,\"text\":\"电脑未装Windows语音包\"}");
+                        return;
+                    }
+                    StringBuilder sb = new StringBuilder();
+                    using (MemoryStream ms = new MemoryStream(wavBytes))
+                    using (System.Speech.Recognition.SpeechRecognitionEngine engine = new System.Speech.Recognition.SpeechRecognitionEngine(chosen))
+                    {
+                        engine.LoadGrammar(new System.Speech.Recognition.DictationGrammar());
+                        engine.SetInputToWaveStream(ms);
+                        engine.BabbleTimeout = TimeSpan.FromSeconds(3);
+                        engine.InitialSilenceTimeout = TimeSpan.FromSeconds(3);
+                        engine.EndSilenceTimeout = TimeSpan.FromMilliseconds(500);
+                        while (true)
+                        {
+                            System.Speech.Recognition.RecognitionResult res = engine.Recognize();
+                            if (res == null) break;
+                            if (!string.IsNullOrEmpty(res.Text))
+                            {
+                                sb.Append(res.Text);
+                            }
+                        }
+                    }
+                    string text = sb.ToString().Trim();
+                    if (!string.IsNullOrEmpty(text))
+                    {
+                        lock (win32InputLock)
+                        {
+                            EnsureLockedFocusBeforeTyping();
+                            Win32Input.ApplyDiff(0, text);
+                        }
+                        AppendPreview("[语音上屏] " + text + "\r\n");
+                        Dictionary<string, object> reply = new Dictionary<string, object>();
+                        reply["type"] = "voice_result";
+                        reply["ok"] = true;
+                        reply["text"] = text;
+                        if (session != null) session.TrySendLine(js.Serialize(reply));
+                    }
+                    else
+                    {
+                        AppendPreview("[语音未识别到清晰文字，请凑近老手机麦克风再说一遍]\r\n");
+                        if (session != null) session.TrySendLine("{\"type\":\"voice_result\",\"ok\":false,\"text\":\"未听清，请凑近再说\"}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppendPreview("[语音识别异常: " + ex.Message + "]\r\n");
+                    if (session != null) session.TrySendLine("{\"type\":\"voice_result\",\"ok\":false,\"text\":\"电脑语音引擎异常\"}");
                 }
             }));
             t.IsBackground = true;
