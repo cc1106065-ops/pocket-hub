@@ -558,6 +558,25 @@ namespace PocketHubInput
             return gti.hwndCaret != IntPtr.Zero;
         }
 
+        public static bool IsIgnoredLockWindow(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return true;
+            try
+            {
+                StringBuilder cls = new StringBuilder(128);
+                GetClassName(hWnd, cls, cls.Capacity);
+                string c = cls.ToString();
+                if (c == "OimeDirectUIWindow" || c == "OimeVoiceWaveWindow" || c == "DoubaoImeVoiceCopiedTip" ||
+                    c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd" || c == "Progman" || c == "WorkerW" ||
+                    c.StartsWith("HwndWrapper[DoubaoImeAssist", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         public static string GetWindowTitleShort(IntPtr hWnd)
         {
             if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return "";
@@ -1059,7 +1078,7 @@ namespace PocketHubInput
     {
         private const uint CALLBACK_NULL = 0x00000000;
         private const uint WHDR_DONE = 0x00000001;
-        private const int SLOT_COUNT = 128;
+        private const int SLOT_COUNT = 256;
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct WAVEOUTCAPS
@@ -1139,7 +1158,7 @@ namespace PocketHubInput
         private bool disposed = false;
         private readonly int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
         private int openSampleRate = 16000;
-        private byte[] preRollRing = new byte[160000];
+        private byte[] preRollRing = new byte[192000];
         private int preRollWritePos = 0;
         private int preRollFilled = 0;
 
@@ -1210,7 +1229,7 @@ namespace PocketHubInput
                 hWaveOut = handle;
                 disposed = false;
                 openSampleRate = sampleRate;
-                int ringBytes = sampleRate * 2 * 5; // 5.00 seconds max 16-bit mono PCM
+                int ringBytes = sampleRate * 2 * 6; // 6.00 seconds max 16-bit mono PCM
                 if (ringBytes < 16000) ringBytes = 16000;
                 preRollRing = new byte[ringBytes];
                 preRollWritePos = 0;
@@ -1331,7 +1350,7 @@ namespace PocketHubInput
             {
                 if (hWaveOut == IntPtr.Zero || preRollRing == null || preRollFilled <= 0) return 0;
                 int cap = preRollRing.Length;
-                int wantBytes = openSampleRate * 2 * seconds;
+                int wantBytes = openSampleRate * 2 * seconds + (openSampleRate * 9 / 10); // requested sec + 450ms wakeup window
                 int total = Math.Min(preRollFilled, wantBytes);
                 byte[] snap = new byte[total];
                 int start = (preRollWritePos - total + cap) % cap;
@@ -1340,6 +1359,46 @@ namespace PocketHubInput
                 if (total > firstPart)
                 {
                     Buffer.BlockCopy(preRollRing, 0, snap, firstPart, total - firstPart);
+                }
+
+                // Smart leading-silence trimmer: skip dead silence at the start of the 1~5s buffer
+                // so Doubao immediately hears speech instead of waiting through seconds of silence!
+                int frameBytes = Math.Max(320, (openSampleRate * 2) / 25); // 40ms frame
+                if ((frameBytes & 1) != 0) frameBytes++;
+                int firstSpeechPos = -1;
+                for (int off = 0; off + frameBytes <= total; off += frameBytes)
+                {
+                    double sumSq = 0.0;
+                    int samples = frameBytes / 2;
+                    for (int sIdx = 0; sIdx < samples; sIdx++)
+                    {
+                        short sv = (short)((snap[off + sIdx * 2] & 0xFF) | (snap[off + sIdx * 2 + 1] << 8));
+                        sumSq += (double)sv * (double)sv;
+                    }
+                    double rms = Math.Sqrt(sumSq / samples);
+                    if (rms >= 320.0)
+                    {
+                        firstSpeechPos = off;
+                        break;
+                    }
+                }
+                if (firstSpeechPos < 0)
+                {
+                    // Entire pre-roll buffer was silent -> skip flushing to keep 0ms live latency!
+                    return 0;
+                }
+                // Keep 160ms natural lead-in padding before first speech frame
+                int padBytes = frameBytes * 4;
+                int trimOffset = Math.Max(0, firstSpeechPos - padBytes);
+                if ((trimOffset & 1) != 0) trimOffset--;
+                int playTotal = total - trimOffset;
+                if (playTotal <= 0) return 0;
+                if (trimOffset > 0)
+                {
+                    byte[] trimmed = new byte[playTotal];
+                    Buffer.BlockCopy(snap, trimOffset, trimmed, 0, playTotal);
+                    snap = trimmed;
+                    total = playTotal;
                 }
 
                 try { waveOutReset(hWaveOut); } catch { }
@@ -1356,7 +1415,7 @@ namespace PocketHubInput
                 int pos = 0;
                 while (pos < total)
                 {
-                    int len = Math.Min(4096, total - pos);
+                    int len = Math.Min(8192, total - pos);
                     byte[] chunk = new byte[len];
                     Buffer.BlockCopy(snap, pos, chunk, 0, len);
                     WritePcmRawLocked(chunk, len);
@@ -1465,37 +1524,40 @@ namespace PocketHubInput
 
         public void Close()
         {
-            IntPtr h = hWaveOut;
-            hWaveOut = IntPtr.Zero;
-            if (h != IntPtr.Zero)
+            lock (waveLock)
             {
-                try { waveOutReset(h); } catch { }
-            }
-            for (int i = 0; i < SLOT_COUNT; i++)
-            {
-                WaveSlot s = slots[i];
-                if (s != null)
+                IntPtr h = hWaveOut;
+                hWaveOut = IntPtr.Zero;
+                if (h != IntPtr.Zero)
                 {
-                    if (h != IntPtr.Zero && s.InUse && s.HdrPtr != IntPtr.Zero)
-                    {
-                        try { waveOutUnprepareHeader(h, s.HdrPtr, (uint)hdrSize); } catch { }
-                    }
-                    s.InUse = false;
-                    if (s.HdrPtr != IntPtr.Zero)
-                    {
-                        try { Marshal.FreeHGlobal(s.HdrPtr); } catch { }
-                        s.HdrPtr = IntPtr.Zero;
-                    }
-                    if (s.BufHandle.IsAllocated)
-                    {
-                        try { s.BufHandle.Free(); } catch { }
-                    }
-                    slots[i] = null;
+                    try { waveOutReset(h); } catch { }
                 }
-            }
-            if (h != IntPtr.Zero)
-            {
-                try { waveOutClose(h); } catch { }
+                for (int i = 0; i < SLOT_COUNT; i++)
+                {
+                    WaveSlot s = slots[i];
+                    if (s != null)
+                    {
+                        if (h != IntPtr.Zero && s.InUse && s.HdrPtr != IntPtr.Zero)
+                        {
+                            try { waveOutUnprepareHeader(h, s.HdrPtr, (uint)hdrSize); } catch { }
+                        }
+                        s.InUse = false;
+                        if (s.HdrPtr != IntPtr.Zero)
+                        {
+                            try { Marshal.FreeHGlobal(s.HdrPtr); } catch { }
+                            s.HdrPtr = IntPtr.Zero;
+                        }
+                        if (s.BufHandle.IsAllocated)
+                        {
+                            try { s.BufHandle.Free(); } catch { }
+                        }
+                        slots[i] = null;
+                    }
+                }
+                if (h != IntPtr.Zero)
+                {
+                    try { waveOutClose(h); } catch { }
+                }
             }
         }
 
@@ -1511,8 +1573,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 43;
-        private const string CURRENT_VERSION_NAME = "1.9.16";
+        private const int CURRENT_VERSION_CODE = 45;
+        private const string CURRENT_VERSION_NAME = "1.9.18";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -1557,6 +1619,7 @@ namespace PocketHubInput
         private volatile bool phoneTriggeredImeHotkey = false;
         private volatile VirtualMicPlayer activeMicPlayer = null;
         private volatile bool voiceCtrlWinActive = false;
+        private volatile int lastFlushedPreRollMs = 0;
         private string voiceHotkeyMode = "doubao_ralt";
         private const string APP_REG_PATH = @"Software\PocketHubInput";
         private static readonly string[] VOICE_HOTKEY_KEYS = new string[]
@@ -2086,7 +2149,7 @@ namespace PocketHubInput
 
         private void SetLockTarget(IntPtr hWnd)
         {
-            if (hWnd == IntPtr.Zero || hWnd == selfHwnd || !Win32Input.IsWindow(hWnd)) return;
+            if (hWnd == IntPtr.Zero || hWnd == selfHwnd || !Win32Input.IsWindow(hWnd) || Win32Input.IsIgnoredLockWindow(hWnd)) return;
             string title = Win32Input.GetWindowTitleShort(hWnd);
             if (string.IsNullOrEmpty(title)) title = "目标窗口";
             bool changed = false;
@@ -2700,20 +2763,21 @@ namespace PocketHubInput
         private void InputBarClickMonitorWorker()
         {
             bool wasDown = false;
-            bool wasCtrlWin = false;
-            long lastPhysPreRollMs = 0;
+            bool wasDoubaoVis = false;
+            long lastAutoPreRollMs = 0;
             while (appRunning)
             {
                 try
                 {
-                    // 1. Monitor physical PC Ctrl+Win press so physical hotkey ALSO flushes 1~5s pre-roll!
-                    bool ctrlWinNow = Win32Input.IsCtrlWinPressed();
-                    if (ctrlWinNow && !wasCtrlWin)
+                    // 1. Exact edge detection on Doubao's OimeVoiceWaveWindow:
+                    //    Fires AFTER Doubao actually opens its voice bar + 380ms ASR/WASAPI settle!
+                    bool doubaoVisNow = Win32Input.IsDoubaoVoiceVisible();
+                    if (doubaoVisNow && !wasDoubaoVis)
                     {
                         long nowTick = Environment.TickCount & 0x7FFFFFFF;
-                        if (Math.Abs(nowTick - lastPhysPreRollMs) > 600)
+                        if (Math.Abs(nowTick - lastAutoPreRollMs) > 800)
                         {
-                            lastPhysPreRollMs = nowTick;
+                            lastAutoPreRollMs = nowTick;
                             int secSnap = preRollSeconds;
                             if (secSnap > 0)
                             {
@@ -2721,10 +2785,14 @@ namespace PocketHubInput
                                 {
                                     try
                                     {
-                                        Thread.Sleep(110);
+                                        Thread.Sleep(380);
+                                        if (!Win32Input.IsDoubaoVoiceVisible()) return;
                                         VirtualMicPlayer p = activeMicPlayer;
                                         int preMs = (p != null) ? p.FlushPreRoll(secSnap) : 0;
-                                        if (preMs > 0) AppendPreview("[检测到物理 Ctrl+Win · 已自动补录前 " + preMs + "ms 音频]\r\n");
+                                        lastFlushedPreRollMs = preMs;
+                                        if (preMs > 0) AppendPreview("[豆包录音已就绪 · 已智能去静音并补录前 " + preMs + "ms 语音]\r\n");
+                                        else AppendPreview("[豆包录音已就绪 · 前段无声，已保持 0 延迟实时收音]\r\n");
+                                        else AppendPreview("[提示：当前无预录音频，请确认已勾选“麦克风常驻热待机”且手机已连接]\r\n");
                                     }
                                     catch { }
                                 }));
@@ -2733,7 +2801,13 @@ namespace PocketHubInput
                             }
                         }
                     }
-                    wasCtrlWin = ctrlWinNow;
+                    else if (!doubaoVisNow && wasDoubaoVis)
+                    {
+                        VirtualMicPlayer p = activeMicPlayer;
+                        lastFlushedPreRollMs = 0;
+                        if (p != null) p.ResetWaveQueue();
+                    }
+                    wasDoubaoVis = doubaoVisNow;
 
                     // 2. Monitor mouse click to switch lock ONLY when clicking a real blinking cursor / editable box
                     bool down = Win32Input.IsLeftMouseDown();
@@ -3226,10 +3300,9 @@ namespace PocketHubInput
                         string upper = code.ToUpperInvariant();
                         if (upper == "VOICE_CTRL_WIN_START" || upper == "VOICE_CTRL_WIN_STOP" || upper == "VOICE_CTRL_WIN")
                         {
-                            bool isStart;
-                            if (upper == "VOICE_CTRL_WIN_START") isStart = true;
-                            else if (upper == "VOICE_CTRL_WIN_STOP") isStart = false;
-                            else isStart = !voiceCtrlWinActive;
+                            // Always sync against real Doubao wave window visibility to eliminate phone/PC desync!
+                            bool doubaoRunningNow = Win32Input.IsDoubaoVoiceVisible();
+                            bool isStart = !doubaoRunningNow;
                             voiceCtrlWinActive = isStart;
 
                             if (isStart)
@@ -3261,10 +3334,7 @@ namespace PocketHubInput
                                                 Win32Input.TriggerVoiceImeHotkey(voiceHotkeyMode, true);
                                             }
                                         }
-                                        Thread.Sleep(105);
-                                        VirtualMicPlayer p = activeMicPlayer;
-                                        int preMs = (p != null && secSnap > 0) ? p.FlushPreRoll(secSnap) : 0;
-                                        AppendPreview("[语音已直触开启 · 已补录前 " + preMs + "ms 音频]\r\n");
+                                        AppendPreview("[语音已直触开启 · 等待豆包就绪后自动补录前 " + secSnap + " 秒]\r\n");
                                     }
                                     catch { }
                                 }));
@@ -3277,8 +3347,8 @@ namespace PocketHubInput
                                 {
                                     try
                                     {
-                                        int secSnap = preRollSeconds;
-                                        int waitTail = (secSnap <= 0) ? 120 : Math.Min(1800, secSnap * 850);
+                                        int flushed = lastFlushedPreRollMs;
+                                        int waitTail = (flushed <= 0) ? 150 : Math.Min(1400, Math.Max(300, flushed));
                                         Thread.Sleep(waitTail);
                                         lock (win32InputLock)
                                         {
