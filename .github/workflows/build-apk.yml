@@ -31,6 +31,8 @@ jobs:
 
       - name: Prepare Release Assets & version.json
         run: |
+          APP_CODE=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
+          APP_NAME=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           REM_CODE=$(grep -E 'versionCode\s*=' remoteapp/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
           REM_NAME=$(grep -E 'versionName\s*=' remoteapp/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           CAM_CODE=$(grep -E 'versionCode\s*=' camapp/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
@@ -46,9 +48,9 @@ jobs:
           ls -lh RemoteControl.apk PocketHub.apk MonitorApp.apk DirectPrint.apk
           cat <<EOF > version.json
           {
-            "versionCode": 50,
-            "versionName": "极速远控 v${REM_NAME} (独立小包)",
-            "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RemoteControl.apk",
+            "versionCode": ${APP_CODE},
+            "versionName": "${APP_NAME}",
+            "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/PocketHub.apk",
             "remoteVersionCode": ${REM_CODE},
             "remoteVersionName": "${REM_NAME}",
             "remoteApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RemoteControl.apk",

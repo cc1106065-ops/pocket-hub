@@ -12,8 +12,8 @@ android {
         applicationId = "com.pockethub.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 41
-        versionName = "1.9.13"
+        versionCode = 42
+        versionName = "1.9.14"
 
         ndk {
             abiFilters += listOf("armeabi-v7a")
@@ -27,6 +27,8 @@ android {
             storePassword = "focusflow2026"
             keyAlias = "focusflow"
             keyPassword = "focusflow2026"
+            enableV1Signing = true
+            enableV2Signing = true
         }
     }
 
