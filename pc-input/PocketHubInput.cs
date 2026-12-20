@@ -633,24 +633,10 @@ namespace PocketHubInput
             catch { return false; }
         }
 
-        public static void SendEscapeKey()
-        {
-            try { SendSingleVk(VK_ESCAPE); } catch { }
-        }
-
-        public static bool TriggerDoubaoVoiceDirect(bool wantStart)
-        {
-            return TriggerDoubaoVoiceDirect(wantStart, false);
-        }
-
-        public static bool TriggerDoubaoVoiceDirect(bool wantStart, bool fastMode)
+        public static bool PostClickDoubaoMic(int holdMs)
         {
             try
             {
-                bool isVis = IsDoubaoVoiceVisible();
-                if (wantStart && isVis) return true;
-                if (!wantStart && !isVis) return true;
-
                 IntPtr bar = IntPtr.Zero;
                 RECT barRect = new RECT();
                 EnumWindows(delegate(IntPtr h, IntPtr l)
@@ -686,18 +672,46 @@ namespace PocketHubInput
                 int cy = bh / 2;
                 IntPtr lp = new IntPtr((cy << 16) | (dx & 0xFFFF));
                 PostMessage(bar, WM_LBUTTONDOWN, new IntPtr(1), lp);
-                Thread.Sleep(fastMode ? 15 : 40);
+                Thread.Sleep(holdMs < 15 ? 15 : holdMs);
                 PostMessage(bar, WM_LBUTTONUP, IntPtr.Zero, lp);
-
-                if (!wantStart && !fastMode)
-                {
-                    Thread.Sleep(110);
-                    if (IsDoubaoVoiceVisible())
-                    {
-                        SendSingleVk(VK_ESCAPE);
-                    }
-                }
                 return true;
+            }
+            catch { return false; }
+        }
+
+        public static bool TriggerDoubaoVoiceDirect(bool wantStart)
+        {
+            return TriggerDoubaoVoiceDirect(wantStart, false);
+        }
+
+        public static bool TriggerDoubaoVoiceDirect(bool wantStart, bool fastMode)
+        {
+            try
+            {
+                if (wantStart && IsDoubaoVoiceVisible()) return true;
+                if (!wantStart && !IsDoubaoVoiceVisible()) return true;
+
+                int maxAttempts = wantStart ? 3 : 2;
+                int holdMs = fastMode ? 25 : 35;
+                for (int attempt = 0; attempt < maxAttempts; attempt++)
+                {
+                    if (wantStart && IsDoubaoVoiceVisible()) return true;
+                    if (!wantStart && !IsDoubaoVoiceVisible()) return true;
+
+                    bool posted = PostClickDoubaoMic(holdMs);
+                    if (!posted) return false;
+
+                    int pollTicks = fastMode ? 12 : 16;
+                    for (int t = 0; t < pollTicks; t++)
+                    {
+                        Thread.Sleep(15);
+                        bool visNow = IsDoubaoVoiceVisible();
+                        if (wantStart && visNow) return true;
+                        if (!wantStart && !visNow) return true;
+                    }
+                    holdMs = 38;
+                }
+                return wantStart ? IsDoubaoVoiceVisible() : !IsDoubaoVoiceVisible();
             }
             catch { return false; }
         }
@@ -1583,8 +1597,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 49;
-        private const string CURRENT_VERSION_NAME = "1.9.22";
+        private const int CURRENT_VERSION_CODE = 50;
+        private const string CURRENT_VERSION_NAME = "1.9.23";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -1632,6 +1646,7 @@ namespace PocketHubInput
         private volatile int lastFlushedPreRollMs = 0;
         private IntPtr lastVoiceBoundHwnd = IntPtr.Zero;
         private volatile bool rebindingDoubaoVoice = false;
+        private volatile int lastDoubaoActiveTick = 0;
         private string voiceHotkeyMode = "doubao_ralt";
         private const string APP_REG_PATH = @"Software\PocketHubInput";
         private static readonly string[] VOICE_HOTKEY_KEYS = new string[]
@@ -2784,8 +2799,13 @@ namespace PocketHubInput
                     // 1. Exact edge detection on Doubao's OimeVoiceWaveWindow:
                     //    Fires AFTER Doubao actually opens its voice bar + 380ms ASR/WASAPI settle!
                     bool doubaoVisNow = Win32Input.IsDoubaoVoiceVisible();
+                    if (doubaoVisNow)
+                    {
+                        lastDoubaoActiveTick = Environment.TickCount & 0x7FFFFFFF;
+                    }
                     if (doubaoVisNow && !wasDoubaoVis)
                     {
+                        voiceCtrlWinActive = true;
                         IntPtr fgStart = Win32Input.GetForegroundWindow();
                         if (fgStart != IntPtr.Zero && fgStart != selfHwnd && !Win32Input.IsIgnoredLockWindow(fgStart))
                         {
@@ -2830,8 +2850,12 @@ namespace PocketHubInput
                     bool down = Win32Input.IsLeftMouseDown();
                     if (down && !wasDown)
                     {
+                        int clickTick = Environment.TickCount & 0x7FFFFFFF;
+                        int lastAct = lastDoubaoActiveTick;
+                        bool recentlyActive = (lastAct > 0) && (Math.Abs(clickTick - lastAct) <= 500);
+                        bool doubaoWasActiveBeforeClick = doubaoVisNow || wasDoubaoVis || recentlyActive;
                         bool ibeamAtClick = Win32Input.IsIBeamCursor();
-                        // Fast click-release & focus settle (~50ms)
+                        // Wait for click release & focus settle
                         for (int w = 0; w < 6 && Win32Input.IsLeftMouseDown(); w++) Thread.Sleep(15);
                         Thread.Sleep(35);
                         IntPtr fg = Win32Input.GetForegroundWindow();
@@ -2846,8 +2870,12 @@ namespace PocketHubInput
                                 {
                                     SetLockTarget(fg);
                                 }
-                                // Ultra-fast (~0.1s) seamless Doubao voice handoff across windows
-                                if (Win32Input.IsDoubaoVoiceVisible() && fg != lastVoiceBoundHwnd && !rebindingDoubaoVoice)
+                                // Bulletproof verified Doubao voice handoff across windows:
+                                // Works BOTH when Doubao stays open AND when Doubao auto-stops/shows "已复制" on window switch!
+                                bool shouldHandoff = (doubaoWasActiveBeforeClick || Win32Input.IsDoubaoVoiceVisible())
+                                        && (fg != lastVoiceBoundHwnd)
+                                        && !rebindingDoubaoVoice;
+                                if (shouldHandoff)
                                 {
                                     rebindingDoubaoVoice = true;
                                     lastVoiceBoundHwnd = fg;
@@ -2857,31 +2885,41 @@ namespace PocketHubInput
                                         try
                                         {
                                             int t0 = Environment.TickCount;
-                                            lock (win32InputLock)
+                                            // Phase 1: If old Doubao session is still open, stop it and WAIT until truly closed
+                                            if (Win32Input.IsDoubaoVoiceVisible())
                                             {
-                                                Win32Input.TriggerDoubaoVoiceDirect(false, true);
-                                            }
-                                            for (int waitIdx = 0; waitIdx < 12 && Win32Input.IsDoubaoVoiceVisible(); waitIdx++)
-                                            {
-                                                Thread.Sleep(10);
-                                                if (waitIdx == 6)
+                                                lock (win32InputLock)
                                                 {
-                                                    lock (win32InputLock) { Win32Input.SendEscapeKey(); }
+                                                    Win32Input.TriggerDoubaoVoiceDirect(false, true);
                                                 }
                                             }
-                                            Thread.Sleep(15);
-                                            lock (win32InputLock)
+                                            // Phase 2: Brief TSF cooldown settle + focus new target window
+                                            Thread.Sleep(35);
+                                            bool reopened = false;
+                                            for (int tryIdx = 0; tryIdx < 3 && !reopened; tryIdx++)
                                             {
-                                                if (Win32Input.IsWindow(targetWin))
+                                                if (!Win32Input.IsWindow(targetWin)) break;
+                                                lock (win32InputLock)
                                                 {
                                                     Win32Input.FocusWindow(targetWin);
-                                                    Thread.Sleep(15);
-                                                    Win32Input.TriggerDoubaoVoiceDirect(true, true);
+                                                    Thread.Sleep(25);
+                                                    reopened = Win32Input.TriggerDoubaoVoiceDirect(true, true);
                                                 }
+                                                if (!reopened)
+                                                {
+                                                    Thread.Sleep(55);
+                                                }
+                                            }
+                                            if (reopened)
+                                            {
+                                                voiceCtrlWinActive = true;
+                                                lastDoubaoActiveTick = Environment.TickCount & 0x7FFFFFFF;
                                             }
                                             int elapsedMs = Math.Max(0, Environment.TickCount - t0);
                                             string winName = Win32Input.GetWindowTitleShort(targetWin);
-                                            AppendPreview("[语音0.1s极速接力 (" + elapsedMs + "ms) -> 已重连豆包到: " + winName + "]\r\n");
+                                            AppendPreview(reopened
+                                                    ? ("[语音极速接力成功 (" + elapsedMs + "ms) -> 已自动重连豆包到: " + winName + "]\r\n")
+                                                    : ("[语音接力提示 -> 豆包未响应重连(" + elapsedMs + "ms): " + winName + "]\r\n"));
                                         }
                                         catch { }
                                         finally
@@ -3366,9 +3404,21 @@ namespace PocketHubInput
                         string upper = code.ToUpperInvariant();
                         if (upper == "VOICE_CTRL_WIN_START" || upper == "VOICE_CTRL_WIN_STOP" || upper == "VOICE_CTRL_WIN")
                         {
-                            // Always sync against real Doubao wave window visibility to eliminate phone/PC desync!
-                            bool doubaoRunningNow = Win32Input.IsDoubaoVoiceVisible();
-                            bool isStart = !doubaoRunningNow;
+                            // Respect explicit START / STOP from phone so START never stops and STOP never restarts!
+                            bool isStart;
+                            if (upper == "VOICE_CTRL_WIN_START")
+                            {
+                                isStart = true;
+                            }
+                            else if (upper == "VOICE_CTRL_WIN_STOP")
+                            {
+                                isStart = false;
+                                lastDoubaoActiveTick = 0;
+                            }
+                            else
+                            {
+                                isStart = !Win32Input.IsDoubaoVoiceVisible();
+                            }
                             voiceCtrlWinActive = isStart;
 
                             if (isStart)
@@ -3413,21 +3463,29 @@ namespace PocketHubInput
                                 {
                                     try
                                     {
-                                        int flushed = lastFlushedPreRollMs;
-                                        int waitTail = (flushed <= 0) ? 150 : Math.Min(1400, Math.Max(300, flushed));
-                                        Thread.Sleep(waitTail);
-                                        lock (win32InputLock)
+                                        lastDoubaoActiveTick = 0;
+                                        if (Win32Input.IsDoubaoVoiceVisible())
                                         {
-                                            bool directOk = Win32Input.TriggerDoubaoVoiceDirect(false);
-                                            if (!directOk)
+                                            int flushed = lastFlushedPreRollMs;
+                                            int waitTail = (flushed <= 0) ? 120 : Math.Min(1200, Math.Max(260, flushed));
+                                            Thread.Sleep(waitTail);
+                                            lock (win32InputLock)
                                             {
-                                                Win32Input.TriggerVoiceImeHotkey(voiceHotkeyMode, false);
+                                                if (Win32Input.IsDoubaoVoiceVisible())
+                                                {
+                                                    bool directOk = Win32Input.TriggerDoubaoVoiceDirect(false);
+                                                    if (!directOk && Win32Input.IsDoubaoVoiceVisible())
+                                                    {
+                                                        Win32Input.TriggerVoiceImeHotkey(voiceHotkeyMode, false);
+                                                    }
+                                                }
                                             }
                                         }
-                                        Thread.Sleep(60);
+                                        Thread.Sleep(40);
                                         VirtualMicPlayer p = activeMicPlayer;
                                         if (p != null) p.ResetWaveQueue();
-                                        AppendPreview("[语音已直触停止 · 尾音已播完并归零延迟]\r\n");
+                                        lastDoubaoActiveTick = 0;
+                                        AppendPreview("[语音已停止 · 不会误重启]\r\n");
                                     }
                                     catch { }
                                 }));
