@@ -356,7 +356,7 @@ namespace PocketHubInput
         public static extern uint timeEndPeriod(uint uPeriod);
 
         [DllImport("user32.dll")]
-        private static extern uint GetClipboardSequenceNumber();
+        public static extern uint GetClipboardSequenceNumber();
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
@@ -842,8 +842,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 29;
-        private const string CURRENT_VERSION_NAME = "1.9.2";
+        private const int CURRENT_VERSION_CODE = 30;
+        private const string CURRENT_VERSION_NAME = "1.9.3";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -1987,8 +1987,15 @@ namespace PocketHubInput
                         {
                             int phoneVer = obj.ContainsKey("verCode") ? Convert.ToInt32(obj["verCode"]) : 0;
                             int httpPort = obj.ContainsKey("httpPort") ? Convert.ToInt32(obj["httpPort"]) : 8765;
-                            CheckAndPushLegacyPhoneUpdateAsync(session.Ip, httpPort, phoneVer);
+                            CheckAndPushLegacyPhoneUpdateAsync(session, httpPort, phoneVer, true, false);
                         }
+                    }
+                    else if (type == "legacy_ota_check")
+                    {
+                        int phoneVer = obj.ContainsKey("verCode") ? Convert.ToInt32(obj["verCode"]) : 0;
+                        int httpPort = obj.ContainsKey("httpPort") ? Convert.ToInt32(obj["httpPort"]) : 8765;
+                        bool doPush = !obj.ContainsKey("push") || Convert.ToBoolean(obj["push"]);
+                        CheckAndPushLegacyPhoneUpdateAsync(session, httpPort, phoneVer, doPush, true);
                     }
                     else if (type == "ping")
                     {
@@ -2755,35 +2762,55 @@ namespace PocketHubInput
 
         private readonly HashSet<string> legacyOtaCheckedKeys = new HashSet<string>();
 
-        // 电脑端作为代理：帮 Android 2.3.5 老手机代查/代下 GitHub 最新包并走局域网 HTTP 推送安装
-        private void CheckAndPushLegacyPhoneUpdateAsync(string phoneIp, int httpPort, int phoneVerCode)
+        // 电脑端作为代理：帮 Android 2.3.5 老手机代查/代下 GitHub 最新包，回报版本状态并走局域网 HTTP 推送安装
+        private void CheckAndPushLegacyPhoneUpdateAsync(PhoneSession session, int httpPort, int phoneVerCode, bool autoPush, bool manualForce)
         {
-            if (string.IsNullOrEmpty(phoneIp) || phoneVerCode <= 0) return;
-            string dedupKey = phoneIp + "|" + phoneVerCode;
-            lock (legacyOtaCheckedKeys)
+            if (session == null || string.IsNullOrEmpty(session.Ip) || phoneVerCode <= 0) return;
+            string phoneIp = session.Ip;
+            if (!manualForce)
             {
-                if (!legacyOtaCheckedKeys.Add(dedupKey)) return;
+                string dedupKey = phoneIp + "|" + phoneVerCode;
+                lock (legacyOtaCheckedKeys)
+                {
+                    if (!legacyOtaCheckedKeys.Add(dedupKey)) return;
+                }
             }
             Thread t = new Thread(new ThreadStart(delegate
             {
                 try
                 {
-                    Thread.Sleep(2500);
+                    if (!manualForce) Thread.Sleep(1800);
                     ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls;
                     string body = DownloadStringWithFallback(LEGACY_VERSION_JSON_MIRROR, LEGACY_VERSION_JSON_MIRROR2);
                     if (string.IsNullOrEmpty(body))
                     {
                         body = DownloadStringWithFallback(LEGACY_VERSION_JSON_DIRECT, LEGACY_VERSION_JSON_MIRROR);
                     }
-                    if (string.IsNullOrEmpty(body)) return;
+                    if (string.IsNullOrEmpty(body))
+                    {
+                        if (manualForce) session.TrySendLine("{\"type\":\"legacy_ota_status\",\"ok\":false,\"hasUpdate\":false,\"msg\":\"暂时连不上更新服务器\"}");
+                        return;
+                    }
 
                     JavaScriptSerializer json = new JavaScriptSerializer();
                     Dictionary<string, object> obj = json.Deserialize<Dictionary<string, object>>(body);
                     if (obj == null || !obj.ContainsKey("versionCode")) return;
 
                     int remoteCode = Convert.ToInt32(obj["versionCode"]);
+                    string remoteName = obj.ContainsKey("versionName") ? Convert.ToString(obj["versionName"]) : ("v" + remoteCode);
                     string apkUrl = obj.ContainsKey("apkUrl") ? Convert.ToString(obj["apkUrl"]) : "";
-                    if (remoteCode <= phoneVerCode || string.IsNullOrEmpty(apkUrl)) return;
+                    bool hasUpd = (remoteCode > phoneVerCode && !string.IsNullOrEmpty(apkUrl));
+
+                    Dictionary<string, object> st = new Dictionary<string, object>();
+                    st["type"] = "legacy_ota_status";
+                    st["ok"] = true;
+                    st["hasUpdate"] = hasUpd;
+                    st["latestCode"] = remoteCode;
+                    st["latestName"] = remoteName;
+                    st["pushing"] = (hasUpd && autoPush);
+                    session.TrySendLine(json.Serialize(st));
+
+                    if (!hasUpd || !autoPush) return;
 
                     byte[] apkBytes = DownloadBytesWithFallback(
                         "https://gh-proxy.com/" + apkUrl,
@@ -2806,7 +2833,7 @@ namespace PocketHubInput
                     {
                         if (resp.StatusCode == HttpStatusCode.OK)
                         {
-                            AppendPreview("[已向老手机 " + phoneIp + " 推送自动更新 v" + remoteCode + "]\r\n");
+                            AppendPreview("[已向老手机 " + phoneIp + " 推送自动更新 v" + remoteName + "]\r\n");
                         }
                     }
                 }
