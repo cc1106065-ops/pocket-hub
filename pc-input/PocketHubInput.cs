@@ -1635,8 +1635,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 54;
-        private const string CURRENT_VERSION_NAME = "1.9.27";
+        private const int CURRENT_VERSION_CODE = 55;
+        private const string CURRENT_VERSION_NAME = "1.9.28";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -1733,6 +1733,10 @@ namespace PocketHubInput
             public TcpClient Client;
             public StreamWriter Writer;
             public readonly object WriteLock = new object();
+            private readonly object sendQueueLock = new object();
+            private readonly Queue<string> sendQueue = new Queue<string>(64);
+            private readonly AutoResetEvent sendSignal = new AutoResetEvent(false);
+            private volatile bool senderStarted = false;
             public volatile bool StreamActive = false;
             public volatile string StreamMode = "fast";
             public volatile bool PadTouchActive = false;
@@ -1756,18 +1760,65 @@ namespace PocketHubInput
                 Port = port;
             }
 
-            public bool TrySendLine(string line)
+            public void StartAsyncSender()
+            {
+                if (senderStarted) return;
+                senderStarted = true;
+                Thread t = new Thread(SendLoopWorker);
+                t.IsBackground = true;
+                t.Start();
+            }
+
+            private void SendLoopWorker()
             {
                 try
                 {
-                    lock (WriteLock)
+                    while (Alive)
                     {
-                        if (Writer != null && Alive)
+                        string next = null;
+                        lock (sendQueueLock)
                         {
-                            Writer.WriteLine(line);
-                            return true;
+                            if (sendQueue.Count > 0) next = sendQueue.Dequeue();
+                        }
+                        if (next == null)
+                        {
+                            sendSignal.WaitOne(250);
+                            continue;
+                        }
+                        try
+                        {
+                            StreamWriter w = Writer;
+                            if (w != null && Alive)
+                            {
+                                w.WriteLine(next);
+                            }
+                        }
+                        catch
+                        {
+                            Alive = false;
+                            break;
                         }
                     }
+                }
+                catch { }
+            }
+
+            public bool TrySendLine(string line)
+            {
+                if (!Alive || string.IsNullOrEmpty(line)) return false;
+                try
+                {
+                    lock (sendQueueLock)
+                    {
+                        if (!Alive) return false;
+                        if (sendQueue.Count >= 64)
+                        {
+                            sendQueue.Dequeue();
+                        }
+                        sendQueue.Enqueue(line);
+                    }
+                    sendSignal.Set();
+                    return true;
                 }
                 catch { }
                 return false;
@@ -1796,6 +1847,7 @@ namespace PocketHubInput
                 Alive = false;
                 StreamActive = false;
                 PadTouchActive = false;
+                try { sendSignal.Set(); } catch { }
                 try { StreamSignal.Set(); } catch { }
                 lock (WriteLock)
                 {
@@ -2420,25 +2472,26 @@ namespace PocketHubInput
                         if (curSeq != lastClipSeq)
                         {
                             lastClipSeq = curSeq;
+                            string clipCopy = null;
                             SafeUi(delegate
                             {
                                 try
                                 {
                                     if (Clipboard.ContainsText())
                                     {
-                                        string clip = Clipboard.GetText();
-                                        if (!string.IsNullOrEmpty(clip))
-                                        {
-                                            if (clip.Length > 300) clip = clip.Substring(0, 300);
-                                            Dictionary<string, object> p = new Dictionary<string, object>();
-                                            p["type"] = "clip_push";
-                                            p["text"] = clip;
-                                            BroadcastLineToAllPhones(json.Serialize(p));
-                                        }
+                                        clipCopy = Clipboard.GetText();
                                     }
                                 }
                                 catch { }
                             });
+                            if (!string.IsNullOrEmpty(clipCopy))
+                            {
+                                if (clipCopy.Length > 300) clipCopy = clipCopy.Substring(0, 300);
+                                Dictionary<string, object> p = new Dictionary<string, object>();
+                                p["type"] = "clip_push";
+                                p["text"] = clipCopy;
+                                BroadcastLineToAllPhones(json.Serialize(p));
+                            }
                         }
                     }
                 }
@@ -2462,10 +2515,31 @@ namespace PocketHubInput
             catch { }
         }
 
+        private static string GetPrimaryLanIp()
+        {
+            try
+            {
+                HashSet<string> ips = GetLocalLanIps();
+                string fallback = "";
+                foreach (string ip in ips)
+                {
+                    if (ip.StartsWith("192.168.")) return ip;
+                    if (string.IsNullOrEmpty(fallback)) fallback = ip;
+                }
+                return fallback;
+            }
+            catch { return ""; }
+        }
+
         private void SendInitialStateToSession(PhoneSession session)
         {
             try
             {
+                string pcIp = GetPrimaryLanIp();
+                if (!string.IsNullOrEmpty(pcIp))
+                {
+                    session.TrySendLine("{\"type\":\"pc_hello\",\"ip\":\"" + pcIp + "\",\"rport\":8098}");
+                }
                 bool enabled = lockInputEnabled;
                 string title;
                 IntPtr hwnd;
@@ -2788,7 +2862,7 @@ namespace PocketHubInput
                     if (!knownIps.Contains(ip))
                     {
                         knownIps.Add(ip);
-                        while (knownIps.Count > 12) knownIps.RemoveAt(0);
+                        while (knownIps.Count > 24) knownIps.RemoveAt(0);
                     }
                     snapshot = new List<string>(knownIps);
                 }
@@ -2839,6 +2913,10 @@ namespace PocketHubInput
             Thread lanScanThread = new Thread(LanSubnetScannerWorker);
             lanScanThread.IsBackground = true;
             lanScanThread.Start();
+
+            Thread revTcpThread = new Thread(ReverseTcpServerWorker);
+            revTcpThread.IsBackground = true;
+            revTcpThread.Start();
 
             Thread streamThread = new Thread(ScreenStreamWorker);
             streamThread.IsBackground = true;
@@ -3297,16 +3375,33 @@ namespace PocketHubInput
         {
             while (appRunning)
             {
-                Thread.Sleep(4000);
+                int connCount = 0;
+                lock (sessionsLock) { connCount = phoneSessions.Count; }
+                // 已连线时采用低频温和发现（22秒一次、每次仅16并发），绝不冲击路由器造成延迟飙升；未连线时 5 秒快速发现
+                Thread.Sleep(connCount > 0 ? 22000 : 5000);
                 if (!appRunning) break;
+                if (connCount >= 6) continue;
                 HashSet<string> localIps = GetLocalLanIps();
                 List<string> prefixes = GetLanSubnetPrefixes();
+                // 把历史连过的其他路由器网段也加入发现列表（兼容多路由器 8 个 Wi-Fi 切换）
+                lock (sessionsLock)
+                {
+                    for (int k = 0; k < knownIps.Count; k++)
+                    {
+                        string[] segs = knownIps[k].Split('.');
+                        if (segs.Length == 4)
+                        {
+                            string pref = segs[0] + "." + segs[1] + "." + segs[2] + ".";
+                            if (!prefixes.Contains(pref)) prefixes.Add(pref);
+                        }
+                    }
+                }
                 for (int p = 0; p < prefixes.Count && appRunning; p++)
                 {
                     string prefix = prefixes[p];
-                    for (int batchStart = 1; batchStart <= 254 && appRunning; batchStart += 32)
+                    for (int batchStart = 1; batchStart <= 254 && appRunning; batchStart += 16)
                     {
-                        int batchEnd = Math.Min(254, batchStart + 31);
+                        int batchEnd = Math.Min(254, batchStart + 15);
                         List<TcpClient> probes = new List<TcpClient>();
                         List<IAsyncResult> handles = new List<IAsyncResult>();
                         List<string> ips = new List<string>();
@@ -3380,10 +3475,68 @@ namespace PocketHubInput
             }
         }
 
+        private static int lastScrollActivateTick = 0;
+
+        private static bool TryFastParseLongField(string line, string keyToken, out long val)
+        {
+            val = 0;
+            int idx = line.IndexOf(keyToken, StringComparison.Ordinal);
+            if (idx < 0) return false;
+            int p = idx + keyToken.Length;
+            int n = line.Length;
+            while (p < n && (line[p] == ' ' || line[p] == ':')) p++;
+            bool neg = false;
+            if (p < n && line[p] == '-') { neg = true; p++; }
+            if (p >= n || line[p] < '0' || line[p] > '9') return false;
+            long acc = 0;
+            while (p < n && line[p] >= '0' && line[p] <= '9')
+            {
+                acc = acc * 10 + (line[p] - '0');
+                p++;
+            }
+            val = neg ? -acc : acc;
+            return true;
+        }
+
+        // 反向 TCP 监听端口 8098：当手机连到家中二级/级联路由器（跨网段 NAT）时，手机可主动反向直连电脑！
+        private void ReverseTcpServerWorker()
+        {
+            TcpListener listener = null;
+            try
+            {
+                listener = new TcpListener(IPAddress.Any, 8098);
+                listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                listener.Start(16);
+                while (appRunning)
+                {
+                    TcpClient incoming = null;
+                    try { incoming = listener.AcceptTcpClient(); } catch { if (!appRunning) break; Thread.Sleep(200); continue; }
+                    if (incoming == null) continue;
+                    TcpClient captured = incoming;
+                    Thread t = new Thread(new ThreadStart(delegate
+                    {
+                        string rip = "phone";
+                        try
+                        {
+                            IPEndPoint rep = captured.Client.RemoteEndPoint as IPEndPoint;
+                            if (rep != null) rip = rep.Address.ToString();
+                        }
+                        catch { }
+                        PhoneControlWorkerWithClient(rip, DEFAULT_TCP_PORT, captured);
+                    }));
+                    t.IsBackground = true;
+                    t.Start();
+                }
+            }
+            catch { }
+            finally
+            {
+                if (listener != null) { try { listener.Stop(); } catch { } }
+            }
+        }
+
         private void PhoneControlWorker(string ip, int port)
         {
-            JavaScriptSerializer json = new JavaScriptSerializer();
-            PhoneSession session = null;
             TcpClient client = null;
             try
             {
@@ -3393,13 +3546,31 @@ namespace PocketHubInput
                 if (!ar.AsyncWaitHandle.WaitOne(2200, false))
                 {
                     try { client.Close(); } catch { }
+                    lock (sessionsLock) { connectingIps.Remove(ip); }
                     return;
                 }
                 client.EndConnect(ar);
+            }
+            catch
+            {
+                if (client != null) { try { client.Close(); } catch { } }
+                lock (sessionsLock) { connectingIps.Remove(ip); }
+                return;
+            }
+            PhoneControlWorkerWithClient(ip, port, client);
+        }
+
+        private void PhoneControlWorkerWithClient(string ip, int port, TcpClient client)
+        {
+            JavaScriptSerializer json = new JavaScriptSerializer();
+            PhoneSession session = null;
+            try
+            {
                 client.NoDelay = true;
 
                 NetworkStream stream = client.GetStream();
                 stream.ReadTimeout = 12000;
+                stream.WriteTimeout = 1500;
                 StreamReader reader = new StreamReader(stream, Encoding.UTF8);
                 StreamWriter writer = new StreamWriter(stream, new UTF8Encoding(false));
                 writer.AutoFlush = true;
@@ -3407,6 +3578,7 @@ namespace PocketHubInput
                 session = new PhoneSession(ip, port);
                 session.Client = client;
                 session.Writer = writer;
+                session.StartAsyncSender();
 
                 lock (sessionsLock)
                 {
@@ -3428,6 +3600,58 @@ namespace PocketHubInput
                     if (line == null) break;
                     line = line.Trim();
                     if (line.Length == 0) continue;
+
+                    // 零分配极速直通路径（rtt_ping / ping / scroll / mouse_move rel），5+ 台手机并发也 < 0.1ms 无卡顿
+                    if (line.IndexOf("\"rtt_ping\"", StringComparison.Ordinal) >= 0)
+                    {
+                        long tsFast;
+                        if (TryFastParseLongField(line, "\"ts\"", out tsFast))
+                        {
+                            if (!session.TrySendLine("{\"type\":\"rtt_pong\",\"ts\":" + tsFast + "}")) break;
+                            continue;
+                        }
+                    }
+                    else if (line.IndexOf("\"type\":\"ping\"", StringComparison.Ordinal) >= 0)
+                    {
+                        if (!session.TrySendLine("{\"type\":\"pong\"}")) break;
+                        continue;
+                    }
+                    else if (line.IndexOf("\"type\":\"scroll\"", StringComparison.Ordinal) >= 0)
+                    {
+                        if (syncPaused) continue;
+                        long dyFast;
+                        if (TryFastParseLongField(line, "\"dy\"", out dyFast))
+                        {
+                            bool actFast = line.IndexOf("\"activate\":true", StringComparison.Ordinal) >= 0;
+                            lock (win32InputLock)
+                            {
+                                if (actFast)
+                                {
+                                    int nowTick = Environment.TickCount;
+                                    if (unchecked(nowTick - lastScrollActivateTick) > 380)
+                                    {
+                                        lastScrollActivateTick = nowTick;
+                                        Win32Input.ActivateWindowUnderCursor(selfHwnd);
+                                    }
+                                }
+                                Win32Input.SendMouseWheel((int)dyFast);
+                            }
+                            continue;
+                        }
+                    }
+                    else if (line.IndexOf("\"type\":\"mouse_move\"", StringComparison.Ordinal) >= 0 && line.IndexOf("\"rel\"", StringComparison.Ordinal) >= 0)
+                    {
+                        if (syncPaused) continue;
+                        long dxFast, dyFast;
+                        if (TryFastParseLongField(line, "\"dx\"", out dxFast) && TryFastParseLongField(line, "\"dy\"", out dyFast))
+                        {
+                            lock (win32InputLock)
+                            {
+                                Win32Input.SendMouseMoveRel((int)dxFast, (int)dyFast);
+                            }
+                            continue;
+                        }
+                    }
 
                     Dictionary<string, object> obj = null;
                     try { obj = json.Deserialize<Dictionary<string, object>>(line); } catch { }

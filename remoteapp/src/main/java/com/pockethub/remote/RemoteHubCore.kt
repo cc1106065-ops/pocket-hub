@@ -11,6 +11,7 @@ import android.os.Looper
 import android.provider.Settings
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -105,8 +106,29 @@ internal object RemoteControlServer {
         private set
     @Volatile var lastRttMs: Long = -1L
         private set
+    @Volatile var lastPingSentMs: Long = 0L
+        private set
+    @Volatile var lastPongRecvMs: Long = 0L
+        private set
+    val lastRttMsState = mutableLongStateOf(-1L)
+    @Volatile private var appCtx: Context? = null
     @Volatile var onProfileDataReceived: ((String) -> Unit)? = null
     val pcHasSelectionState = mutableStateOf(false)
+
+    fun initContext(ctx: Context) {
+        if (appCtx == null) appCtx = ctx.applicationContext
+    }
+
+    fun effectiveRttMs(): Long {
+        if (clients.isEmpty()) return -1L
+        val sent = lastPingSentMs
+        val recv = lastPongRecvMs
+        val now = System.currentTimeMillis()
+        if (sent > recv && (now - sent) >= 1000L) {
+            return (now - sent).coerceAtMost(9999L)
+        }
+        return lastRttMs
+    }
     private val ctrlMainHandler = Handler(Looper.getMainLooper())
 
     private class ClientSession(
@@ -144,6 +166,7 @@ internal object RemoteControlServer {
         Thread({ runUdpDiscoveryLoop() }, "RemoteHub-UDP").start()
         Thread({ runHeartbeatLoop() }, "RemoteHub-Ping").start()
         Thread({ runMouseFlushLoop60Hz() }, "RemoteHub-Mouse60Hz").start()
+        Thread({ runReverseConnectLoop() }, "RemoteHub-RevConn").start()
     }
 
     private fun runMouseFlushLoop60Hz() {
@@ -211,8 +234,22 @@ internal object RemoteControlServer {
                                 val obj = JSONObject(line)
                                 val ts = obj.optLong("ts", 0L)
                                 if (ts > 0L) {
-                                    lastRttMs = (System.currentTimeMillis() - ts).coerceAtLeast(1L)
+                                    val nowMs = System.currentTimeMillis()
+                                    val rtt = (nowMs - ts).coerceAtLeast(1L)
+                                    lastRttMs = rtt
+                                    lastPongRecvMs = nowMs
+                                    ctrlMainHandler.post { lastRttMsState.longValue = rtt }
                                     notifyStatus()
+                                }
+                            }
+                        } else if (line.contains("\"pc_hello\"")) {
+                            runCatching {
+                                val obj = JSONObject(line)
+                                val pcIp = obj.optString("ip", "").trim()
+                                val rport = obj.optInt("rport", 8098)
+                                if (pcIp.isNotEmpty() && pcIp != "127.0.0.1") {
+                                    appCtx?.getSharedPreferences("remote_hub_prefs", Context.MODE_PRIVATE)
+                                        ?.edit()?.putString("last_pc_ip", pcIp)?.putInt("last_pc_rport", rport)?.apply()
                                 }
                             }
                         } else if (line.contains("lock_state")) {
@@ -241,7 +278,7 @@ internal object RemoteControlServer {
     private fun removeClient(session: ClientSession) {
         if (clients.remove(session)) {
             runCatching { session.socket.close() }
-            if (clients.isEmpty()) { lastRttMs = -1L; ctrlMainHandler.post { pcHasSelectionState.value = false } }
+            if (clients.isEmpty()) { lastRttMs = -1L; lastPingSentMs = 0L; lastPongRecvMs = 0L; ctrlMainHandler.post { lastRttMsState.longValue = -1L; pcHasSelectionState.value = false } }
             notifyStatus()
         }
     }
@@ -372,9 +409,40 @@ internal object RemoteControlServer {
 
     private fun runHeartbeatLoop() {
         while (running.get()) {
+            runCatching { Thread.sleep(1_000L) }
+            if (!running.get()) break
+            if (clients.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                if (lastPingSentMs > lastPongRecvMs && (now - lastPingSentMs) >= 1_000L) {
+                    val stalled = (now - lastPingSentMs).coerceAtMost(9999L)
+                    lastRttMs = stalled
+                    ctrlMainHandler.post { lastRttMsState.longValue = stalled }
+                }
+                lastPingSentMs = now
+                broadcastLine("{\"type\":\"rtt_ping\",\"ts\":$now}")
+            }
+        }
+    }
+
+    // 跨路由器 Wi-Fi 自动反向直连：当手机切换到二级路由器导致电脑无法主动连入时，手机自动反向连回电脑 8098 端口
+    private fun runReverseConnectLoop() {
+        while (running.get()) {
             runCatching { Thread.sleep(3_000L) }
             if (!running.get()) break
-            if (clients.isNotEmpty()) broadcastLine("{\"type\":\"ping\"}")
+            if (clients.isNotEmpty()) continue
+            val prefs = appCtx?.getSharedPreferences("remote_hub_prefs", Context.MODE_PRIVATE) ?: continue
+            val pcIp = prefs.getString("last_pc_ip", "")?.trim() ?: ""
+            val rport = prefs.getInt("last_pc_rport", 8098)
+            if (pcIp.isEmpty() || pcIp == "127.0.0.1") continue
+            runCatching {
+                val sock = Socket()
+                sock.connect(InetSocketAddress(pcIp, rport), 1_800)
+                if (clients.isEmpty()) {
+                    handleNewClient(sock)
+                } else {
+                    sock.close()
+                }
+            }
         }
     }
 

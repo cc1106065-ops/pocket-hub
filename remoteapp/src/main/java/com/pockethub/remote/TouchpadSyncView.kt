@@ -398,8 +398,18 @@ internal fun TouchpadSyncView(
         }
     }
 
+    // 实时延迟（每秒刷新一次：绿<40ms / 黄40~100ms / 红>100ms或断线）
+    var liveRttMs by remember { mutableLongStateOf(RemoteControlServer.effectiveRttMs()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            liveRttMs = RemoteControlServer.effectiveRttMs()
+            delay(1_000L)
+        }
+    }
+
     // 监听连接状态 + 实时电池广播
     DisposableEffect(Unit) {
+        RemoteControlServer.initContext(context)
         RemoteControlServer.start()
         val listener: () -> Unit = { statusTick += 1 }
         RemoteControlServer.addStatusListener(listener)
@@ -885,29 +895,66 @@ internal fun TouchpadSyncView(
                     }
                 }
 
-                // 右上角：复古同款圆形 ≡ 悬浮菜单按钮 + 下方电量百分比与预估可用时间（可调大小）
+                // 右上角：真实延迟数字（每秒刷新：绿<40ms / 黄40~100ms / 红>100ms或断线）+ 圆形 ≡ 悬浮菜单 + 电量续航
+                val rttDisplayMs = if (isConnected) {
+                    val v = RemoteControlServer.lastRttMsState.longValue
+                    if (liveRttMs > v) liveRttMs else v
+                } else -1L
+                val rttLabel = when {
+                    !isConnected -> "断线"
+                    rttDisplayMs <= 0L -> "...ms"
+                    else -> "${rttDisplayMs}ms"
+                }
+                val rttColor = when {
+                    !isConnected -> Color(0xFFEF4444)
+                    rttDisplayMs <= 0L -> Color(0xFFFACC15)
+                    rttDisplayMs < 40L -> Color(0xFF22C55E)
+                    rttDisplayMs <= 100L -> Color(0xFFFACC15)
+                    else -> Color(0xFFEF4444)
+                }
                 Column(
                     modifier = Modifier.align(Alignment.TopEnd),
                     horizontalAlignment = Alignment.End
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(if (showQuickMenu) Color(0xFF22C55E).copy(alpha = 0.25f) else Color(0xFF1A281E))
-                            .border(1.5.dp, Color(0xFF4ADE80), CircleShape)
-                            .clickable {
-                                markUserActive()
-                                showQuickMenu = !showQuickMenu
-                            },
-                        contentAlignment = Alignment.Center
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(
-                            text = if (showQuickMenu) "✕" else "≡",
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color(0xFF4ADE80)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(rttColor.copy(alpha = 0.15f))
+                                .border(1.dp, rttColor.copy(alpha = 0.75f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = rttLabel,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = rttColor,
+                                maxLines = 1
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(if (showQuickMenu) Color(0xFF22C55E).copy(alpha = 0.25f) else Color(0xFF1A281E))
+                                .border(1.5.dp, Color(0xFF4ADE80), CircleShape)
+                                .clickable {
+                                    markUserActive()
+                                    showQuickMenu = !showQuickMenu
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (showQuickMenu) "✕" else "≡",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF4ADE80)
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(6.dp))
