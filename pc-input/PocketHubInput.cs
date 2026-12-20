@@ -633,7 +633,17 @@ namespace PocketHubInput
             catch { return false; }
         }
 
+        public static void SendEscapeKey()
+        {
+            try { SendSingleVk(VK_ESCAPE); } catch { }
+        }
+
         public static bool TriggerDoubaoVoiceDirect(bool wantStart)
+        {
+            return TriggerDoubaoVoiceDirect(wantStart, false);
+        }
+
+        public static bool TriggerDoubaoVoiceDirect(bool wantStart, bool fastMode)
         {
             try
             {
@@ -676,12 +686,12 @@ namespace PocketHubInput
                 int cy = bh / 2;
                 IntPtr lp = new IntPtr((cy << 16) | (dx & 0xFFFF));
                 PostMessage(bar, WM_LBUTTONDOWN, new IntPtr(1), lp);
-                Thread.Sleep(45);
+                Thread.Sleep(fastMode ? 15 : 40);
                 PostMessage(bar, WM_LBUTTONUP, IntPtr.Zero, lp);
 
-                if (!wantStart)
+                if (!wantStart && !fastMode)
                 {
-                    Thread.Sleep(120);
+                    Thread.Sleep(110);
                     if (IsDoubaoVoiceVisible())
                     {
                         SendSingleVk(VK_ESCAPE);
@@ -1573,8 +1583,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 48;
-        private const string CURRENT_VERSION_NAME = "1.9.21";
+        private const int CURRENT_VERSION_CODE = 49;
+        private const string CURRENT_VERSION_NAME = "1.9.22";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -2821,9 +2831,9 @@ namespace PocketHubInput
                     if (down && !wasDown)
                     {
                         bool ibeamAtClick = Win32Input.IsIBeamCursor();
-                        // Wait briefly for click release / focus settle (max 180ms)
-                        for (int w = 0; w < 6 && Win32Input.IsLeftMouseDown(); w++) Thread.Sleep(25);
-                        Thread.Sleep(85);
+                        // Fast click-release & focus settle (~50ms)
+                        for (int w = 0; w < 6 && Win32Input.IsLeftMouseDown(); w++) Thread.Sleep(15);
+                        Thread.Sleep(35);
                         IntPtr fg = Win32Input.GetForegroundWindow();
                         if (fg != IntPtr.Zero && fg != selfHwnd && !Win32Input.IsIgnoredLockWindow(fg))
                         {
@@ -2836,8 +2846,7 @@ namespace PocketHubInput
                                 {
                                     SetLockTarget(fg);
                                 }
-                                // Seamless Doubao voice handoff: if Doubao is currently listening on another window,
-                                // cleanly stop old TSF session and re-open it on the new window automatically!
+                                // Ultra-fast (~0.1s) seamless Doubao voice handoff across windows
                                 if (Win32Input.IsDoubaoVoiceVisible() && fg != lastVoiceBoundHwnd && !rebindingDoubaoVoice)
                                 {
                                     rebindingDoubaoVoice = true;
@@ -2847,26 +2856,32 @@ namespace PocketHubInput
                                     {
                                         try
                                         {
+                                            int t0 = Environment.TickCount;
                                             lock (win32InputLock)
                                             {
-                                                Win32Input.TriggerDoubaoVoiceDirect(false);
+                                                Win32Input.TriggerDoubaoVoiceDirect(false, true);
                                             }
-                                            for (int waitIdx = 0; waitIdx < 16 && Win32Input.IsDoubaoVoiceVisible(); waitIdx++)
+                                            for (int waitIdx = 0; waitIdx < 12 && Win32Input.IsDoubaoVoiceVisible(); waitIdx++)
                                             {
-                                                Thread.Sleep(25);
+                                                Thread.Sleep(10);
+                                                if (waitIdx == 6)
+                                                {
+                                                    lock (win32InputLock) { Win32Input.SendEscapeKey(); }
+                                                }
                                             }
-                                            Thread.Sleep(55);
+                                            Thread.Sleep(15);
                                             lock (win32InputLock)
                                             {
                                                 if (Win32Input.IsWindow(targetWin))
                                                 {
                                                     Win32Input.FocusWindow(targetWin);
-                                                    Thread.Sleep(45);
-                                                    Win32Input.TriggerDoubaoVoiceDirect(true);
+                                                    Thread.Sleep(15);
+                                                    Win32Input.TriggerDoubaoVoiceDirect(true, true);
                                                 }
                                             }
+                                            int elapsedMs = Math.Max(0, Environment.TickCount - t0);
                                             string winName = Win32Input.GetWindowTitleShort(targetWin);
-                                            AppendPreview("[语音无缝接力 -> 已自动切换并重连豆包到: " + winName + "]\r\n");
+                                            AppendPreview("[语音0.1s极速接力 (" + elapsedMs + "ms) -> 已重连豆包到: " + winName + "]\r\n");
                                         }
                                         catch { }
                                         finally
@@ -2888,7 +2903,7 @@ namespace PocketHubInput
                     wasDown = down;
                 }
                 catch { }
-                Thread.Sleep(30);
+                Thread.Sleep(15);
             }
         }
 
