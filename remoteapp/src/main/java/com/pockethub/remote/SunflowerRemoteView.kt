@@ -412,11 +412,11 @@ internal fun SunflowerRemoteView(
                         var prevTwoMid = Offset.Zero
                         var scrollAccum = 0f
 
-                        // 独立长按定时器：手指完全不动也能在 420ms 精准触发右键！
+                        // 长按 300ms：按住鼠标左键进入拖动模式（直接滑动挪动窗口/框选，松手自动释放左键）
                         val longPressJob: Job = scope.launch {
-                            delay(420L)
+                            delay(300L)
                             if (!moved && !multiTouchUsed && !touchDraggingLeft) {
-                                longPressFired = true
+                                touchDraggingLeft = true
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 if (!curPointerMode) {
                                     val rect = computeVideoRect(
@@ -429,12 +429,11 @@ internal fun SunflowerRemoteView(
                                     val ny = ((startPos.y - rect.top) / rect.height).coerceIn(0f, 1f)
                                     localCurX = nx; localCurY = ny; localCurInitialized = true
                                     RemoteControlServer.sendMouseMoveAbs(nx, ny, immediate = true)
-                                }
-                                if (curPointerMode) {
+                                } else {
                                     RemoteControlServer.sendMouseMoveAbs(localCurX, localCurY, immediate = true)
                                 }
-                                RemoteControlServer.sendMouseBtn("right", "click")
-                                showBriefTip("右键单击")
+                                RemoteControlServer.sendMouseBtn("left", "down")
+                                showBriefTip("✊ 已按住左键（直接滑动拖窗，松手释放）")
                             }
                         }
 
@@ -478,7 +477,7 @@ internal fun SunflowerRemoteView(
                                             RemoteControlServer.sendScroll(delta)
                                             scrollAccum -= delta
                                         }
-                                    } else if (abs(dDist) > 1.2f || abs(dMidX) > 1.0f || abs(dMidY) > 1.0f) {
+                                    } else if (abs(dDist) > 4.5f || abs(dMidX) > 3.5f || abs(dMidY) > 3.5f) {
                                         // 双指同帧兼容「同时缩放 + 同时平移」：以双指中点为锚点 60fps 丝滑跟手，绝不互斥卡顿！
                                         twoFingerMoved = true
                                         val scaleFactor = (dist / prevTwoDist).coerceIn(0.84f, 1.20f)
@@ -578,7 +577,7 @@ internal fun SunflowerRemoteView(
                         if (touchDraggingLeft) {
                             RemoteControlServer.sendMouseBtn("left", "up")
                         } else if (multiTouchUsed) {
-                            if (!twoFingerMoved && (upTime - downTime) < 350L) {
+                            if (!twoFingerMoved && (upTime - downTime) < 420L) {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 if (curPointerMode) {
                                     RemoteControlServer.sendMouseMoveAbs(localCurX, localCurY, immediate = true)
@@ -783,7 +782,7 @@ internal fun SunflowerRemoteView(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = if (isConnected) "正在接收 60 帧电脑画面..." else "等待电脑 PocketHubInput v1.7.0 自动直连",
+                        text = if (isConnected) "正在接收 60 帧电脑画面..." else "等待电脑 PocketHubInput v1.8.0 自动直连",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
@@ -1184,9 +1183,9 @@ internal fun SunflowerRemoteView(
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("• 单指单击：鼠标左键单击", fontSize = 13.sp, color = p.textMain)
                     Text("• 单指双击：鼠标左键双击", fontSize = 13.sp, color = p.textMain)
-                    Text("• 单指长按（原地按住）：鼠标右键单击", fontSize = 13.sp, color = p.textMain)
-                    Text("• 双指同时单击：鼠标右键单击", fontSize = 13.sp, color = p.textMain)
-                    Text("• 触控模式单指移动 / 指针模式双击按住拖动：左键框选多选 / 移窗", fontSize = 13.sp, color = p.textMain)
+                    Text("• 单指长按（原地按住 0.3 秒震动后直接滑动）：按住左键拖动窗口 / 框选，松手释放", fontSize = 13.sp, color = p.textMain)
+                    Text("• 双指同时轻点：鼠标右键单击", fontSize = 13.sp, color = p.textMain)
+                    Text("• 触控模式单指移动 / 指针模式双击按住拖动：同样支持左键拖窗", fontSize = 13.sp, color = p.textMain)
                     Text("• 点右下角环形按钮 ◎：呼出虚拟滚轮（逆时针上滚、顺时针下滚）；摇一摇手机可秒切滑板/控屏", fontSize = 13.sp, color = p.textMain)
                     Text("• 双指上下滑动（1x）：鼠标滚轮滚动；放大后双指拖动：平移画面", fontSize = 13.sp, color = p.textMain)
                     Text("• 双指捏合：放大 / 缩小桌面画面", fontSize = 13.sp, color = p.textMain)

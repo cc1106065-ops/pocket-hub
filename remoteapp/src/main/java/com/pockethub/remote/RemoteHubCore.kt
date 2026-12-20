@@ -459,14 +459,97 @@ internal object RemoteStreamServer {
         }, "RemoteHub-Stream-TCP").start()
     }
 
+    private class PendingFrame(
+        val data: ByteArray,
+        val len: Int,
+        val w: Int,
+        val h: Int,
+        val curX: Int,
+        val curY: Int
+    )
+
     private fun handleStream(sock: Socket) {
-        Thread({
-            // 三缓冲复用 RGB_565 Bitmap：解码快 2 倍、GPU 上传快 2 倍，彻底杜绝渲染撕裂与 GC 卡顿
+        val mailLock = Object()
+        var latestPending: PendingFrame? = null
+        val streamAlive = AtomicBoolean(true)
+
+        // 独立解码线程：只解最新一帧，自动丢弃旧帧，彻底消除解码积压卡顿！
+        val decoderThread = Thread({
             val pool = arrayOfNulls<Bitmap>(3)
             var slot = 0
-            var jpegBuf = ByteArray(128 * 1024)
             var fpsCount = 0
             var fpsStart = System.currentTimeMillis()
+            while (streamAlive.get() && running.get()) {
+                val frame: PendingFrame? = synchronized(mailLock) {
+                    while (latestPending == null && streamAlive.get() && running.get()) {
+                        runCatching { mailLock.wait(200L) }
+                    }
+                    val f = latestPending
+                    latestPending = null
+                    f
+                }
+                if (frame == null) continue
+
+                val opts = BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                    inMutable = true
+                    inSampleSize = 1
+                    val reuse = pool[slot]
+                    if (reuse != null && !reuse.isRecycled && reuse.width == frame.w && reuse.height == frame.h) {
+                        inBitmap = reuse
+                    }
+                }
+
+                val bmp = try {
+                    BitmapFactory.decodeByteArray(frame.data, 0, frame.len, opts)
+                } catch (_: Throwable) {
+                    val fallbackOpts = BitmapFactory.Options().apply {
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                        inMutable = true
+                    }
+                    runCatching { BitmapFactory.decodeByteArray(frame.data, 0, frame.len, fallbackOpts) }.getOrNull()
+                }
+
+                if (bmp != null) {
+                    pool[slot] = bmp
+                    slot = (slot + 1) % 3
+                    val imgBmp = bmp.asImageBitmap()
+                    val rawCurX = frame.curX and 0x3FFF
+                    val rawCurY = frame.curY and 0x3FFF
+                    val curShape = ((frame.curX ushr 14) and 0x03) or (((frame.curY ushr 14) and 0x03) shl 2)
+                    val nx = (rawCurX / 10000f).coerceIn(0f, 1f)
+                    val ny = (rawCurY / 10000f).coerceIn(0f, 1f)
+                    fpsCount++
+                    val now = System.currentTimeMillis()
+                    var fpsUpdate = -1
+                    if (now - fpsStart >= 1000L) {
+                        fpsUpdate = fpsCount
+                        fpsCount = 0
+                        fpsStart = now
+                    }
+                    mainHandler.post {
+                        latestImageState.value = imgBmp
+                        cursorNormXState.floatValue = nx
+                        cursorNormYState.floatValue = ny
+                        cursorShapeState.intValue = curShape
+                        if (frame.w > 0 && frame.h > 0) {
+                            streamWidthState.intValue = frame.w
+                            streamHeightState.intValue = frame.h
+                        }
+                        if (fpsUpdate >= 0) {
+                            currentFpsState.intValue = fpsUpdate
+                        }
+                    }
+                }
+            }
+            mainHandler.post { currentFpsState.intValue = 0 }
+        }, "RemoteHub-Stream-Decoder")
+        decoderThread.start()
+
+        // 独立收包线程：满速排空 TCP 缓冲并立刻回 ACK，绝不被解码阻塞！
+        Thread({
+            val recvBufs = arrayOf(ByteArray(128 * 1024), ByteArray(128 * 1024))
+            var rSlot = 0
             runCatching {
                 sock.tcpNoDelay = true
                 sock.receiveBufferSize = 512 * 1024
@@ -480,73 +563,28 @@ internal object RemoteStreamServer {
                     val curX = dis.readUnsignedShort()
                     val curY = dis.readUnsignedShort()
                     if (jpegLen <= 0 || jpegLen > 8 * 1024 * 1024) break
-                    if (jpegBuf.size < jpegLen) {
-                        jpegBuf = ByteArray(jpegLen + 32 * 1024)
+                    if (recvBufs[rSlot].size < jpegLen) {
+                        recvBufs[rSlot] = ByteArray(jpegLen + 32 * 1024)
                     }
-                    dis.readFully(jpegBuf, 0, jpegLen)
+                    val buf = recvBufs[rSlot]
+                    dis.readFully(buf, 0, jpegLen)
+                    rSlot = rSlot xor 1
 
-                    // 读完帧立刻回 1 字节 ACK，让电脑端并行抓下一帧（零积压 + 满速 60 FPS 流水线）
                     runCatching {
                         os.write(1)
                         os.flush()
                     }
 
-                    val opts = BitmapFactory.Options().apply {
-                        inPreferredConfig = Bitmap.Config.RGB_565
-                        inMutable = true
-                        inSampleSize = 1
-                        val reuse = pool[slot]
-                        if (reuse != null && !reuse.isRecycled && reuse.width == frameW && reuse.height == frameH) {
-                            inBitmap = reuse
-                        }
-                    }
-
-                    val bmp = try {
-                        BitmapFactory.decodeByteArray(jpegBuf, 0, jpegLen, opts)
-                    } catch (_: Throwable) {
-                        val fallbackOpts = BitmapFactory.Options().apply {
-                            inPreferredConfig = Bitmap.Config.RGB_565
-                            inMutable = true
-                        }
-                        BitmapFactory.decodeByteArray(jpegBuf, 0, jpegLen, fallbackOpts)
-                    }
-
-                    if (bmp != null) {
-                        pool[slot] = bmp
-                        slot = (slot + 1) % 3
-                        val imgBmp = bmp.asImageBitmap()
-                        val rawCurX = curX and 0x3FFF
-                        val rawCurY = curY and 0x3FFF
-                        val curShape = ((curX ushr 14) and 0x03) or (((curY ushr 14) and 0x03) shl 2)
-                        val nx = (rawCurX / 10000f).coerceIn(0f, 1f)
-                        val ny = (rawCurY / 10000f).coerceIn(0f, 1f)
-                        fpsCount++
-                        val now = System.currentTimeMillis()
-                        var fpsUpdate = -1
-                        if (now - fpsStart >= 1000L) {
-                            fpsUpdate = fpsCount
-                            fpsCount = 0
-                            fpsStart = now
-                        }
-                        mainHandler.post {
-                            latestImageState.value = imgBmp
-                            cursorNormXState.floatValue = nx
-                            cursorNormYState.floatValue = ny
-                            cursorShapeState.intValue = curShape
-                            if (frameW > 0 && frameH > 0) {
-                                streamWidthState.intValue = frameW
-                                streamHeightState.intValue = frameH
-                            }
-                            if (fpsUpdate >= 0) {
-                                currentFpsState.intValue = fpsUpdate
-                            }
-                        }
+                    synchronized(mailLock) {
+                        latestPending = PendingFrame(buf, jpegLen, frameW, frameH, curX, curY)
+                        mailLock.notify()
                     }
                 }
             }
+            streamAlive.set(false)
+            synchronized(mailLock) { mailLock.notifyAll() }
             runCatching { sock.close() }
-            mainHandler.post { currentFpsState.intValue = 0 }
-        }, "RemoteHub-Stream-Read").start()
+        }, "RemoteHub-Stream-Reader").start()
     }
 }
 

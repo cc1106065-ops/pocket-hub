@@ -774,8 +774,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 25;
-        private const string CURRENT_VERSION_NAME = "1.7.0";
+        private const int CURRENT_VERSION_CODE = 26;
+        private const string CURRENT_VERSION_NAME = "1.8.0";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -1857,15 +1857,42 @@ namespace PocketHubInput
                 TcpClient sc = null;
                 Bitmap srcBmp = null;
                 Graphics gSrc = null;
-                Bitmap dstBmp = null;
-                Graphics gDst = null;
-                MemoryStream ms = null;
-                EncoderParameters ep = null;
                 bool timerBoosted = false;
+                // 4 核并行 JPEG 编码槽位：突破单核 GDI+ 编码瓶颈，拖动窗口流畅 40~60 FPS！
+                const int SLOT_COUNT = 4;
+                Bitmap[] slotBmps = new Bitmap[SLOT_COUNT];
+                Graphics[] slotGs = new Graphics[SLOT_COUNT];
+                MemoryStream[] slotMs = new MemoryStream[SLOT_COUNT];
+                EncoderParameters[] slotEps = new EncoderParameters[SLOT_COUNT];
+                long[] slotQuals = new long[SLOT_COUNT];
+                int[] slotWs = new int[SLOT_COUNT];
+                int[] slotHs = new int[SLOT_COUNT];
+                int[] slotBusy = new int[SLOT_COUNT];
+
+                object sendLock = new object();
+                AutoResetEvent sendSignal = new AutoResetEvent(false);
+                byte[] readyBuf = null;
+                int readyLen = 0;
+                int readyW = 0;
+                int readyH = 0;
+                int readyEncX = 0;
+                int readyEncY = 0;
+                long readySeq = 0;
+                bool senderAlive = true;
+                bool senderFault = false;
+                Thread senderThread = null;
+
                 try
                 {
                     Win32Input.timeBeginPeriod(1);
                     timerBoosted = true;
+
+                    for (int i = 0; i < SLOT_COUNT; i++)
+                    {
+                        slotMs[i] = new MemoryStream(65536);
+                        slotEps[i] = new EncoderParameters(1);
+                        slotQuals[i] = -1L;
+                    }
 
                     sc = new TcpClient();
                     sc.NoDelay = true;
@@ -1878,29 +1905,115 @@ namespace PocketHubInput
                     sc.EndConnect(ar);
                     NetworkStream ns = sc.GetStream();
 
-                    ms = new MemoryStream(65536);
-                    ep = new EncoderParameters(1);
+                    // 独立发送线程：只发最新一帧，彻底解耦抓屏/编码与网络发送
+                    senderThread = new Thread(new ThreadStart(delegate
+                    {
+                        byte[] hdr = new byte[12];
+                        long lastSentSeq = 0;
+                        int inFlight = 0;
+                        try
+                        {
+                            while (senderAlive && appRunning && isConnected && remoteStreamActive && sc.Connected)
+                            {
+                                byte[] sendData = null;
+                                int sLen = 0; int sW = 0; int sH = 0; int sEx = 0; int sEy = 0;
+                                lock (sendLock)
+                                {
+                                    if (readyBuf != null && readySeq > lastSentSeq)
+                                    {
+                                        sendData = readyBuf;
+                                        sLen = readyLen;
+                                        sW = readyW;
+                                        sH = readyH;
+                                        sEx = readyEncX;
+                                        sEy = readyEncY;
+                                        lastSentSeq = readySeq;
+                                        readyBuf = null;
+                                    }
+                                }
+                                if (sendData == null)
+                                {
+                                    sendSignal.WaitOne(20);
+                                    continue;
+                                }
+                                while (ns.DataAvailable && inFlight > 0)
+                                {
+                                    int ack = ns.ReadByte();
+                                    if (ack < 0) throw new IOException("Stream closed");
+                                    inFlight--;
+                                }
+                                if (inFlight >= 3)
+                                {
+                                    int ack = ns.ReadByte();
+                                    if (ack < 0) throw new IOException("Stream closed");
+                                    inFlight--;
+                                }
+                                WriteBeInt(hdr, 0, sLen);
+                                WriteBeUShort(hdr, 4, sW);
+                                WriteBeUShort(hdr, 6, sH);
+                                WriteBeUShort(hdr, 8, sEx);
+                                WriteBeUShort(hdr, 10, sEy);
+                                ns.Write(hdr, 0, 12);
+                                ns.Write(sendData, 0, sLen);
+                                inFlight++;
+                            }
+                        }
+                        catch { senderFault = true; }
+                    }));
+                    senderThread.IsBackground = true;
+                    senderThread.Start();
+
                     int curSrcW = 0;
                     int curSrcH = 0;
-                    int curOutW = 0;
-                    int curOutH = 0;
-                    long curQuality = -1L;
-                    int inFlight = 0;
+                    int nextSlot = 0;
+                    long seqCounter = 0;
+                    int prevCurX = -1;
+                    int prevCurY = -1;
+                    long lastMotionTick = 0;
                     Stopwatch sw = new Stopwatch();
+                    Stopwatch clockSw = Stopwatch.StartNew();
 
-                    while (appRunning && isConnected && remoteStreamActive && sc.Connected)
+                    while (appRunning && isConnected && remoteStreamActive && sc.Connected && !senderFault)
                     {
                         sw.Reset();
                         sw.Start();
 
+                        int curX; int curY;
+                        Win32Input.GetNormalizedCursor(out curX, out curY);
+                        int curShape = Win32Input.GetCursorShapeCode() & 0x0F;
+                        long nowTick = clockSw.ElapsedMilliseconds;
+                        if (curX != prevCurX || curY != prevCurY || Win32Input.IsLeftMouseDown())
+                        {
+                            prevCurX = curX;
+                            prevCurY = curY;
+                            lastMotionTick = nowTick;
+                        }
+                        bool inMotion = (nowTick - lastMotionTick) < 240;
+
+                        // 向日葵/ToDesk 同款动态分辨率：拖动窗口时自动降采保高帧率，停手 0.24 秒立刻恢复原生超清！
                         string mode = remoteStreamMode;
                         int maxW = 1280;
-                        long quality = 58L;
-                        int targetMs = 16; // 真 60 FPS 目标
-                        if (mode == "1080p") { maxW = 1920; quality = 66L; targetMs = 16; }
-                        else if (mode == "720p" || mode == "balanced" || mode == "game") { maxW = 1280; quality = 58L; targetMs = 16; }
-                        else if (mode == "360p" || mode == "fast") { maxW = 640; quality = 50L; targetMs = 16; }
-                        else if (mode == "240p") { maxW = 426; quality = 45L; targetMs = 16; }
+                        long quality = 60L;
+                        if (mode == "1080p")
+                        {
+                            maxW = inMotion ? 1152 : 1920;
+                            quality = inMotion ? 48L : 70L;
+                        }
+                        else if (mode == "720p" || mode == "balanced" || mode == "game")
+                        {
+                            maxW = inMotion ? 920 : 1280;
+                            quality = inMotion ? 46L : 60L;
+                        }
+                        else if (mode == "360p" || mode == "fast")
+                        {
+                            maxW = 640;
+                            quality = 48L;
+                        }
+                        else if (mode == "240p")
+                        {
+                            maxW = 426;
+                            quality = 42L;
+                        }
 
                         Rectangle bounds = Screen.PrimaryScreen.Bounds;
                         int outW = bounds.Width > maxW ? maxW : bounds.Width;
@@ -1910,107 +2023,149 @@ namespace PocketHubInput
                         outW = outW & ~1;
                         outH = outH & ~1;
 
-                        // 使用 32bppRgb 与桌面 DWM 位深 1:1 对齐，消除慢速 32->24 位软转换
-                        if (dstBmp == null || curOutW != outW || curOutH != outH)
+                        int slotIdx = -1;
+                        for (int k = 0; k < SLOT_COUNT; k++)
                         {
-                            if (gDst != null) { gDst.Dispose(); gDst = null; }
-                            if (dstBmp != null) { dstBmp.Dispose(); dstBmp = null; }
-                            dstBmp = new Bitmap(outW, outH, PixelFormat.Format32bppRgb);
-                            gDst = Graphics.FromImage(dstBmp);
-                            curOutW = outW;
-                            curOutH = outH;
+                            int cand = (nextSlot + k) % SLOT_COUNT;
+                            if (Interlocked.CompareExchange(ref slotBusy[cand], 1, 0) == 0)
+                            {
+                                slotIdx = cand;
+                                nextSlot = (cand + 1) % SLOT_COUNT;
+                                break;
+                            }
                         }
-                        bool needScale = (outW != bounds.Width || outH != bounds.Height);
-                        if (needScale && (srcBmp == null || curSrcW != bounds.Width || curSrcH != bounds.Height))
+                        if (slotIdx < 0)
                         {
-                            if (gSrc != null) { gSrc.Dispose(); gSrc = null; }
-                            if (srcBmp != null) { srcBmp.Dispose(); srcBmp = null; }
-                            srcBmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
-                            gSrc = Graphics.FromImage(srcBmp);
-                            curSrcW = bounds.Width;
-                            curSrcH = bounds.Height;
-                        }
-                        if (curQuality != quality)
-                        {
-                            if (ep.Param[0] != null) ep.Param[0].Dispose();
-                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
-                            curQuality = quality;
+                            Thread.Sleep(2);
+                            continue;
                         }
 
-                        // 极速抓屏：先单次 DMA BitBlt 到内存 32bpp 位图，再在内存内用 COLORONCOLOR 极速缩放（彻底告别桌面 DC HALFTONE 60ms 卡顿！）
-                        IntPtr hdcScreen = Win32Input.GetDC(IntPtr.Zero);
-                        IntPtr hdcDst = IntPtr.Zero;
-                        IntPtr hdcRam = IntPtr.Zero;
                         try
                         {
-                            if (!needScale)
+                            if (slotBmps[slotIdx] == null || slotWs[slotIdx] != outW || slotHs[slotIdx] != outH)
                             {
-                                hdcDst = gDst.GetHdc();
-                                Win32Input.BitBlt(hdcDst, 0, 0, outW, outH, hdcScreen, bounds.Left, bounds.Top, SRCCOPY);
+                                if (slotGs[slotIdx] != null) { slotGs[slotIdx].Dispose(); slotGs[slotIdx] = null; }
+                                if (slotBmps[slotIdx] != null) { slotBmps[slotIdx].Dispose(); slotBmps[slotIdx] = null; }
+                                slotBmps[slotIdx] = new Bitmap(outW, outH, PixelFormat.Format32bppRgb);
+                                slotGs[slotIdx] = Graphics.FromImage(slotBmps[slotIdx]);
+                                slotWs[slotIdx] = outW;
+                                slotHs[slotIdx] = outH;
                             }
-                            else
+                            bool needScale = (outW != bounds.Width || outH != bounds.Height);
+                            if (needScale && (srcBmp == null || curSrcW != bounds.Width || curSrcH != bounds.Height))
                             {
-                                hdcRam = gSrc.GetHdc();
-                                Win32Input.BitBlt(hdcRam, 0, 0, bounds.Width, bounds.Height, hdcScreen, bounds.Left, bounds.Top, SRCCOPY);
-                                hdcDst = gDst.GetHdc();
-                                Win32Input.SetStretchBltMode(hdcDst, 3); // COLORONCOLOR 极速模式，比 HALFTONE 快 5-8 倍
-                                Win32Input.StretchBlt(hdcDst, 0, 0, outW, outH, hdcRam, 0, 0, bounds.Width, bounds.Height, SRCCOPY);
+                                if (gSrc != null) { gSrc.Dispose(); gSrc = null; }
+                                if (srcBmp != null) { srcBmp.Dispose(); srcBmp = null; }
+                                srcBmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
+                                gSrc = Graphics.FromImage(srcBmp);
+                                curSrcW = bounds.Width;
+                                curSrcH = bounds.Height;
                             }
-                        }
-                        finally
-                        {
-                            if (hdcDst != IntPtr.Zero) gDst.ReleaseHdc(hdcDst);
-                            if (hdcRam != IntPtr.Zero) gSrc.ReleaseHdc(hdcRam);
-                            if (hdcScreen != IntPtr.Zero) Win32Input.ReleaseDC(IntPtr.Zero, hdcScreen);
-                        }
 
-                        ms.SetLength(0);
-                        ms.Position = 0;
-                        dstBmp.Save(ms, jpegCodec, ep);
-                        int jpegLen = (int)ms.Length;
-                        byte[] rawBuf = ms.GetBuffer();
+                            IntPtr hdcScreen = Win32Input.GetDC(IntPtr.Zero);
+                            IntPtr hdcDst = IntPtr.Zero;
+                            IntPtr hdcRam = IntPtr.Zero;
+                            try
+                            {
+                                if (!needScale)
+                                {
+                                    hdcDst = slotGs[slotIdx].GetHdc();
+                                    Win32Input.BitBlt(hdcDst, 0, 0, outW, outH, hdcScreen, bounds.Left, bounds.Top, SRCCOPY);
+                                }
+                                else
+                                {
+                                    hdcRam = gSrc.GetHdc();
+                                    Win32Input.BitBlt(hdcRam, 0, 0, bounds.Width, bounds.Height, hdcScreen, bounds.Left, bounds.Top, SRCCOPY);
+                                    hdcDst = slotGs[slotIdx].GetHdc();
+                                    Win32Input.SetStretchBltMode(hdcDst, 3);
+                                    Win32Input.StretchBlt(hdcDst, 0, 0, outW, outH, hdcRam, 0, 0, bounds.Width, bounds.Height, SRCCOPY);
+                                }
+                            }
+                            finally
+                            {
+                                if (hdcDst != IntPtr.Zero) slotGs[slotIdx].ReleaseHdc(hdcDst);
+                                if (hdcRam != IntPtr.Zero) gSrc.ReleaseHdc(hdcRam);
+                                if (hdcScreen != IntPtr.Zero) Win32Input.ReleaseDC(IntPtr.Zero, hdcScreen);
+                            }
 
-                        // 排空已返回的 1 字节 ACK
-                        while (ns.DataAvailable && inFlight > 0)
-                        {
-                            int ack = ns.ReadByte();
-                            if (ack < 0) throw new IOException("Stream closed");
-                            inFlight--;
-                        }
-                        // 3 帧滑动流水线：双端满速并行跑满 60 FPS，绝不卡在 Wi-Fi ACK 上
-                        if (inFlight >= 3)
-                        {
-                            int ack = ns.ReadByte();
-                            if (ack < 0) throw new IOException("Stream closed");
-                            inFlight--;
-                        }
+                            int capIdx = slotIdx;
+                            int capW = outW;
+                            int capH = outH;
+                            long capQual = quality;
+                            long capSeq = ++seqCounter;
+                            int capEncX = (curX & 0x3FFF) | ((curShape & 0x03) << 14);
+                            int capEncY = (curY & 0x3FFF) | (((curShape >> 2) & 0x03) << 14);
 
-                        int curX; int curY;
-                        Win32Input.GetNormalizedCursor(out curX, out curY);
-                        int curShape = Win32Input.GetCursorShapeCode() & 0x0F;
-                        int encX = (curX & 0x3FFF) | ((curShape & 0x03) << 14);
-                        int encY = (curY & 0x3FFF) | (((curShape >> 2) & 0x03) << 14);
-                        WriteBeInt(header, 0, jpegLen);
-                        WriteBeUShort(header, 4, outW);
-                        WriteBeUShort(header, 6, outH);
-                        WriteBeUShort(header, 8, encX);
-                        WriteBeUShort(header, 10, encY);
-                        ns.Write(header, 0, 12);
-                        ns.Write(rawBuf, 0, jpegLen);
-                        inFlight++;
+                            ThreadPool.QueueUserWorkItem(delegate
+                            {
+                                try
+                                {
+                                    if (slotQuals[capIdx] != capQual)
+                                    {
+                                        if (slotEps[capIdx].Param[0] != null) slotEps[capIdx].Param[0].Dispose();
+                                        slotEps[capIdx].Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, capQual);
+                                        slotQuals[capIdx] = capQual;
+                                    }
+                                    MemoryStream lms = slotMs[capIdx];
+                                    lms.SetLength(0);
+                                    lms.Position = 0;
+                                    slotBmps[capIdx].Save(lms, jpegCodec, slotEps[capIdx]);
+                                    int jLen = (int)lms.Length;
+                                    byte[] copy = new byte[jLen];
+                                    Buffer.BlockCopy(lms.GetBuffer(), 0, copy, 0, jLen);
+                                    lock (sendLock)
+                                    {
+                                        if (capSeq > readySeq)
+                                        {
+                                            readyBuf = copy;
+                                            readyLen = jLen;
+                                            readyW = capW;
+                                            readyH = capH;
+                                            readyEncX = capEncX;
+                                            readyEncY = capEncY;
+                                            readySeq = capSeq;
+                                            sendSignal.Set();
+                                        }
+                                    }
+                                }
+                                catch { }
+                                finally
+                                {
+                                    Interlocked.Exchange(ref slotBusy[capIdx], 0);
+                                }
+                            });
+                        }
+                        catch
+                        {
+                            Interlocked.Exchange(ref slotBusy[slotIdx], 0);
+                        }
 
                         int elapsed = (int)sw.ElapsedMilliseconds;
-                        if (elapsed < targetMs) Thread.Sleep(targetMs - elapsed);
+                        if (elapsed < 16) Thread.Sleep(16 - elapsed);
                     }
                 }
                 catch { Thread.Sleep(300); }
                 finally
                 {
+                    senderAlive = false;
+                    sendSignal.Set();
+                    if (senderThread != null) { try { senderThread.Join(300); } catch { } }
+                    for (int w = 0; w < 25; w++)
+                    {
+                        bool anyBusy = false;
+                        for (int i = 0; i < SLOT_COUNT; i++) { if (Interlocked.CompareExchange(ref slotBusy[i], 0, 0) != 0) anyBusy = true; }
+                        if (!anyBusy) break;
+                        Thread.Sleep(10);
+                    }
                     if (timerBoosted) { try { Win32Input.timeEndPeriod(1); } catch { } }
-                    if (ep != null) { try { ep.Dispose(); } catch { } }
-                    if (ms != null) { try { ms.Dispose(); } catch { } }
-                    if (gDst != null) { try { gDst.Dispose(); } catch { } }
-                    if (dstBmp != null) { try { dstBmp.Dispose(); } catch { } }
+                    for (int i = 0; i < SLOT_COUNT; i++)
+                    {
+                        if (slotEps[i] != null) { try { slotEps[i].Dispose(); } catch { } }
+                        if (slotMs[i] != null) { try { slotMs[i].Dispose(); } catch { } }
+                        if (slotGs[i] != null) { try { slotGs[i].Dispose(); } catch { } }
+                        if (slotBmps[i] != null) { try { slotBmps[i].Dispose(); } catch { } }
+                    }
+                    try { sendSignal.Close(); } catch { }
                     if (gSrc != null) { try { gSrc.Dispose(); } catch { } }
                     if (srcBmp != null) { try { srcBmp.Dispose(); } catch { } }
                     if (sc != null) { try { sc.Close(); } catch { } }
