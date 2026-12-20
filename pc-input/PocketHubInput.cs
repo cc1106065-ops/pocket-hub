@@ -1611,8 +1611,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 51;
-        private const string CURRENT_VERSION_NAME = "1.9.24";
+        private const int CURRENT_VERSION_CODE = 52;
+        private const string CURRENT_VERSION_NAME = "1.9.25";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -2849,6 +2849,7 @@ namespace PocketHubInput
                         }
 
                         int t0 = Environment.TickCount;
+                        IntPtr prevWin = lastVoiceBoundHwnd;
                         lastHandoffStartTick = t0 & 0x7FFFFFFF;
                         lastVoiceBoundHwnd = curTarget;
 
@@ -2857,20 +2858,28 @@ namespace PocketHubInput
                         if (pClr != null) pClr.ResetWaveQueue();
                         lastFlushedPreRollMs = 0;
 
-                        // Phase 1: If old Doubao session is still open, stop it cleanly first
+                        // Phase 1 (CRITICAL): Commit underlined TSF composition text in prevWin BEFORE switching!
+                        // Stopping Doubao while prevWin holds focus commits the underlined sentence permanently
+                        // into prevWin instead of discarding/undoing it!
                         if (Win32Input.IsDoubaoVoiceVisible())
                         {
                             lock (win32InputLock)
                             {
+                                if (prevWin != IntPtr.Zero && prevWin != curTarget && Win32Input.IsWindow(prevWin))
+                                {
+                                    Win32Input.FocusWindow(prevWin);
+                                    Thread.Sleep(18);
+                                }
                                 Win32Input.TriggerDoubaoVoiceDirect(false, true);
                             }
+                            // Allow prevWin's TSF edit box 40ms to finalize and lock in the committed text
+                            Thread.Sleep(40);
                         }
 
-                        // If user already clicked another window while stopping, skip straight to newest window!
+                        // If user already clicked another window while committing, skip straight to newest window!
                         if (handoffGeneration != myGen || !voiceSessionWanted) continue;
 
-                        // Phase 2: Minimal TSF settle + focus newest target window + verified fast open
-                        Thread.Sleep(15);
+                        // Phase 2: Focus newest target window + verified fast open
                         bool reopened = false;
                         for (int tryIdx = 0; tryIdx < 3 && !reopened; tryIdx++)
                         {
@@ -2878,7 +2887,7 @@ namespace PocketHubInput
                             lock (win32InputLock)
                             {
                                 Win32Input.FocusWindow(curTarget);
-                                Thread.Sleep(10);
+                                Thread.Sleep(18);
                                 reopened = Win32Input.TriggerDoubaoVoiceDirect(true, true);
                             }
                             if (!reopened && handoffGeneration == myGen && voiceSessionWanted)
