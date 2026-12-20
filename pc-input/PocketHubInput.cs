@@ -54,11 +54,14 @@ namespace PocketHubInput
         private const ushort VK_W = 0x57;
         private const ushort VK_X = 0x58;
         private const ushort VK_Y = 0x59;
+        private const ushort VK_F4 = 0x73;
         private const ushort VK_F5 = 0x74;
         private const ushort VK_F6 = 0x75;
         private const ushort VK_H = 0x48;
         private const ushort VK_SPACE = 0x20;
+        private const ushort VK_LSHIFT = 0xA0;
         private const ushort VK_LCONTROL = 0xA2;
+        private const ushort VK_RCONTROL = 0xA3;
         private const ushort VK_RMENU = 0xA5;
         private const ushort VK_OEM_PLUS = 0xBB;
         private const ushort VK_OEM_MINUS = 0xBD;
@@ -770,7 +773,7 @@ namespace PocketHubInput
 
         private static bool IsExtendedKey(ushort vk)
         {
-            return vk == VK_DELETE || vk == VK_LWIN || vk == VK_SNAPSHOT || vk == VK_RMENU;
+            return vk == VK_DELETE || vk == VK_LWIN || vk == VK_SNAPSHOT || vk == VK_RMENU || vk == VK_RCONTROL;
         }
 
         private static INPUT MakeVk(ushort vk, bool keyUp)
@@ -850,7 +853,23 @@ namespace PocketHubInput
         public static void TriggerVoiceImeHotkey(string mode, bool isStart)
         {
             if (string.IsNullOrEmpty(mode) || mode == "none") return;
-            if (mode == "doubao_ralt")
+            if (mode == "sogou_ctrl_shift_v")
+            {
+                SendVoiceCombo(new ushort[] { VK_LCONTROL, VK_LSHIFT }, VK_V);
+            }
+            else if (mode == "sogou_ctrl_shift_s")
+            {
+                SendVoiceCombo(new ushort[] { VK_LCONTROL, VK_LSHIFT }, VK_S);
+            }
+            else if (mode == "sogou_rctrl")
+            {
+                SendVoiceSingleVk(VK_RCONTROL);
+            }
+            else if (mode == "sogou_f4")
+            {
+                SendVoiceSingleVk(VK_F4);
+            }
+            else if (mode == "doubao_ralt")
             {
                 SendVoiceSingleVk(VK_RMENU);
             }
@@ -1611,8 +1630,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 52;
-        private const string CURRENT_VERSION_NAME = "1.9.25";
+        private const int CURRENT_VERSION_CODE = 53;
+        private const string CURRENT_VERSION_NAME = "1.9.26";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -1667,26 +1686,34 @@ namespace PocketHubInput
         private volatile int handoffGeneration = 0;
         private IntPtr pendingHandoffHwnd = IntPtr.Zero;
         private readonly object handoffQueueLock = new object();
-        private string voiceHotkeyMode = "doubao_ralt";
+        private string voiceHotkeyMode = "sogou_ctrl_shift_v";
         private const string APP_REG_PATH = @"Software\PocketHubInput";
         private static readonly string[] VOICE_HOTKEY_KEYS = new string[]
         {
-            "doubao_ralt",
+            "sogou_ctrl_shift_v",
+            "sogou_ctrl_shift_s",
+            "sogou_rctrl",
+            "sogou_f4",
             "iflytek_f6",
-            "doubao_ralt_space",
-            "doubao_ctrl_win",
             "win_h",
+            "doubao_ralt",
             "none"
         };
         private static readonly string[] VOICE_HOTKEY_LABELS = new string[]
         {
-            "豆包输入法 · 右Alt (免提模式·推荐)",
+            "搜狗输入法 · Ctrl+Shift+V (推荐)",
+            "搜狗输入法 · Ctrl+Shift+S",
+            "搜狗输入法 · 右Ctrl",
+            "搜狗输入法 · F4",
             "讯飞输入法 · F6 (连续语音)",
-            "豆包输入法 · 右Alt + 空格",
-            "豆包输入法 · 左Ctrl + Win",
             "Windows 系统 · Win + H",
+            "豆包输入法 · 直触模式 (旧版兼容)",
             "关闭自动快捷键 (仅虚拟麦克风)"
         };
+        private static bool IsDoubaoMode(string mode)
+        {
+            return mode != null && mode.StartsWith("doubao_");
+        }
         private CheckBox chkLockInput;
         private CheckBox chkAutoStart;
         private CheckBox chkTopMost;
@@ -2092,7 +2119,7 @@ namespace PocketHubInput
             this.Controls.Add(chkBgNoSteal);
 
             btnAdminElevate = new Button();
-            btnAdminElevate.Text = "测试直触豆包语音（免按键 · 绕过热键拦截）";
+            btnAdminElevate.Text = "测试当前语音输入开关（搜狗/讯飞/系统热键）";
             btnAdminElevate.Location = new Point(14, 302);
             btnAdminElevate.Size = new Size(348, 28);
             btnAdminElevate.FlatStyle = FlatStyle.Flat;
@@ -2105,9 +2132,25 @@ namespace PocketHubInput
                 {
                     try
                     {
-                        bool vis = Win32Input.IsDoubaoVoiceVisible();
-                        bool ok = Win32Input.TriggerDoubaoVoiceDirect(!vis);
-                        AppendPreview(ok ? ("[直触豆包语音成功 -> " + (!vis ? "已开启" : "已停止") + "]\r\n") : "[未找到可见的豆包状态栏(OimeDirectUIWindow)，请确认豆包状态栏已显示]\r\n");
+                        string modeSnap = voiceHotkeyMode;
+                        if (IsDoubaoMode(modeSnap))
+                        {
+                            bool vis = Win32Input.IsDoubaoVoiceVisible();
+                            bool ok = Win32Input.TriggerDoubaoVoiceDirect(!vis);
+                            AppendPreview(ok ? ("[直触豆包语音成功 -> " + (!vis ? "已开启" : "已停止") + "]\r\n") : "[未找到可见的豆包状态栏(OimeDirectUIWindow)]\r\n");
+                        }
+                        else
+                        {
+                            lock (win32InputLock)
+                            {
+                                EnsureLockedFocusBeforeTyping();
+                                Thread.Sleep(30);
+                                Win32Input.TriggerVoiceImeHotkey(modeSnap, !voiceCtrlWinActive);
+                            }
+                            int idx = Array.IndexOf(VOICE_HOTKEY_KEYS, modeSnap);
+                            string lbl = (idx >= 0 && idx < VOICE_HOTKEY_LABELS.Length) ? VOICE_HOTKEY_LABELS[idx] : modeSnap;
+                            AppendPreview("[已发送语音快捷键测试 -> " + lbl + "]\r\n");
+                        }
                     }
                     catch { }
                 }));
@@ -2541,7 +2584,7 @@ namespace PocketHubInput
                 {
                     if (key != null)
                     {
-                        object val = key.GetValue("VoiceHotkeyMode");
+                        object val = key.GetValue("VoiceHotkeyModeV2");
                         if (val != null)
                         {
                             string s = Convert.ToString(val);
@@ -2551,7 +2594,7 @@ namespace PocketHubInput
                 }
             }
             catch { }
-            return "doubao_ralt";
+            return "sogou_ctrl_shift_v";
         }
 
         private void SaveVoiceHotkeyMode(string mode)
@@ -2560,7 +2603,7 @@ namespace PocketHubInput
             {
                 using (RegistryKey key = Registry.CurrentUser.CreateSubKey(APP_REG_PATH))
                 {
-                    if (key != null) key.SetValue("VoiceHotkeyMode", mode ?? "doubao_ralt", RegistryValueKind.String);
+                    if (key != null) key.SetValue("VoiceHotkeyModeV2", mode ?? "sogou_ctrl_shift_v", RegistryValueKind.String);
                 }
             }
             catch { }
@@ -3033,7 +3076,7 @@ namespace PocketHubInput
                                 // Authoritative multi-window handoff:
                                 // As long as voiceSessionWanted is true, clicking ANY editable window (even after
                                 // clicking multiple tabs/windows rapidly!) ALWAYS keeps Doubao alive on the newest window!
-                                bool needHandoff = voiceSessionWanted && (!Win32Input.IsDoubaoVoiceVisible() || fg != lastVoiceBoundHwnd);
+                                bool needHandoff = IsDoubaoMode(voiceHotkeyMode) && voiceSessionWanted && (!Win32Input.IsDoubaoVoiceVisible() || fg != lastVoiceBoundHwnd);
                                 if (needHandoff)
                                 {
                                     ScheduleDoubaoHandoff(fg);
@@ -3512,7 +3555,9 @@ namespace PocketHubInput
                         string upper = code.ToUpperInvariant();
                         if (upper == "VOICE_CTRL_WIN_START" || upper == "VOICE_CTRL_WIN_STOP" || upper == "VOICE_CTRL_WIN")
                         {
-                            // Respect explicit START / STOP from phone so START never stops and STOP never restarts!
+                            string modeSnap = voiceHotkeyMode;
+                            bool useDoubao = IsDoubaoMode(modeSnap);
+                            bool prevActive = voiceCtrlWinActive;
                             bool isStart;
                             if (upper == "VOICE_CTRL_WIN_START")
                             {
@@ -3528,7 +3573,7 @@ namespace PocketHubInput
                             }
                             else
                             {
-                                isStart = !Win32Input.IsDoubaoVoiceVisible();
+                                isStart = useDoubao ? !Win32Input.IsDoubaoVoiceVisible() : !prevActive;
                                 voiceSessionWanted = isStart;
                             }
                             voiceCtrlWinActive = isStart;
@@ -3555,14 +3600,27 @@ namespace PocketHubInput
                                                 SetLockTarget(fgCheck);
                                             }
                                             EnsureLockedFocusBeforeTyping();
-                                            Thread.Sleep(35);
-                                            bool directOk = Win32Input.TriggerDoubaoVoiceDirect(true);
-                                            if (!directOk)
+                                            Thread.Sleep(25);
+                                            if (useDoubao)
                                             {
-                                                Win32Input.TriggerVoiceImeHotkey(voiceHotkeyMode, true);
+                                                bool directOk = Win32Input.TriggerDoubaoVoiceDirect(true);
+                                                if (!directOk) Win32Input.TriggerVoiceImeHotkey(modeSnap, true);
+                                            }
+                                            else if (!prevActive)
+                                            {
+                                                Win32Input.TriggerVoiceImeHotkey(modeSnap, true);
                                             }
                                         }
-                                        AppendPreview("[语音已直触开启 · 等待豆包就绪后自动补录前 " + secSnap + " 秒]\r\n");
+                                        if (!useDoubao && !prevActive && secSnap > 0)
+                                        {
+                                            Thread.Sleep(220);
+                                            VirtualMicPlayer p = activeMicPlayer;
+                                            int preMs = (p != null) ? p.FlushPreRoll(secSnap) : 0;
+                                            lastFlushedPreRollMs = preMs;
+                                        }
+                                        int idx = Array.IndexOf(VOICE_HOTKEY_KEYS, modeSnap);
+                                        string lbl = (idx >= 0 && idx < VOICE_HOTKEY_LABELS.Length) ? VOICE_HOTKEY_LABELS[idx] : modeSnap;
+                                        AppendPreview("[语音已开启 -> " + lbl + "]\r\n");
                                     }
                                     catch { }
                                 }));
@@ -3576,26 +3634,40 @@ namespace PocketHubInput
                                     try
                                     {
                                         lastDoubaoActiveTick = 0;
-                                        if (Win32Input.IsDoubaoVoiceVisible())
+                                        if (useDoubao)
                                         {
-                                            int flushed = lastFlushedPreRollMs;
-                                            int waitTail = (flushed <= 0) ? 120 : Math.Min(1200, Math.Max(260, flushed));
-                                            Thread.Sleep(waitTail);
-                                            lock (win32InputLock)
+                                            if (Win32Input.IsDoubaoVoiceVisible())
                                             {
-                                                if (Win32Input.IsDoubaoVoiceVisible())
+                                                int flushed = lastFlushedPreRollMs;
+                                                int waitTail = (flushed <= 0) ? 120 : Math.Min(1200, Math.Max(260, flushed));
+                                                Thread.Sleep(waitTail);
+                                                lock (win32InputLock)
                                                 {
-                                                    bool directOk = Win32Input.TriggerDoubaoVoiceDirect(false);
-                                                    if (!directOk && Win32Input.IsDoubaoVoiceVisible())
+                                                    if (Win32Input.IsDoubaoVoiceVisible())
                                                     {
-                                                        Win32Input.TriggerVoiceImeHotkey(voiceHotkeyMode, false);
+                                                        bool directOk = Win32Input.TriggerDoubaoVoiceDirect(false);
+                                                        if (!directOk && Win32Input.IsDoubaoVoiceVisible())
+                                                        {
+                                                            Win32Input.TriggerVoiceImeHotkey(modeSnap, false);
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
-                                        Thread.Sleep(40);
+                                        else if (prevActive)
+                                        {
+                                            int flushed = lastFlushedPreRollMs;
+                                            int waitTail = (flushed <= 0) ? 100 : Math.Min(900, Math.Max(200, flushed));
+                                            Thread.Sleep(waitTail);
+                                            lock (win32InputLock)
+                                            {
+                                                Win32Input.TriggerVoiceImeHotkey(modeSnap, false);
+                                            }
+                                        }
+                                        Thread.Sleep(35);
                                         VirtualMicPlayer p = activeMicPlayer;
                                         if (p != null) p.ResetWaveQueue();
+                                        lastFlushedPreRollMs = 0;
                                         lastDoubaoActiveTick = 0;
                                         AppendPreview("[语音已停止 · 不会误重启]\r\n");
                                     }
