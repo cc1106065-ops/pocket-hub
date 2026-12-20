@@ -56,6 +56,12 @@ namespace PocketHubInput
         private const ushort VK_F5 = 0x74;
         private const ushort VK_OEM_PLUS = 0xBB;
         private const ushort VK_OEM_MINUS = 0xBD;
+        private const ushort VK_VOLUME_MUTE = 0xAD;
+        private const ushort VK_VOLUME_DOWN = 0xAE;
+        private const ushort VK_VOLUME_UP = 0xAF;
+        private const ushort VK_MEDIA_NEXT_TRACK = 0xB0;
+        private const ushort VK_MEDIA_PREV_TRACK = 0xB1;
+        private const ushort VK_MEDIA_PLAY_PAUSE = 0xB3;
 
         private const int VK_LBUTTON = 0x01;
         private const int IDC_ARROW = 32512;
@@ -769,13 +775,75 @@ namespace PocketHubInput
             else if (upper == "SAVE") SendCombo(new ushort[] { VK_CONTROL }, VK_S);
             else if (upper == "SHOW_DESKTOP") SendCombo(new ushort[] { VK_LWIN }, VK_D);
             else if (upper == "SNIP_TOOL") SendCombo(new ushort[] { VK_LWIN, VK_SHIFT }, VK_S);
+            else if (upper == "MEDIA_PLAY_PAUSE") SendSingleVk(VK_MEDIA_PLAY_PAUSE);
+            else if (upper == "MEDIA_NEXT") SendSingleVk(VK_MEDIA_NEXT_TRACK);
+            else if (upper == "MEDIA_PREV") SendSingleVk(VK_MEDIA_PREV_TRACK);
+            else if (upper == "VOL_UP") SendSingleVk(VK_VOLUME_UP);
+            else if (upper == "VOL_DOWN") SendSingleVk(VK_VOLUME_DOWN);
+            else if (upper == "VOL_MUTE") SendSingleVk(VK_VOLUME_MUTE);
+            else if (upper == "BOSS_KEY") { SendSingleVk(VK_VOLUME_MUTE); SendCombo(new ushort[] { VK_LWIN }, VK_D); }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MEMORYSTATUSEX
+        {
+            public uint dwLength;
+            public uint dwMemoryLoad;
+            public ulong ullTotalPhys;
+            public ulong ullAvailPhys;
+            public ulong ullTotalPageFile;
+            public ulong ullAvailPageFile;
+            public ulong ullTotalVirtual;
+            public ulong ullAvailVirtual;
+            public ulong ullAvailExtendedVirtual;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetSystemTimes(out long lpIdleTime, out long lpKernelTime, out long lpUserTime);
+
+        public static int GetRamPercent()
+        {
+            try
+            {
+                MEMORYSTATUSEX ms = new MEMORYSTATUSEX();
+                ms.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+                if (GlobalMemoryStatusEx(ref ms)) return (int)ms.dwMemoryLoad;
+            }
+            catch { }
+            return 0;
+        }
+
+        private static long prevIdle = 0;
+        private static long prevKernel = 0;
+        private static long prevUser = 0;
+        public static int GetCpuPercent()
+        {
+            try
+            {
+                long idle, kernel, user;
+                if (!GetSystemTimes(out idle, out kernel, out user)) return 0;
+                long dIdle = idle - prevIdle;
+                long dKernel = kernel - prevKernel;
+                long dUser = user - prevUser;
+                prevIdle = idle; prevKernel = kernel; prevUser = user;
+                long total = dKernel + dUser;
+                if (total <= 0) return 0;
+                int pct = (int)((total - dIdle) * 100L / total);
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                return pct;
+            }
+            catch { return 0; }
         }
     }
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 28;
-        private const string CURRENT_VERSION_NAME = "1.9.1";
+        private const int CURRENT_VERSION_CODE = 29;
+        private const string CURRENT_VERSION_NAME = "1.9.2";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -1302,6 +1370,52 @@ namespace PocketHubInput
             }
         }
 
+        private void PcStatsAndClipMonitorWorker()
+        {
+            uint lastClipSeq = 0;
+            JavaScriptSerializer json = new JavaScriptSerializer();
+            while (appRunning)
+            {
+                try
+                {
+                    List<PhoneSession> sessions = GetActiveSessionsSnapshot();
+                    if (sessions.Count > 0)
+                    {
+                        int cpu = Win32Input.GetCpuPercent();
+                        int ram = Win32Input.GetRamPercent();
+                        BroadcastLineToAllPhones("{\"type\":\"pc_stats\",\"cpu\":" + cpu + ",\"ram\":" + ram + "}");
+
+                        uint curSeq = Win32Input.GetClipboardSequenceNumber();
+                        if (curSeq != lastClipSeq)
+                        {
+                            lastClipSeq = curSeq;
+                            SafeUi(delegate
+                            {
+                                try
+                                {
+                                    if (Clipboard.ContainsText())
+                                    {
+                                        string clip = Clipboard.GetText();
+                                        if (!string.IsNullOrEmpty(clip))
+                                        {
+                                            if (clip.Length > 300) clip = clip.Substring(0, 300);
+                                            Dictionary<string, object> p = new Dictionary<string, object>();
+                                            p["type"] = "clip_push";
+                                            p["text"] = clip;
+                                            BroadcastLineToAllPhones(json.Serialize(p));
+                                        }
+                                    }
+                                }
+                                catch { }
+                            });
+                        }
+                    }
+                }
+                catch { }
+                Thread.Sleep(1500);
+            }
+        }
+
         private void SendLockStateToPhone(bool enabled, string title)
         {
             try
@@ -1500,6 +1614,10 @@ namespace PocketHubInput
             Thread selThread = new Thread(SelectionMonitorWorker);
             selThread.IsBackground = true;
             selThread.Start();
+
+            Thread statsThread = new Thread(PcStatsAndClipMonitorWorker);
+            statsThread.IsBackground = true;
+            statsThread.Start();
 
             Thread updateThread = new Thread(new ThreadStart(delegate
             {
@@ -1875,6 +1993,20 @@ namespace PocketHubInput
                     else if (type == "ping")
                     {
                         if (!session.TrySendLine("{\"type\":\"pong\"}")) break;
+                    }
+                    else if (type == "paste_text")
+                    {
+                        if (syncPaused) continue;
+                        string txt = obj.ContainsKey("text") ? Convert.ToString(obj["text"]) : "";
+                        if (!string.IsNullOrEmpty(txt))
+                        {
+                            lock (win32InputLock)
+                            {
+                                EnsureLockedFocusBeforeTyping();
+                                Win32Input.ApplyDiff(0, txt);
+                            }
+                            AppendPreview(txt);
+                        }
                     }
                     else if (type == "diff")
                     {
