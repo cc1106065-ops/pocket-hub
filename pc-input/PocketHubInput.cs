@@ -11,6 +11,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
+using System.Windows.Automation;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -341,6 +342,15 @@ namespace PocketHubInput
         [DllImport("user32.dll")]
         private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
 
+        [DllImport("user32.dll")]
+        private static extern uint GetClipboardSequenceNumber();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+        private const uint EM_GETSEL = 0x00B0;
+        private const uint SMTO_ABORTIFHUNG = 0x0002;
+
         public static bool IsLeftMouseDown()
         {
             return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
@@ -376,6 +386,101 @@ namespace PocketHubInput
                 return 0;
             }
             catch { return 0; }
+        }
+
+        public static bool HasActiveSelection()
+        {
+            // 1. 极速检测传统 Win32 编辑框选中范围（不依赖光标形态）
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg != IntPtr.Zero)
+                {
+                    uint pid;
+                    uint tid = GetWindowThreadProcessId(fg, out pid);
+                    if (tid != 0)
+                    {
+                        GUITHREADINFO gti = new GUITHREADINFO();
+                        gti.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+                        if (GetGUIThreadInfo(tid, ref gti) && gti.hwndFocus != IntPtr.Zero)
+                        {
+                            IntPtr res;
+                            IntPtr ok = SendMessageTimeout(gti.hwndFocus, EM_GETSEL, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 30, out res);
+                            if (ok != IntPtr.Zero)
+                            {
+                                long v = res.ToInt64();
+                                int start = (int)(v & 0xFFFF);
+                                int end = (int)((v >> 16) & 0xFFFF);
+                                if (start != end) return true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 2. Windows UI Automation 实时检测浏览器/微信/VS Code/Office/资源管理器等任意应用的文字或文件选中
+            try
+            {
+                AutomationElement focused = AutomationElement.FocusedElement;
+                if (focused != null)
+                {
+                    object patternObj;
+                    if (focused.TryGetCurrentPattern(TextPattern.Pattern, out patternObj))
+                    {
+                        TextPattern tp = patternObj as TextPattern;
+                        if (tp != null)
+                        {
+                            TextPatternRange[] ranges = tp.GetSelection();
+                            if (ranges != null)
+                            {
+                                for (int i = 0; i < ranges.Length; i++)
+                                {
+                                    string t = ranges[i].GetText(1);
+                                    if (!string.IsNullOrEmpty(t)) return true;
+                                }
+                            }
+                        }
+                    }
+                    if (focused.TryGetCurrentPattern(SelectionPattern.Pattern, out patternObj))
+                    {
+                        SelectionPattern sp = patternObj as SelectionPattern;
+                        if (sp != null)
+                        {
+                            AutomationElement[] items = sp.Current.GetSelection();
+                            if (items != null && items.Length > 0) return true;
+                        }
+                    }
+                    if (focused.TryGetCurrentPattern(SelectionItemPattern.Pattern, out patternObj))
+                    {
+                        SelectionItemPattern sip = patternObj as SelectionItemPattern;
+                        if (sip != null && sip.Current.IsSelected) return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static void SendSmartCopyOrEnter()
+        {
+            // 实测剪贴板序列号：只要当前有选中任何内容（无论光标是不是 I 型），Ctrl+C 都会触发剪贴板更新；无选中则直接发回车
+            uint seqBefore = GetClipboardSequenceNumber();
+            SendCombo(new ushort[] { VK_CONTROL }, VK_C);
+            bool copied = false;
+            for (int i = 0; i < 8; i++)
+            {
+                Thread.Sleep(15);
+                if (GetClipboardSequenceNumber() != seqBefore)
+                {
+                    copied = true;
+                    break;
+                }
+            }
+            if (!copied)
+            {
+                SendSingleVk(VK_RETURN);
+            }
         }
 
         public static bool WindowHasCaret(IntPtr hWnd)
@@ -643,6 +748,7 @@ namespace PocketHubInput
             else if (upper == "SELECT_ALL") SendCombo(new ushort[] { VK_CONTROL }, VK_A);
             else if (upper == "UNDO") SendCombo(new ushort[] { VK_CONTROL }, VK_Z);
             else if (upper == "COPY") SendCombo(new ushort[] { VK_CONTROL }, VK_C);
+            else if (upper == "SMART_COPY_ENTER") SendSmartCopyOrEnter();
             else if (upper == "PASTE") SendCombo(new ushort[] { VK_CONTROL }, VK_V);
             else if (upper == "CUT") SendCombo(new ushort[] { VK_CONTROL }, VK_X);
             else if (upper == "REDO") SendCombo(new ushort[] { VK_CONTROL }, VK_Y);
@@ -661,8 +767,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 22;
-        private const string CURRENT_VERSION_NAME = "1.6.0";
+        private const int CURRENT_VERSION_CODE = 24;
+        private const string CURRENT_VERSION_NAME = "1.6.2";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -686,6 +792,7 @@ namespace PocketHubInput
 
         private volatile bool appRunning = true;
         private volatile bool syncPaused = false;
+        private volatile bool padTouchActive = false;
         private volatile bool isConnected = false;
         private volatile bool lockInputEnabled = true;
         private volatile bool remoteStreamActive = false;
@@ -1005,6 +1112,55 @@ namespace PocketHubInput
             SendLockStateToPhone(enabled, (hwnd != IntPtr.Zero && Win32Input.IsWindow(hwnd)) ? title : "");
         }
 
+        private void SendSelectionStateToPhone(bool hasSel)
+        {
+            try
+            {
+                string line = hasSel ? "{\"type\":\"sel_state\",\"has_sel\":true}" : "{\"type\":\"sel_state\",\"has_sel\":false}";
+                lock (tcpLock)
+                {
+                    if (activeWriter != null)
+                    {
+                        activeWriter.WriteLine(line);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void SelectionMonitorWorker()
+        {
+            int lastSent = -1;
+            while (appRunning)
+            {
+                try
+                {
+                    bool connected = false;
+                    lock (tcpLock) { connected = (activeWriter != null); }
+                    if (!connected)
+                    {
+                        lastSent = -1;
+                        padTouchActive = false;
+                        Thread.Sleep(250);
+                        continue;
+                    }
+                    if (padTouchActive && !syncPaused)
+                    {
+                        Win32Input.ActivateWindowUnderCursor(selfHwnd);
+                    }
+                    bool hasSel = Win32Input.HasActiveSelection();
+                    int stateInt = hasSel ? 1 : 0;
+                    if (stateInt != lastSent)
+                    {
+                        lastSent = stateInt;
+                        SendSelectionStateToPhone(hasSel);
+                    }
+                }
+                catch { }
+                Thread.Sleep(100);
+            }
+        }
+
         private void SendLockStateToPhone(bool enabled, string title)
         {
             try
@@ -1153,6 +1309,10 @@ namespace PocketHubInput
             Thread streamThread = new Thread(ScreenStreamWorker);
             streamThread.IsBackground = true;
             streamThread.Start();
+
+            Thread selThread = new Thread(SelectionMonitorWorker);
+            selThread.IsBackground = true;
+            selThread.Start();
 
             Thread updateThread = new Thread(new ThreadStart(delegate
             {
@@ -1509,6 +1669,15 @@ namespace PocketHubInput
                                     EnsureLockedFocusBeforeTyping();
                                 }
                                 Win32Input.SendSpecialKey(code);
+                            }
+                        }
+                        else if (type == "pad_touch")
+                        {
+                            bool active = obj.ContainsKey("active") && Convert.ToBoolean(obj["active"]);
+                            padTouchActive = active;
+                            if (active && !syncPaused)
+                            {
+                                Win32Input.ActivateWindowUnderCursor(selfHwnd);
                             }
                         }
                         else if (type == "scroll")

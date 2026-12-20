@@ -106,6 +106,8 @@ internal object RemoteControlServer {
     @Volatile var lastRttMs: Long = -1L
         private set
     @Volatile var onProfileDataReceived: ((String) -> Unit)? = null
+    val pcHasSelectionState = mutableStateOf(false)
+    private val ctrlMainHandler = Handler(Looper.getMainLooper())
 
     private class ClientSession(
         val socket: Socket,
@@ -220,6 +222,12 @@ internal object RemoteControlServer {
                                 pcLockedTitle = obj.optString("title", "")
                                 notifyStatus()
                             }
+                        } else if (line.contains("\"sel_state\"")) {
+                            runCatching {
+                                val obj = JSONObject(line)
+                                val hasSel = obj.optBoolean("has_sel", false)
+                                ctrlMainHandler.post { pcHasSelectionState.value = hasSel }
+                            }
                         } else if (line.contains("\"profile_data\"")) {
                             onProfileDataReceived?.invoke(line)
                         }
@@ -233,7 +241,7 @@ internal object RemoteControlServer {
     private fun removeClient(session: ClientSession) {
         if (clients.remove(session)) {
             runCatching { session.socket.close() }
-            if (clients.isEmpty()) lastRttMs = -1L
+            if (clients.isEmpty()) { lastRttMs = -1L; ctrlMainHandler.post { pcHasSelectionState.value = false } }
             notifyStatus()
         }
     }
@@ -284,6 +292,13 @@ internal object RemoteControlServer {
         broadcastLine(JSONObject().apply {
             put("type", "lock_cmd")
             put("action", action)
+        }.toString())
+    }
+
+    fun sendPadTouch(active: Boolean) {
+        broadcast(JSONObject().apply {
+            put("type", "pad_touch")
+            put("active", active)
         }.toString())
     }
 

@@ -107,6 +107,7 @@ internal data class PadButtonItem(
 
 private val ALL_PC_SHORTCUTS = listOf(
     PcShortcutOption("NONE", "关闭", "不触发任何操作（关闭）", "常用编辑"),
+    PcShortcutOption("SMART_COPY_ENTER", "智复/回车", "智能单点 (有选复制 / 无选回车)", "常用编辑"),
     PcShortcutOption("COPY", "复制", "复制 (Ctrl+C)", "常用编辑"),
     PcShortcutOption("PASTE", "粘贴", "粘贴 (Ctrl+V)", "常用编辑"),
     PcShortcutOption("SELECT_ALL", "全选", "全选 (Ctrl+A)", "常用编辑"),
@@ -172,7 +173,7 @@ private fun shortcutByCode(code: String): PcShortcutOption {
 
 private fun accentForShortcut(code: String, p: RemotePalette): Color {
     return when (code) {
-        "COPY", "CUT" -> p.cyan
+        "SMART_COPY_ENTER", "COPY", "CUT" -> p.cyan
         "PASTE", "ENTER", "CTRL_ENTER" -> p.green
         "SELECT_ALL", "UNDO", "REDO" -> p.purple
         "SCREENSHOT_WINDOW", "SCREENSHOT_FULL", "SNIP_TOOL" -> p.amber
@@ -350,7 +351,22 @@ internal fun TouchpadSyncView(
     }
 
     // 触控板单击 / 双击 / 长按快捷键 & 双击判定时间（150ms ~ 500ms，默认 260ms）
-    var singleTapCode by remember { mutableStateOf(prefs.getString("pad_single_tap", "COPY") ?: "COPY") }
+    var singleTapCode by remember {
+        val raw = prefs.getString("pad_single_tap", "SMART_COPY_ENTER") ?: "SMART_COPY_ENTER"
+        val migrated = if (!prefs.getBoolean("v161_smart_tap_migrated", false) && raw == "COPY") {
+            prefs.edit()
+                .putString("pad_single_tap", "SMART_COPY_ENTER")
+                .putBoolean("v161_smart_tap_migrated", true)
+                .apply()
+            "SMART_COPY_ENTER"
+        } else {
+            if (!prefs.getBoolean("v161_smart_tap_migrated", false)) {
+                prefs.edit().putBoolean("v161_smart_tap_migrated", true).apply()
+            }
+            raw
+        }
+        mutableStateOf(migrated)
+    }
     var doubleTapCode by remember { mutableStateOf(prefs.getString("pad_double_tap", "PASTE") ?: "PASTE") }
     var longPressCode by remember { mutableStateOf(prefs.getString("pad_long_press", "SELECT_ALL") ?: "SELECT_ALL") }
     var doubleTapMs by remember { mutableIntStateOf(prefs.getInt("pad_double_tap_ms", 260).coerceIn(150, 500)) }
@@ -402,7 +418,7 @@ internal fun TouchpadSyncView(
     LaunchedEffect(cloudSyncTick) {
         if (cloudSyncTick <= 0) return@LaunchedEffect
         buttons = if (prefs.contains(KEY_PAD_BUTTONS)) loadPadButtons(prefs.getString(KEY_PAD_BUTTONS, "")) else defaultPadButtons()
-        singleTapCode = prefs.getString("pad_single_tap", "COPY") ?: "COPY"
+        singleTapCode = prefs.getString("pad_single_tap", "SMART_COPY_ENTER") ?: "SMART_COPY_ENTER"
         doubleTapCode = prefs.getString("pad_double_tap", "PASTE") ?: "PASTE"
         longPressCode = prefs.getString("pad_long_press", "SELECT_ALL") ?: "SELECT_ALL"
         doubleTapMs = prefs.getInt("pad_double_tap_ms", 260).coerceIn(150, 500)
@@ -693,14 +709,19 @@ internal fun TouchpadSyncView(
                             lastDoubleTapAtMs = 0L
                             isDragging = true
                             accum = 0f
+                            if (syncEnabled && autoFocusOnScroll) {
+                                RemoteControlServer.sendPadTouch(true)
+                            }
                         },
                         onDragEnd = {
+                            if (autoFocusOnScroll) RemoteControlServer.sendPadTouch(false)
                             isDragging = false
                             dragDirection = 0
                             dragHint = "上下滑动 · 单击/双击/长按触发指令"
                             accum = 0f
                         },
                         onDragCancel = {
+                            if (autoFocusOnScroll) RemoteControlServer.sendPadTouch(false)
                             isDragging = false
                             dragDirection = 0
                             dragHint = "上下滑动 · 单击/双击/长按触发指令"
@@ -769,7 +790,7 @@ internal fun TouchpadSyncView(
                     color = if (editLayoutMode) p.amber else if (isDragging || dragHint.startsWith("⚡")) p.cyan else p.textSub
                 )
                 Text(
-                    text = "单:${shortcutByCode(singleTapCode).shortLabel} · 双:${shortcutByCode(doubleTapCode).shortLabel} · 长:${shortcutByCode(longPressCode).shortLabel}",
+                    text = "单:${if (singleTapCode == "SMART_COPY_ENTER") { if (RemoteControlServer.pcHasSelectionState.value) "复制" else "回车" } else shortcutByCode(singleTapCode).shortLabel} · 双:${shortcutByCode(doubleTapCode).shortLabel} · 长:${shortcutByCode(longPressCode).shortLabel}",
                     fontSize = 10.sp,
                     color = p.textSub.copy(alpha = 0.7f)
                 )
@@ -1485,8 +1506,8 @@ internal fun TouchpadSyncView(
 
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("滚动自动置顶激活光标下窗口", fontSize = 13.sp, color = p.textMain)
-                            Text("鼠标指到后台窗口时，滑一下立刻置顶启用", fontSize = 11.sp, color = p.textSub)
+                            Text("滑后按住持续置顶光标下窗口", fontSize = 13.sp, color = p.textMain)
+                            Text("先轻滑一下不松手，光标指到哪个窗口就自动浮到最前（不与长按冲突）", fontSize = 11.sp, color = p.textSub)
                         }
                         Switch(
                             checked = autoFocusOnScroll,
