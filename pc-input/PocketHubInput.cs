@@ -654,8 +654,8 @@ namespace PocketHubInput
                             RECT r;
                             if (GetWindowRect(h, out r))
                             {
-                                int w = r.Right - r.Left;
-                                int ht = r.Bottom - r.Top;
+                                int w = r.right - r.left;
+                                int ht = r.bottom - r.top;
                                 if (w >= 100 && w <= 320 && ht >= 24 && ht <= 75)
                                 {
                                     bar = h;
@@ -669,8 +669,8 @@ namespace PocketHubInput
                 }, IntPtr.Zero);
 
                 if (bar == IntPtr.Zero) return false;
-                int bw = barRect.Right - barRect.Left;
-                int bh = barRect.Bottom - barRect.Top;
+                int bw = barRect.right - barRect.left;
+                int bh = barRect.bottom - barRect.top;
                 int dx = (bw * 52) / 178;
                 if (dx < 10) dx = 52;
                 int cy = bh / 2;
@@ -1573,8 +1573,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 46;
-        private const string CURRENT_VERSION_NAME = "1.9.19";
+        private const int CURRENT_VERSION_CODE = 47;
+        private const string CURRENT_VERSION_NAME = "1.9.20";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
