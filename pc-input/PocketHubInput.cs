@@ -842,8 +842,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 30;
-        private const string CURRENT_VERSION_NAME = "1.9.3";
+        private const int CURRENT_VERSION_CODE = 31;
+        private const string CURRENT_VERSION_NAME = "1.9.4";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
@@ -2700,6 +2700,24 @@ namespace PocketHubInput
             catch { }
         }
 
+        private int lastSkippedUpdateCode = 0;
+
+        private static string ComputeFileSha256(string path)
+        {
+            try
+            {
+                using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+                using (FileStream fs = File.OpenRead(path))
+                {
+                    byte[] hash = sha.ComputeHash(fs);
+                    StringBuilder sb = new StringBuilder(hash.Length * 2);
+                    for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
+                    return sb.ToString();
+                }
+            }
+            catch { return ""; }
+        }
+
         private void CheckUpdateAsync(bool manual)
         {
             Thread t = new Thread(new ThreadStart(delegate
@@ -2707,7 +2725,8 @@ namespace PocketHubInput
                 try
                 {
                     ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls;
-                    string body = DownloadStringWithFallback(VERSION_JSON_MIRROR, VERSION_JSON_DIRECT);
+                    string cb = "?t=" + DateTime.UtcNow.Ticks;
+                    string body = DownloadStringWithFallback(VERSION_JSON_MIRROR + cb, VERSION_JSON_DIRECT + cb);
                     if (string.IsNullOrEmpty(body))
                     {
                         if (manual) SafeUi(delegate { MessageBox.Show("暂时无法连接到更新服务器，请稍后重试。", "检查更新"); });
@@ -2726,16 +2745,36 @@ namespace PocketHubInput
 
                     if (remoteCode > CURRENT_VERSION_CODE && !string.IsNullOrEmpty(exeUrl))
                     {
+                        if (!manual && remoteCode == lastSkippedUpdateCode) return;
                         UpdateStatus("发现电脑端新版本 v" + remoteName + "，正在下载更新...", Color.FromArgb(56, 189, 248));
                         string curExe = Application.ExecutablePath;
                         string newExe = curExe + ".new";
-                        string mirrorExe = "https://gh-proxy.com/" + exeUrl;
-                        if (DownloadFileWithFallback(mirrorExe, exeUrl, newExe))
+                        string exeBust = exeUrl + (exeUrl.IndexOf('?') >= 0 ? "&" : "?") + "v=" + remoteCode + "&t=" + DateTime.UtcNow.Ticks;
+                        string mirrorExe = "https://gh-proxy.com/" + exeBust;
+                        string mirrorExe2 = "https://ghfast.top/" + exeBust;
+                        bool dlOk = DownloadFileWithFallback(mirrorExe, mirrorExe2, newExe);
+                        if (!dlOk) dlOk = DownloadFileWithFallback(exeBust, exeUrl, newExe);
+                        if (dlOk && File.Exists(newExe))
                         {
+                            FileInfo fi = new FileInfo(newExe);
+                            string curHash = ComputeFileSha256(curExe);
+                            string newHash = ComputeFileSha256(newExe);
+                            if (fi.Length < 20000 || (!string.IsNullOrEmpty(curHash) && string.Equals(curHash, newHash, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                try { File.Delete(newExe); } catch { }
+                                lastSkippedUpdateCode = remoteCode;
+                                UpdateStatus("云端安装包与当前版本一致，已自动防死循环跳过", Color.FromArgb(250, 204, 21));
+                                if (manual) SafeUi(delegate { MessageBox.Show("检测到云端安装包尚未同步或与当前文件完全相同，已跳过覆盖以防循环更新。", "检查更新"); });
+                                return;
+                            }
                             string batPath = Path.Combine(Path.GetTempPath(), "pockethub_self_update.cmd");
                             string bat = "@echo off\r\n" +
-                                         "timeout /t 1 /nobreak >nul\r\n" +
-                                         "move /y \"" + newExe + "\" \"" + curExe + "\" >nul\r\n" +
+                                         "for /L %%i in (1,1,12) do (\r\n" +
+                                         "  ping -n 2 127.0.0.1 >nul\r\n" +
+                                         "  move /y \"" + newExe + "\" \"" + curExe + "\" >nul 2>&1\r\n" +
+                                         "  if not exist \"" + newExe + "\" goto launch\r\n" +
+                                         ")\r\n" +
+                                         ":launch\r\n" +
                                          "start \"\" \"" + curExe + "\"\r\n" +
                                          "del \"%~f0\"\r\n";
                             File.WriteAllText(batPath, bat, Encoding.Default);

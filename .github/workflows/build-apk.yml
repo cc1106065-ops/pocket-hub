@@ -78,7 +78,13 @@ jobs:
             MonitorApp.apk
             DirectPrint.apk
 
-      - name: Publish Latest Release for In-App OTA
+      - name: Upload version.json Artifact (Published only after PC EXE succeeds)
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketHub-Version-Json
+          path: version.json
+
+      - name: Publish APKs to Latest Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
@@ -90,7 +96,6 @@ jobs:
             PocketHub.apk
             MonitorApp.apk
             DirectPrint.apk
-            version.json
 
   build-pc-input:
     runs-on: windows-latest
@@ -105,13 +110,18 @@ jobs:
           C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ /utf8output /lib:C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:WindowsBase.dll /r:UIAutomationClient.dll /r:UIAutomationTypes.dll /out:PocketHubInput.exe pc-input\PocketHubInput.cs
           dir PocketHubInput.exe
 
+      - name: Download version.json Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: PocketHub-Version-Json
+
       - name: Upload PC EXE Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PocketHubInput-Windows-EXE
           path: PocketHubInput.exe
 
-      - name: Attach PocketHubInput.exe to Latest Release
+      - name: Atomically Publish PocketHubInput.exe + version.json to Latest Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
@@ -119,3 +129,4 @@ jobs:
           make_latest: true
           files: |
             PocketHubInput.exe
+            version.json
