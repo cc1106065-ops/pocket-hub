@@ -358,6 +358,32 @@ namespace PocketHubInput
         [DllImport("user32.dll")]
         public static extern uint GetClipboardSequenceNumber();
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        public static bool IsConsoleOrTerminalWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            try
+            {
+                StringBuilder sb = new StringBuilder(128);
+                int len = GetClassName(hwnd, sb, sb.Capacity);
+                if (len <= 0) return false;
+                string cls = sb.ToString();
+                if (cls == "ConsoleWindowClass" ||
+                    cls == "CASCADIA_HOSTING_WINDOW_CLASS" ||
+                    cls == "mintty" ||
+                    cls == "VirtualConsoleClass" ||
+                    cls == "PuTTY" ||
+                    cls.IndexOf("Terminal", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
 
@@ -477,7 +503,26 @@ namespace PocketHubInput
 
         public static void SendSmartCopyOrEnter()
         {
-            // 实测剪贴板序列号：只要当前有选中任何内容（无论光标是不是 I 型），Ctrl+C 都会触发剪贴板更新；无选中则直接发回车
+            IntPtr fg = GetForegroundWindow();
+            // 终端/CMD 窗口绝对不能盲发 Ctrl+C（未选中时 Ctrl+C 会触发 SIGINT 直接清空并中断当前命令行！）
+            if (IsConsoleOrTerminalWindow(fg))
+            {
+                if (HasActiveSelection())
+                {
+                    SendCombo(new ushort[] { VK_CONTROL }, VK_C);
+                }
+                else
+                {
+                    SendSingleVk(VK_RETURN);
+                }
+                return;
+            }
+            // 普通窗口先用 UIA 极速判断，未命中再安全试探 Ctrl+C 剪贴板序列号
+            if (HasActiveSelection())
+            {
+                SendCombo(new ushort[] { VK_CONTROL }, VK_C);
+                return;
+            }
             uint seqBefore = GetClipboardSequenceNumber();
             SendCombo(new ushort[] { VK_CONTROL }, VK_C);
             bool copied = false;
@@ -842,8 +887,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 32;
-        private const string CURRENT_VERSION_NAME = "1.9.5";
+        private const int CURRENT_VERSION_CODE = 33;
+        private const string CURRENT_VERSION_NAME = "1.9.6";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int UDP_DISCOVERY_PORT = 18921;
