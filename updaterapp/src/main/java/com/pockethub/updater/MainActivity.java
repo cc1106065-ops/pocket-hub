@@ -453,7 +453,7 @@ public final class MainActivity extends Activity {
 
                             apps[4].latestCode = obj.optInt("printVersionCode", 0);
                             apps[4].latestVer = "v" + obj.optString("printVersionName", "?");
-                            apps[4].rawUrl = obj.optString("printApkUrl", apps[4].rawUrl);
+                            apps[4].rawUrl = obj.optString("directPrintApkUrl", apps[4].rawUrl);
 
                             apps[5].latestCode = obj.optInt("updaterVersionCode", 0);
                             apps[5].latestVer = "v" + obj.optString("updaterVersionName", "?");
