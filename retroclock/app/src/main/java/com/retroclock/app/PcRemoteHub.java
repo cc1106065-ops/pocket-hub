@@ -658,28 +658,48 @@ public final class PcRemoteHub {
         }
     }
 
+    private boolean tryReverseConnectTo(String host, int port, int timeoutMs) {
+        if (host == null || host.length() == 0 || "127.0.0.1".equals(host)) return false;
+        Socket sock = new Socket();
+        boolean handedOff = false;
+        try {
+            sock.connect(new InetSocketAddress(host, port), timeoutMs);
+            if (clients.isEmpty()) {
+                handedOff = true;
+                handleNewControlClient(sock);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (!handedOff) {
+                try { sock.close(); } catch (Throwable ignored) {}
+            }
+        }
+        return handedOff;
+    }
+
     private void runReverseConnectLoop() {
         while (running.get()) {
-            try { Thread.sleep(3000L); } catch (Throwable ignored) {}
+            try { Thread.sleep(2800L); } catch (Throwable ignored) {}
             if (!running.get()) break;
             if (!clients.isEmpty() || appContext == null) continue;
             try {
                 android.content.SharedPreferences sp = appContext.getSharedPreferences("retro_hub_prefs", Context.MODE_PRIVATE);
                 String pcIp = sp.getString("last_pc_ip", "");
                 int rport = sp.getInt("last_pc_rport", 8098);
-                if (pcIp == null || pcIp.length() == 0 || "127.0.0.1".equals(pcIp)) continue;
-                Socket sock = new Socket();
-                boolean handedOff = false;
-                try {
-                    sock.connect(new InetSocketAddress(pcIp, rport), 1800);
-                    if (clients.isEmpty()) {
-                        handedOff = true;
-                        handleNewControlClient(sock);
+                // 1. 优先尝试同路由局域网低延迟直连
+                if (tryReverseConnectTo(pcIp, rport, 1500)) continue;
+                // 2. 不在同路由网段时，自动回退流量/公网地址线路
+                String wanAddr = sp.getString("wan_pc_addr", "");
+                if (wanAddr != null && wanAddr.trim().length() > 0) {
+                    String wa = wanAddr.trim();
+                    String wh = wa;
+                    int wp = rport;
+                    int colon = wa.lastIndexOf(':');
+                    if (colon > 0) {
+                        wh = wa.substring(0, colon).trim();
+                        try { wp = Integer.parseInt(wa.substring(colon + 1).trim()); } catch (Throwable ignored) {}
                     }
-                } finally {
-                    if (!handedOff) {
-                        try { sock.close(); } catch (Throwable ignored) {}
-                    }
+                    tryReverseConnectTo(wh, wp, 2800);
                 }
             } catch (Throwable ignored) {}
         }

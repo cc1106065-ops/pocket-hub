@@ -17,6 +17,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -32,6 +33,8 @@ import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.DatagramPacket;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -77,6 +80,9 @@ public final class MainActivity extends Activity {
     private long lastTickMs = 0L;
 
     private TextView tvPcStatus;
+    private EditText etPcAddr;
+    private volatile String activePcHost = "";
+    private volatile String activeRouteTag = "等待连线";
     private TextView tvVersionInfo;
     private TextView tvSpeedBig;
     private TextView tvSizeAndPct;
@@ -150,8 +156,45 @@ public final class MainActivity extends Activity {
         tvPcStatus = new TextView(this);
         tvPcStatus.setTextColor(colTextSub());
         tvPcStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        tvPcStatus.setPadding(0, dp(4), 0, dp(10));
+        tvPcStatus.setPadding(0, dp(4), 0, dp(6));
         root.addView(tvPcStatus);
+
+        // Cross-router / Cellular PC address row (auto-saved on first LAN connect, or enter PC IP / WAN host)
+        LinearLayout pcRow = new LinearLayout(this);
+        pcRow.setOrientation(LinearLayout.HORIZONTAL);
+        pcRow.setGravity(Gravity.CENTER_VERTICAL);
+        etPcAddr = new EditText(this);
+        etPcAddr.setHint("跨路由/流量可填电脑IP (如 192.168.1.5)");
+        etPcAddr.setSingleLine(true);
+        etPcAddr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        etPcAddr.setTextColor(colTextMain());
+        etPcAddr.setHintTextColor(colTextSub());
+        String savedAddr = sp.getString("last_pc_ip", "");
+        if (savedAddr.length() > 0) {
+            etPcAddr.setText(savedAddr);
+            activePcHost = savedAddr;
+        }
+        pcRow.addView(etPcAddr, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        Button btnConnPc = makeBtn("直连", 0xFF0F766E, 0xFFFFFFFF);
+        btnConnPc.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                String addr = etPcAddr.getText().toString().trim();
+                getSharedPreferences("retro_updater_prefs", MODE_PRIVATE).edit().putString("last_pc_ip", addr).commit();
+                activePcHost = addr;
+                if (addr.length() > 0) {
+                    tvStatus.setText("状态：正在跨网直连 " + addr + " ...");
+                    fetchVersionViaHttpPull(addr);
+                } else {
+                    Toast.makeText(MainActivity.this, "已清空，将自动搜索同网段电脑", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+        LinearLayout.LayoutParams bcLp = new LinearLayout.LayoutParams(dp(56), dp(34));
+        bcLp.leftMargin = dp(6);
+        pcRow.addView(btnConnPc, bcLp);
+        LinearLayout.LayoutParams prLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        prLp.bottomMargin = dp(8);
+        root.addView(pcRow, prLp);
 
         // Card 1: Target selector + Version info
         LinearLayout c1 = makeCard();
@@ -233,8 +276,16 @@ public final class MainActivity extends Activity {
         btnDownload.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (!pcConnected) {
-                    Toast.makeText(MainActivity.this, "请先打开电脑端 PocketHubInput（同Wi-Fi自动连线）", Toast.LENGTH_SHORT).show();
+                String hostSnap = activePcHost;
+                if ((hostSnap == null || hostSnap.length() == 0) && etPcAddr != null) {
+                    hostSnap = etPcAddr.getText().toString().trim();
+                }
+                if (!pcConnected && (hostSnap == null || hostSnap.length() == 0)) {
+                    Toast.makeText(MainActivity.this, "未检测到同网段电脑：请在上方填电脑IP，或先开电脑端 PocketHubInput", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (hostSnap != null && hostSnap.length() > 0) {
+                    startHttpPullDownload(hostSnap);
                     return;
                 }
                 downloading.set(true);
@@ -358,7 +409,7 @@ public final class MainActivity extends Activity {
             styleBtn(btnTabAi, selectedTab == 1 ? 0xFF0D9488 : (isDarkMode ? 0xFF1E293B : 0xFFE2E8F0), selectedTab == 1 ? 0xFFFFFFFF : colTextMain());
         }
         String ip = getWifiIp();
-        tvPcStatus.setText((pcConnected ? "● 已连接电脑中转" : "○ 等待电脑自动连线") + " · 本机IP: " + ip);
+        tvPcStatus.setText((pcConnected ? ("● 已连电脑(" + activeRouteTag + ")") : "○ 自动探测同网段/跨网中转") + " · 本机IP: " + ip);
 
         int localCode = getLocalTargetCode();
         File ready = getApkFile();
@@ -470,7 +521,25 @@ public final class MainActivity extends Activity {
                                 BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
                                 String line;
                                 while (running.get() && (line = br.readLine()) != null) {
-                                    if (line.indexOf("legacy_ota_status") >= 0) {
+                                    if (line.indexOf("pc_hello") >= 0) {
+                                        try {
+                                            JSONObject ho = new JSONObject(line);
+                                            final String hip = ho.optString("ip", "").trim();
+                                            if (hip.length() > 0 && !"127.0.0.1".equals(hip)) {
+                                                activePcHost = hip;
+                                                activeRouteTag = "局域网低延迟";
+                                                getSharedPreferences("retro_updater_prefs", MODE_PRIVATE).edit().putString("last_pc_ip", hip).commit();
+                                                ui.post(new Runnable() {
+                                                    @Override public void run() {
+                                                        if (etPcAddr != null && etPcAddr.getText().toString().trim().length() == 0) {
+                                                            etPcAddr.setText(hip);
+                                                        }
+                                                        refreshUiState();
+                                                    }
+                                                });
+                                            }
+                                        } catch (Throwable ignored) {}
+                                    } else if (line.indexOf("legacy_ota_status") >= 0) {
                                         try {
                                             JSONObject obj = new JSONObject(line);
                                             final int code = obj.optInt("latestCode", 0);
@@ -537,6 +606,206 @@ public final class MainActivity extends Activity {
                 }
             }
         }, "Updater-HTTP").start();
+
+        // 4. Reverse-TCP (8098) & Cross-router/Cellular HTTP (8097) auto-connect fallback
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (running.get()) {
+                    try { Thread.sleep(2500L); } catch (InterruptedException ignored) {}
+                    if (!running.get()) break;
+                    if (pcConnected) continue;
+                    String host = activePcHost;
+                    if (host == null || host.length() == 0) {
+                        host = getSharedPreferences("retro_updater_prefs", MODE_PRIVATE).getString("last_pc_ip", "").trim();
+                    }
+                    if (host.length() == 0) continue;
+                    String hOnly = host;
+                    int rport = 8098;
+                    int c = host.lastIndexOf(':');
+                    if (c > 0) {
+                        hOnly = host.substring(0, c).trim();
+                        try { rport = Integer.parseInt(host.substring(c + 1).trim()); } catch (Throwable ignored) {}
+                    }
+                    Socket rs = null;
+                    try {
+                        rs = new Socket();
+                        rs.connect(new InetSocketAddress(hOnly, rport), 2200);
+                        pcClient = rs;
+                        pcConnected = true;
+                        activePcHost = hOnly;
+                        String myIp = getWifiIp();
+                        boolean sameSubnet = myIp != null && !"0.0.0.0".equals(myIp) && myIp.lastIndexOf('.') > 0
+                                && hOnly.startsWith(myIp.substring(0, myIp.lastIndexOf('.') + 1));
+                        activeRouteTag = sameSubnet ? "局域网低延迟" : "跨网/流量线路";
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                refreshUiState();
+                                sendOtaCheck(false);
+                            }
+                        });
+                        BufferedReader br = new BufferedReader(new InputStreamReader(rs.getInputStream(), "UTF-8"));
+                        String line;
+                        while (running.get() && (line = br.readLine()) != null) {
+                            if (line.indexOf("legacy_ota_status") >= 0) {
+                                try {
+                                    JSONObject obj = new JSONObject(line);
+                                    final int code = obj.optInt("latestCode", 0);
+                                    String verTmp = obj.optString("latestName", "");
+                                    if (verTmp.length() == 0) verTmp = obj.optString("latestVer", "");
+                                    final String ver = verTmp;
+                                    final boolean hasUpd = obj.optBoolean("hasUpdate", false);
+                                    final String msg = obj.optString("msg", "");
+                                    ui.post(new Runnable() {
+                                        @Override public void run() {
+                                            if (code > 0) cloudVerCode = code;
+                                            if (ver.length() > 0) cloudVerName = ver.startsWith("v") ? ver : ("v" + ver);
+                                            if (msg.length() > 0) tvStatus.setText("状态：" + msg);
+                                            else if (!hasUpd && code > 0) tvStatus.setText("状态：" + curTargetLabel() + " 已是最新版本，无需更新");
+                                            else if (hasUpd) tvStatus.setText("状态：发现新版，点下方按钮直接高速拉取");
+                                            refreshUiState();
+                                        }
+                                    });
+                                } catch (Throwable ignored) {}
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                        fetchVersionViaHttpPull(host);
+                    } finally {
+                        if (rs != null) {
+                            if (pcClient == rs) {
+                                pcClient = null;
+                                pcConnected = false;
+                            }
+                            try { rs.close(); } catch (Throwable ignored) {}
+                            ui.post(new Runnable() { @Override public void run() { refreshUiState(); } });
+                        }
+                    }
+                }
+            }
+        }, "Updater-RevConn").start();
+    }
+
+    private void fetchVersionViaHttpPull(final String rawHost) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                HttpURLConnection conn = null;
+                try {
+                    String h = rawHost.trim();
+                    int c = h.lastIndexOf(':');
+                    if (c > 0) h = h.substring(0, c).trim();
+                    conn = (HttpURLConnection) new URL("http://" + h + ":8097/retro_version.json").openConnection();
+                    conn.setConnectTimeout(3000);
+                    conn.setReadTimeout(6000);
+                    if (conn.getResponseCode() == 200) {
+                        BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
+                        StringBuilder sb = new StringBuilder();
+                        String l;
+                        while ((l = br.readLine()) != null) sb.append(l);
+                        br.close();
+                        JSONObject obj = new JSONObject(sb.toString());
+                        final int code = (selectedTab == 1) ? obj.optInt("retroAiVersionCode", 0) : obj.optInt("retroClockVersionCode", 0);
+                        final String ver = (selectedTab == 1) ? obj.optString("retroAiVersionName", "") : obj.optString("retroClockVersionName", "");
+                        activePcHost = h;
+                        pcConnected = true;
+                        String myIp = getWifiIp();
+                        boolean sameSubnet = myIp != null && !"0.0.0.0".equals(myIp) && myIp.lastIndexOf('.') > 0
+                                && h.startsWith(myIp.substring(0, myIp.lastIndexOf('.') + 1));
+                        activeRouteTag = sameSubnet ? "局域网低延迟" : "跨网/流量线路";
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (code > 0) cloudVerCode = code;
+                                if (ver.length() > 0) cloudVerName = ver.startsWith("v") ? ver : ("v" + ver);
+                                int lc = getLocalTargetCode();
+                                tvStatus.setText((code > 0 && lc >= code) ? ("状态：" + curTargetLabel() + " 已是最新版本，无需更新") : "状态：已连上电脑中转，点下方按钮直接下载");
+                                refreshUiState();
+                            }
+                        });
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }
+        }, "Updater-VerPull").start();
+    }
+
+    private void startHttpPullDownload(final String rawHost) {
+        if (!downloading.compareAndSet(false, true)) return;
+        ui.post(new Runnable() {
+            @Override public void run() {
+                refreshUiState();
+                tvStatus.setText("状态：正在通过电脑 8097 跨网拉取 " + curTargetLabel() + " ...");
+            }
+        });
+        new Thread(new Runnable() {
+            @Override public void run() {
+                HttpURLConnection conn = null;
+                java.io.FileOutputStream fos = null;
+                java.io.InputStream inp = null;
+                boolean ok = false;
+                final File outFile = getApkFile();
+                try {
+                    String h = rawHost.trim();
+                    int c = h.lastIndexOf(':');
+                    if (c > 0) h = h.substring(0, c).trim();
+                    conn = (HttpURLConnection) new URL("http://" + h + ":8097/ota_apk?target=" + curTargetKey()).openConnection();
+                    conn.setConnectTimeout(6000);
+                    conn.setReadTimeout(20000);
+                    if (conn.getResponseCode() == 200) {
+                        int total = conn.getContentLength();
+                        inp = conn.getInputStream();
+                        fos = new java.io.FileOutputStream(outFile);
+                        byte[] buf = new byte[16384];
+                        int done = 0;
+                        long winStart = System.currentTimeMillis();
+                        long winBytes = 0;
+                        long lastUi = 0;
+                        double bps = 0;
+                        int r;
+                        while ((r = inp.read(buf)) > 0) {
+                            fos.write(buf, 0, r);
+                            done += r;
+                            winBytes += r;
+                            long now = System.currentTimeMillis();
+                            if (now - winStart >= 350L) {
+                                bps = (winBytes * 1000.0) / (now - winStart);
+                                winStart = now;
+                                winBytes = 0;
+                            }
+                            if (now - lastUi >= 200L || (total > 0 && done >= total)) {
+                                lastUi = now;
+                                final int dS = done, tS = total;
+                                final double bS = bps;
+                                ui.post(new Runnable() { @Override public void run() { updateProgress(dS, tS, bS); } });
+                            }
+                        }
+                        fos.flush();
+                        ok = (outFile.exists() && outFile.length() > 8000L);
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    try { if (inp != null) inp.close(); } catch (Throwable ignored) {}
+                    try { if (fos != null) fos.close(); } catch (Throwable ignored) {}
+                    if (conn != null) conn.disconnect();
+                }
+                downloading.set(false);
+                final boolean finalOk = ok;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        refreshUiState();
+                        if (finalOk) {
+                            tvSpeedBig.setText("100% 完成");
+                            tvStatus.setText("状态：下载完成，正在调起安装...");
+                            progressBar.setProgress(1000);
+                            installApk(outFile);
+                        } else {
+                            tvStatus.setText("状态：拉取失败，请确认电脑端 PocketHubInput 已升级到最新并开启");
+                        }
+                    }
+                });
+            }
+        }, "Updater-ApkPull").start();
     }
 
     private void sendOtaCheck(final boolean push) {

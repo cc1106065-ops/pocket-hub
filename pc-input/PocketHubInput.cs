@@ -2028,8 +2028,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 70;
-        private const string CURRENT_VERSION_NAME = "1.9.43";
+        private const int CURRENT_VERSION_CODE = 71;
+        private const string CURRENT_VERSION_NAME = "1.9.44";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -3362,6 +3362,10 @@ namespace PocketHubInput
             revTcpThread.IsBackground = true;
             revTcpThread.Start();
 
+            Thread otaHttpThread = new Thread(OtaHttpPullServerWorker);
+            otaHttpThread.IsBackground = true;
+            otaHttpThread.Start();
+
             Thread streamThread = new Thread(ScreenStreamWorker);
             streamThread.IsBackground = true;
             streamThread.Start();
@@ -3944,6 +3948,117 @@ namespace PocketHubInput
             }
             val = neg ? -acc : acc;
             return true;
+        }
+
+        // 内置 HTTP 8097 拉取服务：跨路由器 NAT / 流量穿透时，手机可主动拉取 version 与 APK，不依赖电脑反连手机 8088！
+        private void OtaHttpPullServerWorker()
+        {
+            TcpListener listener = null;
+            try
+            {
+                listener = new TcpListener(IPAddress.Any, 8097);
+                listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                listener.Start(16);
+                while (appRunning)
+                {
+                    TcpClient cli = null;
+                    try { cli = listener.AcceptTcpClient(); } catch { if (!appRunning) break; Thread.Sleep(200); continue; }
+                    if (cli == null) continue;
+                    TcpClient captured = cli;
+                    Thread t = new Thread(new ThreadStart(delegate { HandleOtaHttpPullClient(captured); }));
+                    t.IsBackground = true;
+                    t.Start();
+                }
+            }
+            catch { }
+            finally
+            {
+                if (listener != null) { try { listener.Stop(); } catch { } }
+            }
+        }
+
+        private void HandleOtaHttpPullClient(TcpClient cli)
+        {
+            try
+            {
+                cli.ReceiveTimeout = 8000;
+                cli.SendTimeout = 60000;
+                using (NetworkStream ns = cli.GetStream())
+                {
+                    StreamReader sr = new StreamReader(ns, Encoding.ASCII);
+                    string reqLine = sr.ReadLine();
+                    if (string.IsNullOrEmpty(reqLine)) return;
+                    string line;
+                    while (!string.IsNullOrEmpty(line = sr.ReadLine())) { }
+
+                    string[] parts = reqLine.Split(' ');
+                    string path = parts.Length >= 2 ? parts[1] : "/";
+                    ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls;
+
+                    string body = DownloadStringWithFallback(LEGACY_VERSION_JSON_MIRROR, LEGACY_VERSION_JSON_MIRROR2);
+                    if (string.IsNullOrEmpty(body)) body = DownloadStringWithFallback(LEGACY_VERSION_JSON_DIRECT, LEGACY_VERSION_JSON_MIRROR);
+                    if (string.IsNullOrEmpty(body))
+                    {
+                        byte[] err = Encoding.UTF8.GetBytes("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        ns.Write(err, 0, err.Length);
+                        return;
+                    }
+
+                    if (path.StartsWith("/retro_version.json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        byte[] jb = Encoding.UTF8.GetBytes(body);
+                        byte[] hdr = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + jb.Length + "\r\nConnection: close\r\n\r\n");
+                        ns.Write(hdr, 0, hdr.Length);
+                        ns.Write(jb, 0, jb.Length);
+                        return;
+                    }
+
+                    if (path.StartsWith("/ota_apk", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string target = "";
+                        int qIdx = path.IndexOf("target=");
+                        if (qIdx >= 0)
+                        {
+                            target = path.Substring(qIdx + 7);
+                            int amp = target.IndexOf('&');
+                            if (amp >= 0) target = target.Substring(0, amp);
+                        }
+                        JavaScriptSerializer json = new JavaScriptSerializer();
+                        Dictionary<string, object> obj = json.Deserialize<Dictionary<string, object>>(body);
+                        string apkUrl = (obj != null && obj.ContainsKey("apkUrl")) ? Convert.ToString(obj["apkUrl"]) : "";
+                        if (obj != null)
+                        {
+                            if (string.Equals(target, "retroai", StringComparison.OrdinalIgnoreCase) && obj.ContainsKey("retroAiApkUrl"))
+                                apkUrl = Convert.ToString(obj["retroAiApkUrl"]);
+                            else if (string.Equals(target, "retroclock", StringComparison.OrdinalIgnoreCase) && obj.ContainsKey("retroClockApkUrl"))
+                                apkUrl = Convert.ToString(obj["retroClockApkUrl"]);
+                            else if (string.Equals(target, "retroupdater", StringComparison.OrdinalIgnoreCase) && obj.ContainsKey("retroUpdaterApkUrl"))
+                                apkUrl = Convert.ToString(obj["retroUpdaterApkUrl"]);
+                        }
+                        byte[] apkBytes = string.IsNullOrEmpty(apkUrl) ? null : DownloadBytesWithFallback(
+                            "https://gh-proxy.com/" + apkUrl,
+                            "https://ghfast.top/" + apkUrl,
+                            apkUrl
+                        );
+                        if (apkBytes == null || apkBytes.Length < 4096)
+                        {
+                            byte[] err = Encoding.UTF8.GetBytes("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            ns.Write(err, 0, err.Length);
+                            return;
+                        }
+                        byte[] hdr = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.android.package-archive\r\nContent-Length: " + apkBytes.Length + "\r\nConnection: close\r\n\r\n");
+                        ns.Write(hdr, 0, hdr.Length);
+                        ns.Write(apkBytes, 0, apkBytes.Length);
+                        AppendPreview("[老手机已通过 8097 跨网拉取 " + (string.IsNullOrEmpty(target) ? "apk" : target) + " (" + (apkBytes.Length / 1024) + " KB)]\r\n");
+                        return;
+                    }
+
+                    byte[] nf = Encoding.UTF8.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    ns.Write(nf, 0, nf.Length);
+                }
+            }
+            catch { }
+            finally { try { cli.Close(); } catch { } }
         }
 
         // 反向 TCP 监听端口 8098：当手机连到家中二级/级联路由器（跨网段 NAT）时，手机可主动反向直连电脑！

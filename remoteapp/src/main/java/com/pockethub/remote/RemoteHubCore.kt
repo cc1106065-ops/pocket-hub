@@ -552,30 +552,47 @@ internal object RemoteControlServer {
         }
     }
 
-    // 跨路由器 Wi-Fi 自动反向直连：当手机切换到二级路由器导致电脑无法主动连入时，手机自动反向连回电脑 8098 端口
+    // 智能双路自动切换：同路由网段优先走低延迟局域网直连，跨路由/未检测到同网段时自动走默认流量/公网穿透线路
+    private fun tryReverseConnect(host: String, port: Int, forceWifiLan: Boolean): Boolean {
+        if (host.isEmpty() || host == "127.0.0.1") return false
+        val sock = Socket()
+        var handedOff = false
+        runCatching {
+            if (forceWifiLan) {
+                VpnBypassNet.ensureProcessBypassesVpn(appCtx)
+                VpnBypassNet.bindSocketDirect(appCtx, sock)
+            }
+            sock.connect(InetSocketAddress(host, port), if (forceWifiLan) 1_500 else 2_500)
+            if (clients.isEmpty()) {
+                handedOff = true
+                handleNewClient(sock)
+            }
+        }
+        if (!handedOff) {
+            runCatching { sock.close() }
+        }
+        return handedOff
+    }
+
     private fun runReverseConnectLoop() {
         while (running.get()) {
-            runCatching { Thread.sleep(3_000L) }
+            runCatching { Thread.sleep(2_800L) }
             if (!running.get()) break
             if (clients.isNotEmpty()) continue
             val prefs = appCtx?.getSharedPreferences("remote_hub_prefs", Context.MODE_PRIVATE) ?: continue
             val pcIp = prefs.getString("last_pc_ip", "")?.trim() ?: ""
             val rport = prefs.getInt("last_pc_rport", 8098)
-            if (pcIp.isEmpty() || pcIp == "127.0.0.1") continue
-            VpnBypassNet.ensureProcessBypassesVpn(appCtx)
-            val sock = Socket()
-            var handedOff = false
-            runCatching {
-                VpnBypassNet.bindSocketDirect(appCtx, sock)
-                sock.connect(InetSocketAddress(pcIp, rport), 1_800)
-                if (clients.isEmpty()) {
-                    handedOff = true
-                    handleNewClient(sock)
-                }
+            // 1. 优先尝试同路由器低延迟局域网线路
+            if (tryReverseConnect(pcIp, rport, true)) continue
+            // 2. 不在同路由网段时，自动切走流量/系统默认路由（支持移动数据/公网穿透/异地组网）
+            val wanAddr = prefs.getString("wan_pc_addr", "")?.trim() ?: ""
+            if (wanAddr.isNotEmpty()) {
+                val parts = wanAddr.split(":")
+                val wh = parts[0].trim()
+                val wp = if (parts.size >= 2) (parts[1].trim().toIntOrNull() ?: rport) else rport
+                if (tryReverseConnect(wh, wp, false)) continue
             }
-            if (!handedOff) {
-                runCatching { sock.close() }
-            }
+            tryReverseConnect(pcIp, rport, false)
         }
     }
 
