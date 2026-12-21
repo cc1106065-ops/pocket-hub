@@ -135,7 +135,7 @@ public final class MainActivity extends Activity {
     }
 
     private static HttpURLConnection openCompatConnection(String urlStr) throws Exception {
-        HttpURLConnection conn = openCompatConnection(urlStr);
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         if (conn instanceof HttpsURLConnection && COMPAT_SSL_FACTORY != null) {
             ((HttpsURLConnection) conn).setSSLSocketFactory(COMPAT_SSL_FACTORY);
         }
@@ -239,7 +239,7 @@ public final class MainActivity extends Activity {
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView tvTitle = new TextView(this);
-        tvTitle.setText("极速下载管理器 v1.3");
+        tvTitle.setText("极速下载管理器 v1.3.1");
         tvTitle.setTextColor(colTextMain());
         tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
         tvTitle.getPaint().setFakeBoldText(true);
