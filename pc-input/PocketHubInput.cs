@@ -351,8 +351,8 @@ namespace PocketHubInput
             POINT pt = new POINT();
             if (GetCursorPos(out pt))
             {
-                x = pt.X;
-                y = pt.Y;
+                x = pt.x;
+                y = pt.y;
                 return true;
             }
             x = 0;
@@ -389,7 +389,7 @@ namespace PocketHubInput
                 }
 
                 // UI Automation check for browser/app tabs (Chrome, Edge, Electron/AI windows, etc.)
-                AutomationElement el = AutomationElement.FromPoint(new System.Windows.Point(pt.X, pt.Y));
+                AutomationElement el = AutomationElement.FromPoint(new System.Windows.Point(pt.x, pt.y));
                 if (el == null) return false;
 
                 ControlType ct = el.Current.ControlType;
@@ -423,7 +423,7 @@ namespace PocketHubInput
                 System.Windows.Rect rect = tabEl.Current.BoundingRectangle;
                 if (rect.IsEmpty || rect.Width <= 0 || rect.Height <= 0) return false;
                 // Exclude right-edge close (x) button area of a tab
-                if (rect.Width > 42 && pt.X > rect.Right - 28) return false;
+                if (rect.Width > 42 && pt.x > rect.Right - 28) return false;
 
                 string tabName = "";
                 try { tabName = tabEl.Current.Name ?? ""; } catch { }

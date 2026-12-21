@@ -49,6 +49,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+@Suppress("DEPRECATION")
 @Composable
 internal fun FullScreenPcTouchpadView(
     onExitToMain: () -> Unit,
@@ -75,7 +76,6 @@ internal fun FullScreenPcTouchpadView(
         }
     }
 
-    @Suppress("DEPRECATION")
     fun vibe(ms: Long) {
         runCatching {
             val v: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -92,7 +92,6 @@ internal fun FullScreenPcTouchpadView(
         }
     }
 
-    @Suppress("DEPRECATION")
     DisposableEffect(Unit) {
         val act = ctx as? Activity
         act?.window?.decorView?.systemUiVisibility = (
