@@ -2061,7 +2061,7 @@ public final class RemoteControlView extends LinearLayout {
             int w = getWidth();
             int h = getHeight();
             if (w > 20 && h > 20) {
-                invalidate(8, h / 3, w - 8, h);
+                invalidate(8, 30, w - 8, h);
             } else {
                 invalidate();
             }
@@ -2117,7 +2117,7 @@ public final class RemoteControlView extends LinearLayout {
             if (w <= 0 || h <= 0) return;
 
             panelRect.set(3f, 2f, w - 3f, h - 3f);
-            bgPaint.setColor(voiceDictating ? 0xF2052721 : 0xE80C1728);
+            bgPaint.setColor(voiceDictating ? 0xFF052721 : 0xFF0C1728);
             borderPaint.setColor(voiceDictating ? 0xFF10B981 : (micStreamLive ? 0xFF1D4ED8 : 0xFF334155));
             canvas.drawRoundRect(panelRect, 14f, 14f, bgPaint);
             canvas.drawRoundRect(panelRect, 14f, 14f, borderPaint);
@@ -2151,33 +2151,32 @@ public final class RemoteControlView extends LinearLayout {
                 return;
             }
 
-            // Active Ctrl+Win dictation mode
-            float iconCx = 27f;
-            float iconCy = h * 0.34f + 4f;
-            drawMicIcon(canvas, iconCx, iconCy, 0.95f, true);
+            // Active F6 dictation mode: compact header (y<=25) + dedicated large waveform zone (y=32..h-8)
+            float iconCx = 22f;
+            float iconCy = 19f;
+            drawMicIcon(canvas, iconCx, iconCy, 0.62f, true);
 
             titlePaint.setTextAlign(Paint.Align.LEFT);
             titlePaint.setColor(0xFF34D399);
-            canvas.drawText("语音输入中 (F6 · 再点停止)", 48f, iconCy + 2f, titlePaint);
-            subPaint.setTextAlign(Paint.Align.LEFT);
-            subPaint.setColor(0xFF6EE7B7);
-            canvas.drawText("已补录前1秒 · 再点一次停止", 48f, iconCy + 16f, subPaint);
+            canvas.drawText("语音输入中 · 再点停", 36f, 23f, titlePaint);
 
             float stopW = Math.min(54f, w * 0.25f);
             float stopH = 28f;
             float stopLeft = w - stopW - 9f;
-            float stopTop = h - stopH - 9f;
+            int waveTop = 32;
+            int waveBottom = h - 8;
+            int waveMaxH = Math.max(24, waveBottom - waveTop);
+            int waveCenterY = waveTop + (waveMaxH >> 1);
+
+            float stopTop = Math.max(waveTop, waveCenterY - stopH * 0.5f);
+            if (stopTop + stopH > h - 8f) stopTop = h - 8f - stopH;
             stopBtnRect.set(stopLeft, stopTop, stopLeft + stopW, stopTop + stopH);
             canvas.drawRoundRect(stopBtnRect, 9f, 9f, stopBgPaint);
             canvas.drawText("停止", stopBtnRect.centerX(), stopBtnRect.centerY() + 4.2f, stopTxtPaint);
 
-            // 12-bar pure-integer waveform visualizer (Dalvik 2.3.5 JIT safe)
+            // 12-bar pure-integer waveform visualizer (Dalvik 2.3.5 JIT safe, zero text overlap)
             int waveLeft = 12;
             int waveRight = (int) (stopLeft - 8f);
-            int waveBottom = h - 9;
-            int waveMaxH = Math.max(30, Math.min(62, (h * 64) / 100));
-            int waveTop = waveBottom - waveMaxH;
-            int waveCenterY = waveBottom - (waveMaxH >> 1);
             int availW = waveRight - waveLeft;
             if (availW > 36) {
                 int gap = 3;

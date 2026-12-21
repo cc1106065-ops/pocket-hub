@@ -5866,7 +5866,7 @@ namespace PocketHubInput
                     int remoteCode = Convert.ToInt32(obj["versionCode"]);
                     string remoteName = obj.ContainsKey("versionName") ? Convert.ToString(obj["versionName"]) : ("v" + remoteCode);
                     string apkUrl = obj.ContainsKey("apkUrl") ? Convert.ToString(obj["apkUrl"]) : "";
-                    if (string.Equals(target, "retroclock", StringComparison.OrdinalIgnoreCase) && obj.ContainsKey("retroClockApkUrl"))
+                    if ((string.Equals(target, "retroclock", StringComparison.OrdinalIgnoreCase) || phoneVerCode >= 45) && obj.ContainsKey("retroClockApkUrl"))
                     {
                         if (obj.ContainsKey("retroClockVersionCode")) remoteCode = Convert.ToInt32(obj["retroClockVersionCode"]);
                         if (obj.ContainsKey("retroClockVersionName")) remoteName = Convert.ToString(obj["retroClockVersionName"]);
