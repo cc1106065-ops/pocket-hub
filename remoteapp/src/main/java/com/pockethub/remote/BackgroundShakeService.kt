@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -15,7 +16,6 @@ import android.os.Build
 import android.os.IBinder
 import android.os.VibrationEffect
 import android.os.Vibrator
-import android.os.VibratorManager
 import kotlin.math.sqrt
 
 /**
@@ -37,11 +37,12 @@ class BackgroundShakeService : Service(), SensorEventListener {
 
         fun ensureStarted(context: Context) {
             runCatching {
-                val intent = Intent(context, BackgroundShakeService::class.java)
+                val appCtx = context.applicationContext
+                val intent = Intent(appCtx, BackgroundShakeService::class.java)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
+                    appCtx.startForegroundService(intent)
                 } else {
-                    context.startService(intent)
+                    appCtx.startService(intent)
                 }
             }
         }
@@ -51,18 +52,22 @@ class BackgroundShakeService : Service(), SensorEventListener {
     private var accelSensor: Sensor? = null
     private var lastSampleMs: Long = 0L
     private var lastTriggerMs: Long = 0L
+    private var foregroundStarted: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
-        startForegroundNotification()
-        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-        accelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        accelSensor?.let { s ->
-            sensorManager?.registerListener(this, s, SensorManager.SENSOR_DELAY_UI)
+        ensureForeground()
+        runCatching {
+            sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+            accelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+            accelSensor?.let { s ->
+                sensorManager?.registerListener(this, s, SensorManager.SENSOR_DELAY_UI)
+            }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureForeground()
         return START_STICKY
     }
 
@@ -72,15 +77,16 @@ class BackgroundShakeService : Service(), SensorEventListener {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        stopSelf()
+        runCatching { stopSelf() }
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     @Suppress("DEPRECATION")
-    private fun startForegroundNotification() {
-        runCatching {
+    private fun ensureForeground() {
+        if (foregroundStarted) return
+        val ok = runCatching {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
                 val ch = NotificationChannel(
@@ -96,7 +102,11 @@ class BackgroundShakeService : Service(), SensorEventListener {
             }
 
             val openIntent = Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
             }
             val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -110,25 +120,31 @@ class BackgroundShakeService : Service(), SensorEventListener {
             } else {
                 Notification.Builder(this)
             }
+            // 使用系统内置单色小图标，避免老安卓(EMUI 5/8)因 adaptive-icon 触发 RemoteServiceException 闪退
             val notif = builder
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle("极速远控后台就绪")
                 .setContentText("在其他软件中重甩一下手机，立刻切回原界面")
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .build()
-            startForeground(NOTIF_ID, notif)
+
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            foregroundStarted = true
+        }.isSuccess
+        if (!ok && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { stopSelf() }
         }
     }
 
     @Suppress("DEPRECATION")
     private fun vibrateRecall() {
         runCatching {
-            val v: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-            } else {
-                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-            }
+            val v = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             if (v == null || !v.hasVibrator()) return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 v.vibrate(VibrationEffect.createOneShot(70L, 255))
