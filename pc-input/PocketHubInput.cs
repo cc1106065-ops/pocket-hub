@@ -1635,8 +1635,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 55;
-        private const string CURRENT_VERSION_NAME = "1.9.28";
+        private const int CURRENT_VERSION_CODE = 56;
+        private const string CURRENT_VERSION_NAME = "1.9.29";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -1870,6 +1870,8 @@ namespace PocketHubInput
         private volatile bool appRunning = true;
         private volatile bool syncPaused = false;
         private volatile bool lockInputEnabled = true;
+        private volatile bool autoFocusUnderCursor = true;
+        private int lastHoverActivateTick = 0;
         private IntPtr selfHwnd = IntPtr.Zero;
         private IntPtr lockedHwnd = IntPtr.Zero;
         private string lockedTitle = "";
@@ -2236,6 +2238,15 @@ namespace PocketHubInput
             menu.Items.Add("显示窗口", null, delegate { ShowFromTray(); });
             menu.Items.Add("暂停 / 恢复同步", null, delegate { TogglePause(); });
             menu.Items.Add("清除当前窗口锁定", null, delegate { ClearLockTarget(); });
+            ToolStripMenuItem hoverItem = new ToolStripMenuItem("光标移到哪自动切哪个窗口");
+            hoverItem.Checked = autoFocusUnderCursor;
+            hoverItem.Click += delegate
+            {
+                autoFocusUnderCursor = !autoFocusUnderCursor;
+                hoverItem.Checked = autoFocusUnderCursor;
+                try { trayIcon.ShowBalloonTip(1500, "光标跟手切窗口", autoFocusUnderCursor ? "已开启：光标移到任意窗口自动激活置顶" : "已关闭：需手动点击切换窗口", ToolTipIcon.Info); } catch { }
+            };
+            menu.Items.Add(hoverItem);
             menu.Items.Add("检查更新", null, delegate { CheckUpdateAsync(true); });
             menu.Items.Add("退出程序", null, delegate { ExitApp(); });
 
@@ -3625,10 +3636,10 @@ namespace PocketHubInput
                             bool actFast = line.IndexOf("\"activate\":true", StringComparison.Ordinal) >= 0;
                             lock (win32InputLock)
                             {
-                                if (actFast)
+                                if (actFast || autoFocusUnderCursor)
                                 {
                                     int nowTick = Environment.TickCount;
-                                    if (unchecked(nowTick - lastScrollActivateTick) > 380)
+                                    if (unchecked(nowTick - lastScrollActivateTick) > 150)
                                     {
                                         lastScrollActivateTick = nowTick;
                                         Win32Input.ActivateWindowUnderCursor(selfHwnd);
@@ -3648,6 +3659,15 @@ namespace PocketHubInput
                             lock (win32InputLock)
                             {
                                 Win32Input.SendMouseMoveRel((int)dxFast, (int)dyFast);
+                                if (autoFocusUnderCursor)
+                                {
+                                    int nowTick = Environment.TickCount;
+                                    if (unchecked(nowTick - lastHoverActivateTick) > 160)
+                                    {
+                                        lastHoverActivateTick = nowTick;
+                                        Win32Input.ActivateWindowUnderCursor(selfHwnd);
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -4109,6 +4129,15 @@ namespace PocketHubInput
                                 int dx = obj.ContainsKey("dx") ? Convert.ToInt32(obj["dx"]) : 0;
                                 int dy = obj.ContainsKey("dy") ? Convert.ToInt32(obj["dy"]) : 0;
                                 Win32Input.SendMouseMoveRel(dx, dy);
+                            }
+                            if (autoFocusUnderCursor)
+                            {
+                                int nowTick = Environment.TickCount;
+                                if (unchecked(nowTick - lastHoverActivateTick) > 160)
+                                {
+                                    lastHoverActivateTick = nowTick;
+                                    Win32Input.ActivateWindowUnderCursor(selfHwnd);
+                                }
                             }
                         }
                     }

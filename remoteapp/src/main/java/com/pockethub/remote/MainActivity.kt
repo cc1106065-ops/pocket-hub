@@ -70,6 +70,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         reloadShakeConfig()
+        RemoteControlServer.initContext(this)
         RemoteControlServer.start()
         RemoteStreamServer.start()
         CloudSyncManager.init(this)
