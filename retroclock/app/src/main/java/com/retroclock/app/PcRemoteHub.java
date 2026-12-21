@@ -830,7 +830,7 @@ public final class PcRemoteHub {
     }
 
     public void requestOtaCheck(boolean autoPush) {
-        broadcastLine("{\"type\":\"legacy_ota_check\",\"verCode\":29,\"httpPort\":" + LanStatusServer.HTTP_PORT + ",\"push\":" + autoPush + "}");
+        broadcastLine("{\"type\":\"legacy_ota_check\",\"verCode\":29,\"httpPort\":" + LanStatusServer.HTTP_PORT + ",\"push\":" + autoPush + ",\"target\":\"retroupdater\"}");
     }
 
     public void requestProfileSync() {
