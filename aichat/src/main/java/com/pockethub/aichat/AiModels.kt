@@ -97,7 +97,9 @@ internal data class AiGlobalSettings(
     val bodyFontWeight: Int = 500,
     val boldFontWeight: Int = 900,
     val showReasoningDetails: Boolean = true,
-    val cameraPrewarmMs: Int = 500
+    val cameraPrewarmMs: Int = 500,
+    val voiceEngine: String = "SILICON_SENSEVOICE",
+    val voiceApiKey: String = ""
 )
 
 internal data class AiAppStateData(
@@ -364,7 +366,9 @@ internal object AiStore {
                 bodyFontWeight = so.optInt("bodyFontWeight", 500).coerceIn(300, 800),
                 boldFontWeight = so.optInt("boldFontWeight", 900).coerceIn(600, 900),
                 showReasoningDetails = so.optBoolean("showReasoningDetails", true),
-                cameraPrewarmMs = so.optInt("cameraPrewarmMs", 500)
+                cameraPrewarmMs = so.optInt("cameraPrewarmMs", 500),
+                voiceEngine = so.optString("voiceEngine", "SILICON_SENSEVOICE").ifBlank { "SILICON_SENSEVOICE" },
+                voiceApiKey = so.optString("voiceApiKey", "")
             )
             AiAppStateData(providers, assistants, sessions, settings)
         }.getOrElse {
@@ -462,6 +466,8 @@ internal object AiStore {
                 put("boldFontWeight", data.settings.boldFontWeight)
                 put("showReasoningDetails", data.settings.showReasoningDetails)
                 put("cameraPrewarmMs", data.settings.cameraPrewarmMs)
+                put("voiceEngine", data.settings.voiceEngine)
+                put("voiceApiKey", data.settings.voiceApiKey.trim())
             })
 
             val tmp = File(context.filesDir, "$FILE_NAME.tmp")

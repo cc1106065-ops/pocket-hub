@@ -865,6 +865,10 @@ internal fun ParamsTuningDialog(
     var boldWeight by remember { mutableIntStateOf(settings.boldFontWeight.coerceIn(600, 900)) }
     var showReasoning by remember { mutableStateOf(settings.showReasoningDetails) }
     var camPrewarmMs by remember { mutableIntStateOf(settings.cameraPrewarmMs) }
+    var voiceEngine by remember { mutableStateOf(settings.voiceEngine) }
+    var voiceApiKey by remember { mutableStateOf(settings.voiceApiKey) }
+    var showVoiceKey by remember { mutableStateOf(false) }
+    val paramsCtx = LocalContext.current
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1040,6 +1044,71 @@ internal fun ParamsTuningDialog(
                         ) { camPrewarmMs = ms }
                     }
                 }
+                HorizontalDivider(color = BorderDark)
+                Text("🎙 高精度云端语音识别（快/慢语速精准转字）", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    VOICE_ENGINE_OPTIONS.forEach { (key, label) ->
+                        SmallChipButton(
+                            text = label,
+                            bg = if (voiceEngine == key) AccentBlue else Color(0xFF334155)
+                        ) { voiceEngine = key }
+                    }
+                }
+                if (voiceEngine != "SYSTEM") {
+                    Text(
+                        if (voiceEngine == "SILICON_SENSEVOICE") {
+                            "推荐国内直连免费：去 cloud.siliconflow.cn 获取 Key（已在服务商填过硅基 Key 会自动复用）"
+                        } else {
+                            "超准多语种/快慢语速：去 console.groq.com 免费获取 gsk_... Key（每天免费 8 小时）"
+                        },
+                        color = TextSecondary,
+                        fontSize = 10.sp
+                    )
+                    OutlinedTextField(
+                        value = voiceApiKey,
+                        onValueChange = { voiceApiKey = it },
+                        label = {
+                            Text(
+                                if (voiceEngine == "SILICON_SENSEVOICE") "硅基流动语音 Key (sk-...)" else "Groq 语音 Key (gsk_...)",
+                                fontSize = 11.sp
+                            )
+                        },
+                        singleLine = true,
+                        visualTransformation = if (showVoiceKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            Text(
+                                if (showVoiceKey) "隐藏" else "显示",
+                                color = AccentCyan,
+                                fontSize = 11.sp,
+                                modifier = Modifier.clickable { showVoiceKey = !showVoiceKey }.padding(end = 8.dp)
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = darkFieldColors()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SmallChipButton("📋 一键粘贴语音 Key", AccentBlue) {
+                            val cm = paramsCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(paramsCtx)?.toString()?.trim().orEmpty()
+                            if (clip.isNotBlank()) {
+                                voiceApiKey = clip
+                                Toast.makeText(paramsCtx, "已粘贴语音 API Key", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(paramsCtx, "剪贴板为空，请先复制 Key", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        SmallChipButton("清空", Color(0xFF475569)) {
+                            voiceApiKey = ""
+                        }
+                    }
+                }
+                HorizontalDivider(color = BorderDark)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1113,7 +1182,9 @@ internal fun ParamsTuningDialog(
                             bodyFontWeight = bodyWeight,
                             boldFontWeight = boldWeight,
                             showReasoningDetails = showReasoning,
-                            cameraPrewarmMs = camPrewarmMs
+                            cameraPrewarmMs = camPrewarmMs,
+                            voiceEngine = voiceEngine,
+                            voiceApiKey = voiceApiKey.trim()
                         )
                     )
                     onDismiss()

@@ -129,6 +129,82 @@ internal fun AiChatRootScreen() {
             Toast.makeText(ctx, "请授予相机权限后使用极速连拍", Toast.LENGTH_SHORT).show()
         }
     }
+
+    var inputText by remember { mutableStateOf("") }
+    var pendingAttachments by remember { mutableStateOf<List<ChatAttachment>>(emptyList()) }
+    var drawerSearch by remember { mutableStateOf("") }
+
+    var showProvidersDialog by remember { mutableStateOf(false) }
+    var showModelDialog by remember { mutableStateOf(false) }
+    var showAssistantDialog by remember { mutableStateOf(false) }
+    var showParamsDialog by remember { mutableStateOf(false) }
+
+    val voiceHelper = remember { AiVoiceHelper(ctx) }
+    var isVoiceListening by remember { mutableStateOf(false) }
+    var isVoiceTranscribing by remember { mutableStateOf(false) }
+    var voiceRms by remember { mutableFloatStateOf(0.15f) }
+    var voiceWaveTick by remember { mutableIntStateOf(0) }
+    var voiceElapsedSec by remember { mutableIntStateOf(0) }
+
+    fun resolveVoiceKey(engine: String): String {
+        val direct = appData.settings.voiceApiKey.trim()
+        if (direct.isNotBlank()) return direct
+        if (engine == "SILICON_SENSEVOICE") {
+            return appData.providers.firstOrNull {
+                it.baseUrl.contains("siliconflow", ignoreCase = true) && it.apiKey.isNotBlank()
+            }?.apiKey?.trim().orEmpty()
+        }
+        return ""
+    }
+
+    fun beginVoiceInput() {
+        if (isVoiceTranscribing) return
+        val engine = appData.settings.voiceEngine
+        val key = resolveVoiceKey(engine)
+        if (engine != "SYSTEM" && key.isBlank()) {
+            val site = if (engine == "SILICON_SENSEVOICE") "硅基流动" else "Groq"
+            Toast.makeText(ctx, "请先在「···」设置里填入免费的 ${site} 语音 Key", Toast.LENGTH_LONG).show()
+            showParamsDialog = true
+            return
+        }
+        isVoiceListening = true
+        voiceElapsedSec = 0
+        showAttachMenu = false
+        voiceHelper.start(
+            engine = engine,
+            apiKey = key,
+            initialText = inputText,
+            onPartialText = { full -> inputText = full },
+            onRms = { rms -> voiceRms = rms },
+            onError = { msg ->
+                isVoiceListening = false
+                Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+            }
+        )
+    }
+
+    val audioPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            beginVoiceInput()
+        } else {
+            Toast.makeText(ctx, "请授予麦克风权限后使用语音输入", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(isVoiceListening) {
+        val startMs = System.currentTimeMillis()
+        while (isVoiceListening) {
+            voiceWaveTick++
+            voiceElapsedSec = ((System.currentTimeMillis() - startMs) / 1000L).toInt()
+            delay(85L)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { voiceHelper.cancel() }
+    }
     LaunchedEffect(appData.settings.cameraPrewarmMs) {
         if (appData.settings.cameraPrewarmMs > 0) {
             FastCameraPool.schedulePrewarm(ctx, appData.settings.cameraPrewarmMs.toLong())
@@ -143,14 +219,7 @@ internal fun AiChatRootScreen() {
     var compareEnabled by remember { mutableStateOf(false) }
     var compareTargets by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
 
-    var inputText by remember { mutableStateOf("") }
-    var pendingAttachments by remember { mutableStateOf<List<ChatAttachment>>(emptyList()) }
-    var drawerSearch by remember { mutableStateOf("") }
 
-    var showProvidersDialog by remember { mutableStateOf(false) }
-    var showModelDialog by remember { mutableStateOf(false) }
-    var showAssistantDialog by remember { mutableStateOf(false) }
-    var showParamsDialog by remember { mutableStateOf(false) }
 
     val multiPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -424,6 +493,37 @@ internal fun AiChatRootScreen() {
         runGeneration(sid, updatedMessages)
     }
 
+    fun finishVoiceInput(autoSend: Boolean) {
+        if (!isVoiceListening) return
+        val engine = appData.settings.voiceEngine
+        val key = resolveVoiceKey(engine)
+        val existing = inputText.trim()
+        isVoiceListening = false
+        isVoiceTranscribing = true
+        voiceHelper.stopAndTranscribe(engine = engine, apiKey = key) { res ->
+            isVoiceTranscribing = false
+            res.onSuccess { spoken ->
+                val clean = spoken.trim()
+                val combined = when {
+                    engine == "SYSTEM" -> clean
+                    existing.isBlank() -> clean
+                    clean.isBlank() -> existing
+                    else -> "$existing $clean"
+                }
+                if (combined.isBlank()) {
+                    Toast.makeText(ctx, "未识别到清晰语音", Toast.LENGTH_SHORT).show()
+                } else if (autoSend) {
+                    inputText = ""
+                    sendUserMessage(combined)
+                } else {
+                    inputText = combined
+                }
+            }.onFailure { err ->
+                Toast.makeText(ctx, err.message ?: "语音识别失败", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
@@ -505,7 +605,7 @@ internal fun AiChatRootScreen() {
                             Spacer(Modifier.width(8.dp))
                             Column {
                                 Text("AI软件", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                Text("v1.6 · 多模型工作台", color = TextSecondary, fontSize = 10.sp)
+                                Text("v1.7.1 · 云端高精度语音", color = TextSecondary, fontSize = 10.sp)
                             }
                         }
                         SmallChipButton("＋ 新对话", AccentBlue) {
@@ -852,6 +952,27 @@ internal fun AiChatRootScreen() {
                         }
                     }
 
+                    if (isVoiceListening && inputText.isNotBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(CardDark)
+                                .border(1.dp, BorderDark, RoundedCornerShape(16.dp))
+                                .padding(horizontal = 14.dp, vertical = 9.dp)
+                        ) {
+                            Text(
+                                text = inputText,
+                                color = TextPrimary,
+                                fontSize = 14.5.sp,
+                                lineHeight = 21.sp,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -867,15 +988,20 @@ internal fun AiChatRootScreen() {
                                 .size(36.dp)
                                 .clip(CircleShape)
                                 .clickable {
-                                showAttachMenu = !showAttachMenu
-                                if (showAttachMenu) {
-                                    FastCameraPool.schedulePrewarm(ctx, 0L)
-                                }
-                            },
+                                    if (isVoiceListening) {
+                                        voiceHelper.cancel()
+                                        isVoiceListening = false
+                                    } else {
+                                        showAttachMenu = !showAttachMenu
+                                        if (showAttachMenu) {
+                                            FastCameraPool.schedulePrewarm(ctx, 0L)
+                                        }
+                                    }
+                                },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                if (showAttachMenu) "×" else "+",
+                                if (showAttachMenu || isVoiceListening) "×" else "+",
                                 color = TextPrimary,
                                 fontSize = 23.sp,
                                 fontWeight = FontWeight.Light
@@ -884,61 +1010,169 @@ internal fun AiChatRootScreen() {
 
                         Spacer(Modifier.width(4.dp))
 
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .defaultMinSize(minHeight = 36.dp)
-                                .padding(horizontal = 4.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.CenterStart
-                        ) {
-                            if (inputText.isEmpty()) {
+                        if (isVoiceTranscribing) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                                    .padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = AccentBlue
+                                )
                                 Text(
-                                    "问问 $activeModel...",
-                                    fontSize = 15.sp,
-                                    color = TextSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    "正在云端高精度转文字...",
+                                    color = TextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium
                                 )
                             }
-                            BasicTextField(
-                                value = inputText,
-                                onValueChange = { inputText = it },
-                                textStyle = TextStyle(
-                                    color = TextPrimary,
-                                    fontSize = 15.sp,
-                                    lineHeight = 22.sp,
-                                    fontWeight = toComposeFontWeight(aiBodyFontWeight)
-                                ),
-                                cursorBrush = SolidColor(AccentBlue),
-                                maxLines = 5,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-
-                        Spacer(Modifier.width(6.dp))
-
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (isGenerating) {
-                                        if (aiIsDarkTheme) Color(0xFF3C2528) else Color(0xFFFDE8E8)
-                                    } else {
-                                        GeminiSendBg
-                                    }
+                        } else if (isVoiceListening) {
+                            // Gemini 同款 11 格实时动态声波条 + 录制计时
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                                    .padding(horizontal = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                for (idx in 0 until 11) {
+                                    val phase = kotlin.math.sin((voiceWaveTick * 0.65 + idx * 0.85)).toFloat()
+                                    val factor = (0.28f + voiceRms * 0.72f) * (0.55f + 0.45f * kotlin.math.abs(phase))
+                                    val barH = (5f + factor * 19f).dp
+                                    Box(
+                                        modifier = Modifier
+                                            .width(2.6.dp)
+                                            .height(barH)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(TextPrimary)
+                                    )
+                                }
+                                Text(
+                                    "${voiceElapsedSec}s",
+                                    color = TextSecondary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium
                                 )
-                                .clickable {
-                                    if (isGenerating) stopGeneration() else sendUserMessage()
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                if (isGenerating) "■" else "↑",
-                                color = if (isGenerating) AccentRose else GeminiSendFg,
-                                fontSize = if (isGenerating) 14.sp else 20.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                            }
+
+                            Spacer(Modifier.width(4.dp))
+
+                            // 停止录音按钮（□）：识别后填入输入框可继续修改
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(CardDark)
+                                    .clickable { finishVoiceInput(autoSend = false) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(13.dp)
+                                        .border(1.8.dp, TextPrimary, RoundedCornerShape(3.dp))
+                                )
+                            }
+
+                            Spacer(Modifier.width(6.dp))
+
+                            // 直接发送按钮（↑）：识别完立刻发送给 AI
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(GeminiSendBg)
+                                    .clickable { finishVoiceInput(autoSend = true) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    "↑",
+                                    color = GeminiSendFg,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 36.dp)
+                                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                if (inputText.isEmpty()) {
+                                    Text(
+                                        "问问 $activeModel...",
+                                        fontSize = 15.sp,
+                                        color = TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                BasicTextField(
+                                    value = inputText,
+                                    onValueChange = { inputText = it },
+                                    textStyle = TextStyle(
+                                        color = TextPrimary,
+                                        fontSize = 15.sp,
+                                        lineHeight = 22.sp,
+                                        fontWeight = toComposeFontWeight(aiBodyFontWeight)
+                                    ),
+                                    cursorBrush = SolidColor(AccentBlue),
+                                    maxLines = 5,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+
+                            Spacer(Modifier.width(4.dp))
+
+                            // 发送键左侧的 Gemini 同款矢量麦克风按钮
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                            beginVoiceInput()
+                                        } else {
+                                            audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                GeminiMicIcon(color = TextPrimary)
+                            }
+
+                            Spacer(Modifier.width(4.dp))
+
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isGenerating) {
+                                            if (aiIsDarkTheme) Color(0xFF3C2528) else Color(0xFFFDE8E8)
+                                        } else {
+                                            GeminiSendBg
+                                        }
+                                    )
+                                    .clickable {
+                                        if (isGenerating) stopGeneration() else sendUserMessage()
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    if (isGenerating) "■" else "↑",
+                                    color = if (isGenerating) AccentRose else GeminiSendFg,
+                                    fontSize = if (isGenerating) 14.sp else 20.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }
@@ -1500,6 +1734,47 @@ private fun GeminiCopyIcon(color: Color, modifier: Modifier = Modifier.size(19.d
             lineTo(size.width * 0.62f, size.height * 0.90f)
         }
         drawPath(path = p, color = color, style = stroke)
+    }
+}
+
+@Composable
+private fun GeminiMicIcon(color: Color, modifier: Modifier = Modifier.size(21.dp)) {
+    Canvas(modifier = modifier) {
+        val sw = size.minDimension * 0.095f
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val cx = size.width * 0.5f
+        // 麦克风胶囊体
+        val capW = size.width * 0.28f
+        val capH = size.height * 0.44f
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(cx - capW / 2f, size.height * 0.12f),
+            size = Size(capW, capH),
+            cornerRadius = CornerRadius(capW / 2f, capW / 2f),
+            style = stroke
+        )
+        // 底部 U 形弧托
+        val arcPath = Path().apply {
+            moveTo(cx - size.width * 0.28f, size.height * 0.48f)
+            quadraticTo(cx - size.width * 0.28f, size.height * 0.72f, cx, size.height * 0.72f)
+            quadraticTo(cx + size.width * 0.28f, size.height * 0.72f, cx + size.width * 0.28f, size.height * 0.48f)
+        }
+        drawPath(path = arcPath, color = color, style = stroke)
+        // 支架竖线与底座
+        drawLine(
+            color = color,
+            start = Offset(cx, size.height * 0.72f),
+            end = Offset(cx, size.height * 0.87f),
+            strokeWidth = sw,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = color,
+            start = Offset(cx - size.width * 0.16f, size.height * 0.87f),
+            end = Offset(cx + size.width * 0.16f, size.height * 0.87f),
+            strokeWidth = sw,
+            cap = StrokeCap.Round
+        )
     }
 }
 
