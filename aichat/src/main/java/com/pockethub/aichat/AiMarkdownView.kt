@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -169,7 +170,7 @@ internal fun AiMarkdownView(
     modifier: Modifier = Modifier
 ) {
     val ctx = LocalContext.current
-    val blocks = splitBlocks(text)
+    val blocks = remember(text) { splitBlocks(text) }
     val bodyW = aiBodyFontWeight
     val boldW = aiBoldFontWeight
     val bodyColor = TextPrimary
@@ -232,14 +233,17 @@ internal fun AiMarkdownView(
                         }
                     }
                 } else {
-                    Text(
-                        text = parseInlineMd(
+                    val inlineAnnotated = remember(block.text, bodyColor, boldW, aiIsDarkTheme) {
+                        parseInlineMd(
                             raw = block.text,
                             textColor = bodyColor,
                             codeFg = InlineCodeFg,
                             codeBg = InlineCodeBg,
                             boldWeightInt = boldW
-                        ),
+                        )
+                    }
+                    Text(
+                        text = inlineAnnotated,
                         style = TextStyle(
                             color = bodyColor,
                             fontSize = 15.5.sp,

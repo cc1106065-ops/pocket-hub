@@ -62,8 +62,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.exp
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -189,9 +192,21 @@ internal fun AiChatRootScreen() {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val listState = rememberLazyListState()
 
+    var saveJob by remember { mutableStateOf<Job?>(null) }
+
     fun persist(updated: AiAppStateData) {
         appData = updated
-        AiStore.save(ctx, updated)
+        val snap = updated
+        saveJob?.cancel()
+        saveJob = scope.launch(Dispatchers.IO) {
+            AiStore.save(ctx, snap)
+        }
+    }
+
+    fun updateSessionInMemory(sessionId: String, transform: (ChatSession) -> ChatSession) {
+        appData = appData.copy(
+            sessions = appData.sessions.map { if (it.id == sessionId) transform(it) else it }
+        )
     }
 
     val currentSession = appData.sessions.firstOrNull { it.id == activeSessionId }
@@ -286,30 +301,43 @@ internal fun AiChatRootScreen() {
                         val startNs = System.nanoTime()
                         var reasonStartNs = 0L
                         var reasonMs = 0L
-                        var lastUiFlush = 0L
+                        val lastUiFlush = AtomicLong(0L)
 
                         fun flushMessage(force: Boolean = false) {
-                            val now = System.currentTimeMillis()
-                            if (!force && now - lastUiFlush < 55L) return
-                            lastUiFlush = now
                             val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.1)
                             val totalChars = contentBuf.length + reasonBuf.length
                             val speed = (totalChars / elapsedSec).toFloat()
                             val curContent = contentBuf.toString()
                             val curReason = reasonBuf.toString()
                             val curReasonMs = reasonMs
-                            updateSession(sessionId) { s ->
-                                s.copy(
-                                    messages = s.messages.map { m ->
-                                        if (m.id == msgId) m.copy(
-                                            content = curContent,
-                                            reasoning = curReason,
-                                            thinkingMs = curReasonMs,
-                                            speedCps = speed
-                                        ) else m
-                                    },
-                                    updatedAt = System.currentTimeMillis()
-                                )
+                            if (force) {
+                                updateSession(sessionId) { s ->
+                                    s.copy(
+                                        messages = s.messages.map { m ->
+                                            if (m.id == msgId) m.copy(
+                                                content = curContent,
+                                                reasoning = curReason,
+                                                thinkingMs = curReasonMs,
+                                                speedCps = speed
+                                            ) else m
+                                        },
+                                        updatedAt = System.currentTimeMillis()
+                                    )
+                                }
+                            } else {
+                                updateSessionInMemory(sessionId) { s ->
+                                    s.copy(
+                                        messages = s.messages.map { m ->
+                                            if (m.id == msgId) m.copy(
+                                                content = curContent,
+                                                reasoning = curReason,
+                                                thinkingMs = curReasonMs,
+                                                speedCps = speed
+                                            ) else m
+                                        },
+                                        updatedAt = System.currentTimeMillis()
+                                    )
+                                }
                             }
                         }
 
@@ -329,7 +357,11 @@ internal fun AiChatRootScreen() {
                             if (contentDelta.isNotEmpty()) {
                                 contentBuf.append(contentDelta)
                             }
-                            scope.launch(Dispatchers.Main) { flushMessage(false) }
+                            val now = System.currentTimeMillis()
+                            val prev = lastUiFlush.get()
+                            if (now - prev >= 95L && lastUiFlush.compareAndSet(prev, now)) {
+                                scope.launch(Dispatchers.Main) { flushMessage(false) }
+                            }
                         }
 
                         withContext(Dispatchers.Main) {
@@ -422,9 +454,19 @@ internal fun AiChatRootScreen() {
         }
     }
 
-    LaunchedEffect(currentSession.messages.size) {
+    val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
+    LaunchedEffect(currentSession.messages.size, imeBottomPx) {
         if (currentSession.messages.isNotEmpty()) {
-            listState.animateScrollToItem(currentSession.messages.lastIndex)
+            listState.scrollToItem(currentSession.messages.lastIndex, 100_000)
+        }
+    }
+    val lastMsgLen = currentSession.messages.lastOrNull()?.content?.length ?: 0
+    LaunchedEffect(lastMsgLen) {
+        if (isGenerating && currentSession.messages.isNotEmpty() && lastMsgLen > 0) {
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            if (lastVisible >= currentSession.messages.lastIndex - 1) {
+                listState.scrollToItem(currentSession.messages.lastIndex, 100_000)
+            }
         }
     }
 
@@ -463,7 +505,7 @@ internal fun AiChatRootScreen() {
                             Spacer(Modifier.width(8.dp))
                             Column {
                                 Text("AI软件", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                Text("v1.5 · 多模型工作台", color = TextSecondary, fontSize = 10.sp)
+                                Text("v1.6 · 多模型工作台", color = TextSecondary, fontSize = 10.sp)
                             }
                         }
                         SmallChipButton("＋ 新对话", AccentBlue) {
@@ -923,9 +965,12 @@ internal fun AiChatRootScreen() {
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         items(currentSession.messages, key = { it.id }) { msg ->
+                            val isLastMsg = msg.id == currentSession.messages.lastOrNull()?.id
                             ChatMessageCard(
                                 msg = msg,
                                 showReasoningDetails = appData.settings.showReasoningDetails,
+                                isActivelyThinking = isGenerating && isLastMsg && msg.content.isBlank(),
+                                reasoningEffort = appData.settings.reasoningEffort,
                                 onCopy = {
                                     copyToClipboard(ctx, msg.content)
                                     Toast.makeText(ctx, "已复制内容", Toast.LENGTH_SHORT).show()
@@ -1187,6 +1232,8 @@ private fun WelcomeEmptyState(
 private fun ChatMessageCard(
     msg: ChatMessage,
     showReasoningDetails: Boolean,
+    isActivelyThinking: Boolean,
+    reasoningEffort: String,
     onCopy: () -> Unit,
     onRegenerate: () -> Unit,
     onEditResend: () -> Unit,
@@ -1280,7 +1327,70 @@ private fun ChatMessageCard(
                 .fillMaxWidth()
                 .padding(horizontal = 4.dp, vertical = 6.dp)
         ) {
-            if (showReasoningDetails && msg.reasoning.isNotBlank()) {
+            if (isActivelyThinking) {
+                var thinkPct by remember(msg.id) { mutableIntStateOf(10) }
+                val thinkStartMs = remember(msg.id) { System.currentTimeMillis() }
+                LaunchedEffect(msg.id, isActivelyThinking) {
+                    val expectedSec = when (reasoningEffort) {
+                        "none", "minimal" -> 2.5
+                        "low" -> 4.5
+                        "medium" -> 9.0
+                        "high" -> 18.0
+                        "xhigh" -> 32.0
+                        else -> 8.0
+                    }
+                    while (isActivelyThinking) {
+                        val elapsedSec = (System.currentTimeMillis() - thinkStartMs) / 1000.0
+                        val timeCurve = 10.0 + 86.0 * (1.0 - exp(-elapsedSec / expectedSec))
+                        val reasonBonus = (msg.reasoning.length / 40.0).coerceAtMost(15.0)
+                        val target = (timeCurve + reasonBonus).toInt().coerceIn(10, 99)
+                        if (target > thinkPct) thinkPct = target
+                        delay(120L)
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(ReasoningBg)
+                        .padding(horizontal = 12.dp, vertical = 9.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "思考中 ${thinkPct}%",
+                            color = ReasoningTitle,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "完成后自动输出正文",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(BorderDark)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(thinkPct / 100f)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(AccentBlue)
+                        )
+                    }
+                }
+            } else if (showReasoningDetails && msg.reasoning.isNotBlank()) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1290,9 +1400,9 @@ private fun ChatMessageCard(
                         .clickable { expandReasoning = !expandReasoning }
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
-                    val secStr = if (msg.thinkingMs > 0) String.format(" (%.1fs)", msg.thinkingMs / 1000.0) else ""
+                    val secStr = if (msg.thinkingMs > 0) String.format(" · %.1fs", msg.thinkingMs / 1000.0) else ""
                     Text(
-                        text = (if (expandReasoning) "▾ " else "▸ ") + "已思考$secStr",
+                        text = (if (expandReasoning) "▾ " else "▸ ") + "已思考 100%$secStr",
                         color = ReasoningTitle,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
@@ -1309,10 +1419,10 @@ private fun ChatMessageCard(
                 }
             }
 
-            if (msg.content.isBlank() && msg.reasoning.isBlank()) {
-                Text("●", color = TextSecondary, fontSize = 14.sp)
-            } else if (msg.content.isNotBlank()) {
+            if (msg.content.isNotBlank()) {
                 AiMarkdownView(text = msg.content, modifier = Modifier.fillMaxWidth())
+            } else if (!isActivelyThinking && msg.reasoning.isBlank()) {
+                Text("●", color = TextSecondary, fontSize = 14.sp)
             }
 
             if (msg.content.isNotBlank()) {

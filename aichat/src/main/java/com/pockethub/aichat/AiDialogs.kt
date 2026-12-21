@@ -54,10 +54,10 @@ internal fun toComposeFontWeight(w: Int): FontWeight = when (w.coerceIn(300, 900
 
 internal fun weightBoostShadow(weight: Int, textColor: Color): Shadow? {
     return when {
-        weight >= 900 -> Shadow(color = textColor.copy(alpha = 0.88f), offset = Offset(1.05f, 0.35f), blurRadius = 0.35f)
-        weight >= 800 -> Shadow(color = textColor.copy(alpha = 0.68f), offset = Offset(0.70f, 0.20f), blurRadius = 0.25f)
-        weight >= 600 && weight < 700 -> Shadow(color = textColor.copy(alpha = 0.45f), offset = Offset(0.45f, 0f), blurRadius = 0.20f)
-        weight >= 500 && weight < 600 -> Shadow(color = textColor.copy(alpha = 0.32f), offset = Offset(0.32f, 0f), blurRadius = 0.15f)
+        weight >= 900 -> Shadow(color = textColor.copy(alpha = 0.90f), offset = Offset(0.95f, 0.25f), blurRadius = 0f)
+        weight >= 800 -> Shadow(color = textColor.copy(alpha = 0.68f), offset = Offset(0.65f, 0.15f), blurRadius = 0f)
+        weight >= 600 && weight < 700 -> Shadow(color = textColor.copy(alpha = 0.42f), offset = Offset(0.45f, 0f), blurRadius = 0f)
+        weight >= 500 && weight < 600 -> Shadow(color = textColor.copy(alpha = 0.30f), offset = Offset(0.30f, 0f), blurRadius = 0f)
         else -> null
     }
 }
