@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Context
 import android.view.View
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -300,11 +299,6 @@ internal fun TabletCursorModeView(
         val clamped = ((next * 10f).roundToInt() / 10f).coerceIn(0.5f, 5.0f)
         speed = clamped
         prefs.edit().putFloat("pad_cursor_speed", clamped).apply()
-    }
-
-    // 严格锁定：屏蔽系统返回键，必须甩一下手机才能退出
-    BackHandler(enabled = true) {
-        showBadge("已锁定 · 甩一下手机退出")
     }
 
     // 进入沉浸全屏防误触上下滑出系统栏 + 启动平板虚拟鼠标客户端

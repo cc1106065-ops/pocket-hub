@@ -35,6 +35,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     @Volatile
     private var shakeThresholdG: Float = 2.55f
 
+    @Volatile
+    private var isTabletModeActive: Boolean = false
+
     internal fun reloadShakeConfig() {
         val prefs = getSharedPreferences("remote_hub_prefs", Context.MODE_PRIVATE)
         shakeThresholdG = prefs.getFloat("shake_switch_g", 2.55f).coerceIn(1.8f, 3.6f)
@@ -90,6 +93,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
             fun switchSystem(target: Int) {
                 activeSystem = target
+                isTabletModeActive = (target == 2)
                 if (target == 0 || target == 1) {
                     prefs.edit().putInt("active_system", target).apply()
                 }
@@ -198,6 +202,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 runOnUiThread { onShakeTriggered?.invoke() }
             }
         }
+    }
+
+    @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (isTabletModeActive) {
+            Toast.makeText(this, "平板模式已锁死返回键 · 请甩一下手机退出", Toast.LENGTH_SHORT).show()
+            return
+        }
+        super.onBackPressed()
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
