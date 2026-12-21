@@ -12,7 +12,8 @@ import urllib.error
 
 PORT = 8787
 CHAT_TARGET = "https://openminds.one/v1/responses"
-VOICE_TARGET = "https://api.siliconflow.cn/v1/audio/transcriptions"
+VOICE_TARGET_SF = "https://api.siliconflow.cn/v1/audio/transcriptions"
+VOICE_TARGET_GROQ = "https://api.groq.com/openai/v1/audio/transcriptions"
 
 def get_lan_ip():
     try:
@@ -26,7 +27,11 @@ def get_lan_ip():
 
 class RelayHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
-        target = VOICE_TARGET if self.path.startswith("/voice") else CHAT_TARGET
+        auth_hdr = self.headers.get("Authorization", "")
+        if self.path.startswith("/voice"):
+            target = VOICE_TARGET_GROQ if "gsk_" in auth_hdr else VOICE_TARGET_SF
+        else:
+            target = CHAT_TARGET
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length)
         headers = {

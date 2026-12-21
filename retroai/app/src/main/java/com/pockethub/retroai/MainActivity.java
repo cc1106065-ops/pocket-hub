@@ -38,7 +38,10 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.security.SecureRandom;
@@ -73,6 +76,8 @@ public class MainActivity extends Activity {
 
     private final List<String[]> history = new ArrayList<String[]>();
     private boolean isBusy = false;
+    private volatile boolean serverRunning = true;
+    private ServerSocket configServer;
 
     // 录音状态
     private final AtomicBoolean isRecording = new AtomicBoolean(false);
@@ -116,7 +121,8 @@ public class MainActivity extends Activity {
         initCompatSsl();
         autoLoadLocalKeyIfEmpty();
         buildUi();
-        addSystemTip("极简AI v1.0 已就绪（小屏轻量版）\n点右上角「设置」填 Key 与局域网中转地址即可开聊。");
+        addSystemTip("极简AI v4.0.3 已就绪（监听 8766 端口）\n可直接由电脑推送密钥/中转地址，自动保存并写入剪贴板。");
+        startLanConfigServer();
     }
 
     private void initCompatSsl() {
@@ -445,9 +451,12 @@ public class MainActivity extends Activity {
                 final byte[] wav = pcmToWav(pcm, 16000);
                 final String voiceKey = prefs.getString("voice_key", BuildSecrets.DEFAULT_VOICE_KEY).trim();
                 final String relay = prefs.getString("relay_url", "").trim();
+                final boolean isGroqKey = voiceKey.startsWith("gsk_");
                 final String endpoint = relay.length() > 0
                         ? (relay.replaceAll("/+$", "") + "/voice")
-                        : "https://api.siliconflow.cn/v1/audio/transcriptions";
+                        : (isGroqKey
+                            ? "https://api.groq.com/openai/v1/audio/transcriptions"
+                            : "https://api.siliconflow.cn/v1/audio/transcriptions");
 
                 try {
                     final String text = uploadWav(endpoint, voiceKey, wav);
@@ -490,7 +499,8 @@ public class MainActivity extends Activity {
         DataOutputStream dos = new DataOutputStream(conn.getOutputStream());
         dos.writeBytes("--" + boundary + "\r\n");
         dos.writeBytes("Content-Disposition: form-data; name=\"model\"\r\n\r\n");
-        dos.write("FunAudioLLM/SenseVoiceSmall".getBytes("UTF-8"));
+        String vModel = voiceKey.startsWith("gsk_") ? "whisper-large-v3-turbo" : "FunAudioLLM/SenseVoiceSmall";
+        dos.write(vModel.getBytes("UTF-8"));
         dos.writeBytes("\r\n--" + boundary + "\r\n");
         dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\n");
         dos.writeBytes("Content-Type: audio/wav\r\n\r\n");
@@ -757,5 +767,125 @@ public class MainActivity extends Activity {
         ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         parent.addView(ed);
         return ed;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void copyToClipboard(final String txt) {
+        if (txt == null || txt.length() == 0) return;
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                try {
+                    android.text.ClipboardManager cm = (android.text.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setText(txt);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private void startLanConfigServer() {
+        serverRunning = true;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    configServer = new ServerSocket(8766);
+                    while (serverRunning) {
+                        Socket s = configServer.accept();
+                        handleLanConfigClient(s);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }, "RetroAi-Cfg8766").start();
+    }
+
+    private void handleLanConfigClient(final Socket s) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    s.setSoTimeout(6000);
+                    java.io.BufferedInputStream bis = new java.io.BufferedInputStream(s.getInputStream());
+                    StringBuilder hdr = new StringBuilder();
+                    int b, contentLen = 0;
+                    while ((b = bis.read()) != -1) {
+                        hdr.append((char) b);
+                        int l = hdr.length();
+                        if (l >= 4 && hdr.charAt(l - 4) == '\r' && hdr.charAt(l - 3) == '\n'
+                                && hdr.charAt(l - 2) == '\r' && hdr.charAt(l - 1) == '\n') break;
+                        if (l > 4096) break;
+                    }
+                    String[] lines = hdr.toString().split("\r\n");
+                    String path = "/";
+                    if (lines.length > 0) {
+                        String[] p = lines[0].split(" ");
+                        if (p.length >= 2) path = p[1];
+                    }
+                    for (int i = 1; i < lines.length; i++) {
+                        String low = lines[i].toLowerCase();
+                        if (low.startsWith("content-length:")) {
+                            try { contentLen = Integer.parseInt(lines[i].substring(15).trim()); } catch (Throwable ignored) {}
+                        }
+                    }
+                    byte[] bodyBytes = new byte[Math.max(0, Math.min(contentLen, 65536))];
+                    int got = 0;
+                    while (got < bodyBytes.length) {
+                        int r = bis.read(bodyBytes, got, bodyBytes.length - got);
+                        if (r <= 0) break;
+                        got += r;
+                    }
+                    String body = new String(bodyBytes, 0, got, "UTF-8").trim();
+                    String respText = "OK";
+
+                    if (path.startsWith("/clip")) {
+                        copyToClipboard(body);
+                        mainHandler.post(new Runnable() {
+                            @Override public void run() {
+                                Toast.makeText(MainActivity.this, "已收到推送并自动复制到剪贴板！", Toast.LENGTH_LONG).show();
+                            }
+                        });
+                        respText = "CLIP_SAVED";
+                    } else if (path.startsWith("/config")) {
+                        SharedPreferences.Editor ed = prefs.edit();
+                        String lastVal = "";
+                        int count = 0;
+                        String[] pairs = body.split("&");
+                        for (int i = 0; i < pairs.length; i++) {
+                            int eq = pairs[i].indexOf('=');
+                            if (eq <= 0) continue;
+                            String k = URLDecoder.decode(pairs[i].substring(0, eq), "UTF-8").trim();
+                            String v = URLDecoder.decode(pairs[i].substring(eq + 1), "UTF-8").trim();
+                            if ("api_key".equals(k) || "voice_key".equals(k) || "relay_url".equals(k) || "base_url".equals(k) || "model".equals(k)) {
+                                ed.putString(k, v);
+                                lastVal = v;
+                                count++;
+                            }
+                        }
+                        ed.commit();
+                        if (lastVal.length() > 0) copyToClipboard(lastVal);
+                        final int cSnap = count;
+                        mainHandler.post(new Runnable() {
+                            @Override public void run() {
+                                Toast.makeText(MainActivity.this, "已自动保存 " + cSnap + " 项配置并写入剪贴板！", Toast.LENGTH_LONG).show();
+                                addSystemTip("已收到电脑推送配置（" + cSnap + " 项），现在可以直接对话或点「语音」说话了！");
+                            }
+                        });
+                        respText = "CONFIG_SAVED:" + count;
+                    }
+                    byte[] rb = respText.getBytes("UTF-8");
+                    String outHdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + rb.length + "\r\nConnection: close\r\n\r\n";
+                    s.getOutputStream().write(outHdr.getBytes("ASCII"));
+                    s.getOutputStream().write(rb);
+                    s.getOutputStream().flush();
+                } catch (Throwable ignored) {
+                } finally {
+                    try { s.close(); } catch (Throwable ignored) {}
+                }
+            }
+        }).start();
+    }
+
+    @Override
+    protected void onDestroy() {
+        serverRunning = false;
+        try { if (configServer != null) configServer.close(); } catch (Throwable ignored) {}
+        super.onDestroy();
     }
 }
