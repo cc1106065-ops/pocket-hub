@@ -149,6 +149,54 @@ jobs:
             retroupdater/build/apk/aligned.apk
           ls -lh RetroUpdater-Android2.3.apk
 
+      - name: Build RetroAi APK (Lenovo A278t Android 2.3.5)
+        run: |
+          set -e
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS=$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          PLATFORM_JAR=$(ls -d "$SDK_ROOT"/platforms/android-*/android.jar | sort -V | tail -n 1)
+
+          rm -rf retroai/build
+          mkdir -p retroai/app/src/main/res retroai/build/gen retroai/build/obj retroai/build/apk
+
+          "$BUILD_TOOLS/aapt" package -f -m \
+            -J retroai/build/gen \
+            -M retroai/app/src/main/AndroidManifest.xml \
+            -S retroai/app/src/main/res \
+            -I "$PLATFORM_JAR"
+
+          find retroai/app/src/main/java retroai/build/gen -name "*.java" > retroai/build/sources.txt
+          javac --release 8 -encoding UTF-8 \
+            -classpath "$PLATFORM_JAR" \
+            -d retroai/build/obj \
+            @retroai/build/sources.txt
+
+          CLASS_FILES=$(find retroai/build/obj -name "*.class")
+          "$BUILD_TOOLS/d8" --min-api 10 --release --output retroai/build/apk --lib "$PLATFORM_JAR" $CLASS_FILES
+
+          "$BUILD_TOOLS/aapt" package -f \
+            -M retroai/app/src/main/AndroidManifest.xml \
+            -S retroai/app/src/main/res \
+            -I "$PLATFORM_JAR" \
+            -F retroai/build/apk/unsigned.apk
+
+          (cd retroai/build/apk && "$BUILD_TOOLS/aapt" add -v unsigned.apk classes.dex)
+          "$BUILD_TOOLS/zipalign" -f 4 retroai/build/apk/unsigned.apk retroai/build/apk/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks retroclock/app/retroclock.jks \
+            --ks-pass pass:retro2026 \
+            --key-pass pass:retro2026 \
+            --ks-key-alias retroclock \
+            --min-sdk-version 9 \
+            --v1-signing-enabled true \
+            --v2-signing-enabled false \
+            --v3-signing-enabled false \
+            --v4-signing-enabled false \
+            --out RetroAi-Android2.3.apk \
+            retroai/build/apk/aligned.apk
+          ls -lh RetroAi-Android2.3.apk
+
       - name: Build PadMouse Static ARM64 Daemon (Xiaomi Pad Root)
         run: |
           sudo apt-get update -qq
@@ -233,6 +281,7 @@ jobs:
             DirectPrint.apk
             RetroClock-Android2.3.apk
             RetroUpdater-Android2.3.apk
+            RetroAi-Android2.3.apk
             retro_version.json
             padmouse_arm64
 
@@ -258,6 +307,7 @@ jobs:
             DirectPrint.apk
             RetroClock-Android2.3.apk
             RetroUpdater-Android2.3.apk
+            RetroAi-Android2.3.apk
             retro_version.json
             padmouse_arm64
 
