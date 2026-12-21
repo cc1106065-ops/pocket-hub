@@ -160,6 +160,9 @@ jobs:
           ls -lh RetroUpdater-Android2.3.apk
 
       - name: Build RetroAi APK (Lenovo A278t Android 2.3.5)
+        env:
+          RETRO_AI_KEY: ${{ secrets.OPENMINDS_API_KEY }}
+          RETRO_VOICE_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
         run: |
           set -e
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -175,6 +178,21 @@ jobs:
             -S retroai/app/src/main/res \
             -I "$PLATFORM_JAR"
 
+          mkdir -p retroai/build/gen/com/pockethub/retroai
+          python3 - << 'PYEOF'
+import os, json
+ai_k = os.environ.get("RETRO_AI_KEY", "").strip()
+vo_k = os.environ.get("RETRO_VOICE_KEY", "").strip()
+code = (
+    "package com.pockethub.retroai;\n"
+    "final class BuildSecrets {\n"
+    f"    static final String DEFAULT_AI_KEY = {json.dumps(ai_k)};\n"
+    f"    static final String DEFAULT_VOICE_KEY = {json.dumps(vo_k)};\n"
+    "}\n"
+)
+with open("retroai/build/gen/com/pockethub/retroai/BuildSecrets.java", "w", encoding="utf-8") as f:
+    f.write(code)
+PYEOF
           find retroai/app/src/main/java retroai/build/gen -name "*.java" > retroai/build/sources.txt
           javac --release 8 -encoding UTF-8 \
             -classpath "$PLATFORM_JAR" \

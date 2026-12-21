@@ -135,6 +135,12 @@ public class MainActivity extends Activity {
     }
 
     private void autoLoadLocalKeyIfEmpty() {
+        if (prefs.getString("api_key", "").trim().length() == 0 && BuildSecrets.DEFAULT_AI_KEY.length() > 0) {
+            prefs.edit().putString("api_key", BuildSecrets.DEFAULT_AI_KEY).commit();
+        }
+        if (prefs.getString("voice_key", "").trim().length() == 0 && BuildSecrets.DEFAULT_VOICE_KEY.length() > 0) {
+            prefs.edit().putString("voice_key", BuildSecrets.DEFAULT_VOICE_KEY).commit();
+        }
         if (prefs.getString("api_key", "").trim().length() > 0) return;
         try {
             File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
@@ -352,7 +358,7 @@ public class MainActivity extends Activity {
     }
 
     private void startVoiceRecord() {
-        final String voiceKey = prefs.getString("voice_key", "").trim();
+        final String voiceKey = prefs.getString("voice_key", BuildSecrets.DEFAULT_VOICE_KEY).trim();
         if (voiceKey.length() == 0) {
             Toast.makeText(this, "请先点右上角「设置」填入硅基流动语音 Key", Toast.LENGTH_LONG).show();
             showSettingsDialog();
@@ -437,7 +443,7 @@ public class MainActivity extends Activity {
                     return;
                 }
                 final byte[] wav = pcmToWav(pcm, 16000);
-                final String voiceKey = prefs.getString("voice_key", "").trim();
+                final String voiceKey = prefs.getString("voice_key", BuildSecrets.DEFAULT_VOICE_KEY).trim();
                 final String relay = prefs.getString("relay_url", "").trim();
                 final String endpoint = relay.length() > 0
                         ? (relay.replaceAll("/+$", "") + "/voice")
@@ -508,7 +514,7 @@ public class MainActivity extends Activity {
 
     private void sendPrompt(final String userText) {
         if (isBusy) return;
-        final String apiKey = prefs.getString("api_key", "").trim();
+        final String apiKey = prefs.getString("api_key", BuildSecrets.DEFAULT_AI_KEY).trim();
         if (apiKey.length() == 0) {
             Toast.makeText(this, "请先在「设置」里填入 API Key", Toast.LENGTH_LONG).show();
             showSettingsDialog();
