@@ -14,6 +14,28 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.util.Locale
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -93,6 +115,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             var lastShakeBackSystem by remember { mutableIntStateOf(0) }
             var lanIp by remember { mutableStateOf(RemoteNetUtils.getLocalIpAddress()) }
             var updateTip by remember { mutableStateOf("") }
+            var dlActive by remember { mutableStateOf(false) }
+            var dlVersion by remember { mutableStateOf("") }
+            var dlPct by remember { mutableIntStateOf(0) }
+            var dlDoneBytes by remember { mutableStateOf(0L) }
+            var dlTotalBytes by remember { mutableStateOf(0L) }
 
             fun switchSystem(target: Int) {
                 if (activeSystem != 3 && target == 3) {
@@ -131,19 +158,32 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             }
 
             fun checkUpdateNow() {
+                if (dlActive) return
                 updateTip = "正在检查更新..."
                 Toast.makeText(this@MainActivity, "正在检查新版本（仅约 5MB）...", Toast.LENGTH_SHORT).show()
                 scope.launch {
-                    val res = RemoteSelfUpdater.checkLatest()
+                    val res = RemoteSelfUpdater.checkLatest(this@MainActivity)
                     res.onSuccess { info ->
                         if (info.versionCode > BuildConfig.VERSION_CODE) {
-                            Toast.makeText(this@MainActivity, "发现新版 v${info.versionName}，秒速下载中...", Toast.LENGTH_SHORT).show()
-                            val dl = RemoteSelfUpdater.downloadAndInstall(this@MainActivity, info.apkUrl) { pct ->
+                            dlVersion = info.versionName
+                            dlPct = 0
+                            dlDoneBytes = 0L
+                            dlTotalBytes = 0L
+                            dlActive = true
+                            Toast.makeText(this@MainActivity, "发现新版 v${info.versionName}，后台下载中...", Toast.LENGTH_SHORT).show()
+                            val dl = RemoteSelfUpdater.downloadAndInstall(this@MainActivity, info.apkUrl) { pct, done, total ->
+                                dlPct = pct
+                                dlDoneBytes = done
+                                dlTotalBytes = total
                                 updateTip = "下载中 $pct%"
                             }
-                            dl.onFailure {
+                            dl.onSuccess {
+                                dlActive = false
                                 updateTip = ""
-                                Toast.makeText(this@MainActivity, "下载失败，请稍后重试", Toast.LENGTH_SHORT).show()
+                            }.onFailure { err ->
+                                dlActive = false
+                                updateTip = ""
+                                Toast.makeText(this@MainActivity, "下载失败：${err.message ?: "请稍后重试"}", Toast.LENGTH_LONG).show()
                             }
                         } else {
                             updateTip = ""
@@ -156,41 +196,100 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 }
             }
 
-            when (activeSystem) {
-                4 -> {
-                    MediaRemoteView(
-                        onBack = { switchSystem(0) }
-                    )
+            Box(modifier = Modifier.fillMaxSize()) {
+                when (activeSystem) {
+                    4 -> {
+                        MediaRemoteView(
+                            onBack = { switchSystem(0) }
+                        )
+                    }
+                    3 -> {
+                        FullScreenPcTouchpadView(
+                            onExitToMain = { switchSystem(0) },
+                            onSwitchToSunflower = { switchSystem(1) },
+                            onSwitchToMedia = { switchSystem(4) }
+                        )
+                    }
+                    2 -> {
+                        TabletCursorModeView(
+                            onExit = { switchSystem(0) }
+                        )
+                    }
+                    1 -> {
+                        SunflowerRemoteView(
+                            p = palette,
+                            lanIp = lanIp,
+                            onSwitchToTouchpad = { switchSystem(0) },
+                            onCheckUpdate = { checkUpdateNow() }
+                        )
+                    }
+                    else -> {
+                        TouchpadSyncView(
+                            p = palette,
+                            lanIp = lanIp,
+                            onSwitchToSunflower = { switchSystem(1) },
+                            onSwitchToTabletMode = { switchSystem(2) },
+                            onSwitchToMedia = { switchSystem(4) },
+                            onCheckUpdate = { checkUpdateNow() }
+                        )
+                    }
                 }
-                3 -> {
-                    FullScreenPcTouchpadView(
-                        onExitToMain = { switchSystem(0) },
-                        onSwitchToSunflower = { switchSystem(1) },
-                        onSwitchToMedia = { switchSystem(4) }
-                    )
-                }
-                2 -> {
-                    TabletCursorModeView(
-                        onExit = { switchSystem(0) }
-                    )
-                }
-                1 -> {
-                    SunflowerRemoteView(
-                        p = palette,
-                        lanIp = lanIp,
-                        onSwitchToTouchpad = { switchSystem(0) },
-                        onCheckUpdate = { checkUpdateNow() }
-                    )
-                }
-                else -> {
-                    TouchpadSyncView(
-                        p = palette,
-                        lanIp = lanIp,
-                        onSwitchToSunflower = { switchSystem(1) },
-                        onSwitchToTabletMode = { switchSystem(2) },
-                        onSwitchToMedia = { switchSystem(4) },
-                        onCheckUpdate = { checkUpdateNow() }
-                    )
+
+                // 悬浮在屏幕底部的纯展示下载进度条（完全不拦截触摸，底层界面可正常操作）
+                if (dlActive) {
+                    val doneMb = String.format(Locale.US, "%.2f", dlDoneBytes / (1024.0 * 1024.0))
+                    val rightLabel = if (dlTotalBytes > 0L) {
+                        val totalMb = String.format(Locale.US, "%.2f", dlTotalBytes / (1024.0 * 1024.0))
+                        "$doneMb / $totalMb MB ($dlPct%)"
+                    } else {
+                        "$doneMb MB"
+                    }
+                    val frac = if (dlTotalBytes > 0L) (dlPct / 100f).coerceIn(0f, 1f) else 0.15f
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 22.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xCC0F172A))
+                            .border(1.dp, Color(0x6638BDF8), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 9.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "正在下载新版 v$dlVersion",
+                                color = Color(0xFFE0F2FE),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = rightLabel,
+                                color = Color(0xFF38BDF8),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(Color(0x33FFFFFF))
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(frac)
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(Color(0xFF38BDF8))
+                            )
+                        }
+                    }
                 }
             }
         }

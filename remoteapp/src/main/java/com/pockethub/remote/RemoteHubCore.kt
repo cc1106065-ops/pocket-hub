@@ -49,10 +49,27 @@ import java.net.URL
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipFile
 
 
 internal object VpnBypassNet {
     private val callbackRegistered = AtomicBoolean(false)
+    @Volatile
+    private var bypassPaused: Boolean = false
+
+    fun setProcessBypassPaused(ctx: Context?, paused: Boolean) {
+        bypassPaused = paused
+        if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        runCatching {
+            val app = ctx.applicationContext
+            val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            if (paused) {
+                cm.bindProcessToNetwork(null)
+            } else {
+                findDirectWifiNetwork(app)?.let { cm.bindProcessToNetwork(it) }
+            }
+        }
+    }
 
     @Suppress("DEPRECATION")
     fun findDirectWifiNetwork(ctx: Context?): Network? {
@@ -91,10 +108,10 @@ internal object VpnBypassNet {
                     .build()
                 cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
-                        runCatching { cm.bindProcessToNetwork(network) }
+                        if (!bypassPaused) runCatching { cm.bindProcessToNetwork(network) }
                     }
                     override fun onLost(network: Network) {
-                        runCatching {
+                        if (!bypassPaused) runCatching {
                             val alt = findDirectWifiNetwork(app)
                             cm.bindProcessToNetwork(alt)
                         }
@@ -783,71 +800,130 @@ internal object RemoteSelfUpdater {
     private const val REPO = "cc1106065-ops/pocket-hub"
     private val MIRRORS = listOf("https://gh-proxy.com/", "https://ghfast.top/")
 
-    suspend fun checkLatest(): Result<RemoteUpdateInfo> = withContext(Dispatchers.IO) {
+    suspend fun checkLatest(context: Context? = null): Result<RemoteUpdateInfo> = withContext(Dispatchers.IO) {
         val direct = "https://github.com/$REPO/releases/latest/download/version.json"
-        val urls = MIRRORS.map { it + direct } + direct
+        val urls = listOf(MIRRORS[0] + direct, direct, MIRRORS[1] + direct)
         var lastErr: Exception? = null
-        for (u in urls) {
-            try {
-                val conn = (URL(u).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 5000; readTimeout = 7000; instanceFollowRedirects = true; useCaches = false
-                    setRequestProperty("User-Agent", "RemoteControl-Updater/1.1")
-                }
-                if (conn.responseCode in 200..299) {
-                    val body = conn.inputStream.bufferedReader().use { it.readText() }
-                    conn.disconnect()
-                    val obj = JSONObject(body)
-                    val vc = obj.optInt("remoteVersionCode", 0)
-                    val vn = obj.optString("remoteVersionName", "")
-                    val apk = obj.optString("remoteApkUrl", "https://github.com/$REPO/releases/latest/download/RemoteControl.apk")
-                    if (vc > 0 && apk.isNotBlank()) return@withContext Result.success(RemoteUpdateInfo(vc, vn, apk))
-                } else conn.disconnect()
-            } catch (e: Exception) { lastErr = e }
+        VpnBypassNet.setProcessBypassPaused(context, true)
+        try {
+            for (u in urls) {
+                try {
+                    val conn = (URL(u).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 6000; readTimeout = 8000; instanceFollowRedirects = true; useCaches = false
+                        setRequestProperty("User-Agent", "RemoteControl-Updater/1.2")
+                    }
+                    if (conn.responseCode in 200..299) {
+                        val body = conn.inputStream.bufferedReader().use { it.readText() }
+                        conn.disconnect()
+                        val obj = JSONObject(body)
+                        val vc = obj.optInt("remoteVersionCode", 0)
+                        val vn = obj.optString("remoteVersionName", "")
+                        val apk = obj.optString("remoteApkUrl", "https://github.com/$REPO/releases/latest/download/RemoteControl.apk")
+                        if (vc > 0 && apk.isNotBlank()) return@withContext Result.success(RemoteUpdateInfo(vc, vn, apk))
+                    } else conn.disconnect()
+                } catch (e: Exception) { lastErr = e }
+            }
+            Result.failure(lastErr ?: Exception("检查更新失败"))
+        } finally {
+            VpnBypassNet.setProcessBypassPaused(context, false)
         }
-        Result.failure(lastErr ?: Exception("检查更新失败"))
     }
 
-    suspend fun downloadAndInstall(context: Context, apkUrl: String, onProgress: (Int) -> Unit): Result<Unit> = withContext(Dispatchers.IO) {
-        val urls = MIRRORS.map { it + apkUrl } + apkUrl
-        val outFile = File(File(context.externalCacheDir ?: context.cacheDir, "updates").apply { mkdirs() }, "RemoteControl_latest.apk")
-        var lastErr: Exception? = null
-        for (u in urls) {
-            try {
-                val conn = (URL(u).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 8000; readTimeout = 20000; instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "RemoteControl-Updater/1.1")
+    private fun isValidSignedApk(file: File): Boolean {
+        return runCatching {
+            if (!file.exists() || file.length() < 500_000L) return@runCatching false
+            ZipFile(file).use { zf ->
+                if (zf.getEntry("AndroidManifest.xml") == null) return@runCatching false
+                var hasCert = false
+                val entries = zf.entries()
+                while (entries.hasMoreElements()) {
+                    val name = entries.nextElement().name
+                    if (name.startsWith("META-INF/") && (name.endsWith(".RSA") || name.endsWith(".DSA") || name.endsWith(".EC"))) {
+                        hasCert = true
+                        break
+                    }
                 }
-                if (conn.responseCode in 200..299) {
-                    val total = conn.contentLengthLong
-                    var done = 0L
-                    conn.inputStream.use { inp ->
-                        FileOutputStream(outFile).use { out ->
-                            val buf = ByteArray(16 * 1024)
-                            while (true) {
-                                val r = inp.read(buf)
-                                if (r <= 0) break
-                                out.write(buf, 0, r)
-                                done += r
-                                if (total > 0L) onProgress(((done * 100L) / total).toInt().coerceIn(0, 100))
+                hasCert
+            }
+        }.getOrDefault(false)
+    }
+
+    suspend fun downloadAndInstall(
+        context: Context,
+        apkUrl: String,
+        onProgress: (Int, Long, Long) -> Unit
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val urls = listOf(MIRRORS[0] + apkUrl, apkUrl, MIRRORS[1] + apkUrl)
+        val updDir = File(context.externalCacheDir ?: context.cacheDir, "updates").apply { mkdirs() }
+        val tmpFile = File(updDir, "RemoteControl_latest.apk.tmp")
+        val outFile = File(updDir, "RemoteControl_latest.apk")
+        var lastErr: Exception? = null
+        VpnBypassNet.setProcessBypassPaused(context, true)
+        try {
+            for (u in urls) {
+                try {
+                    if (tmpFile.exists()) tmpFile.delete()
+                    val conn = (URL(u).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 8000; readTimeout = 25000; instanceFollowRedirects = true; useCaches = false
+                        setRequestProperty("User-Agent", "RemoteControl-Updater/1.2")
+                    }
+                    if (conn.responseCode in 200..299) {
+                        val total = conn.contentLengthLong
+                        var done = 0L
+                        var lastReportMs = 0L
+                        withContext(Dispatchers.Main) { onProgress(0, 0L, total) }
+                        conn.inputStream.use { inp ->
+                            FileOutputStream(tmpFile).use { out ->
+                                val buf = ByteArray(16 * 1024)
+                                while (true) {
+                                    val r = inp.read(buf)
+                                    if (r <= 0) break
+                                    out.write(buf, 0, r)
+                                    done += r
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastReportMs >= 100L || (total > 0L && done >= total)) {
+                                        lastReportMs = now
+                                        val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else 0
+                                        val dSnap = done
+                                        withContext(Dispatchers.Main) { onProgress(pct, dSnap, total) }
+                                    }
+                                }
+                                out.flush()
                             }
                         }
-                    }
-                    conn.disconnect()
-                    if (outFile.exists() && outFile.length() > 100_000L) {
-                        val savedPublic = copyApkToPublicDownloads(context, outFile, "RemoteControl_latest.apk")
-                        onProgress(100)
-                        withContext(Dispatchers.Main) {
-                            if (savedPublic) {
-                                Toast.makeText(context, "安装包已保存到手机 Download/RemoteControl_latest.apk", Toast.LENGTH_LONG).show()
+                        conn.disconnect()
+                        val sizeOk = if (total > 0L) (done == total && tmpFile.length() == total) else (tmpFile.length() > 500_000L)
+                        if (sizeOk && isValidSignedApk(tmpFile)) {
+                            if (outFile.exists()) outFile.delete()
+                            if (!tmpFile.renameTo(outFile)) {
+                                tmpFile.copyTo(outFile, overwrite = true)
+                                tmpFile.delete()
                             }
-                            installApk(context, outFile)
+                            val savedPublic = copyApkToPublicDownloads(context, outFile, "RemoteControl_latest.apk")
+                            withContext(Dispatchers.Main) {
+                                onProgress(100, outFile.length(), outFile.length())
+                                if (savedPublic) {
+                                    Toast.makeText(context, "安装包已保存到手机 Download/RemoteControl_latest.apk", Toast.LENGTH_LONG).show()
+                                }
+                                installApk(context, outFile)
+                            }
+                            return@withContext Result.success(Unit)
+                        } else {
+                            tmpFile.delete()
+                            lastErr = Exception("安装包不完整或签名校验失败，自动切换线路重试")
                         }
-                        return@withContext Result.success(Unit)
+                    } else {
+                        conn.disconnect()
                     }
-                } else conn.disconnect()
-            } catch (e: Exception) { lastErr = e }
+                } catch (e: Exception) {
+                    runCatching { tmpFile.delete() }
+                    lastErr = e
+                }
+            }
+            Result.failure(lastErr ?: Exception("下载安装包失败"))
+        } finally {
+            VpnBypassNet.setProcessBypassPaused(context, false)
         }
-        Result.failure(lastErr ?: Exception("下载安装包失败"))
     }
 
     @Suppress("DEPRECATION")
