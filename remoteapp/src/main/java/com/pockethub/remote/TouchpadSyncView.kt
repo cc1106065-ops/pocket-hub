@@ -460,16 +460,25 @@ internal fun TouchpadSyncView(
         }
     }
 
-    // 每 1 秒按实时功耗刷新电量与预计剩余时间
-    LaunchedEffect(Unit) {
+    // 精确每 3 秒按实时硬件功耗刷新电量与预计剩余时间（后台 IO 采样 + 防异常断流 + 返回前台立刻刷新）
+    val powerResumeTick = LiveBatteryPower.resumeTick.intValue
+    LaunchedEffect(powerResumeTick) {
         while (true) {
-            val snap = LiveBatteryPower.sample(context)
-            batteryState = BatteryDisplayState(
-                pct = snap.pct,
-                charging = snap.charging || snap.full,
-                remainingText = snap.shortEtaText
-            )
-            delay(1_000L)
+            val startMs = android.os.SystemClock.elapsedRealtime()
+            val snap = runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    LiveBatteryPower.sample(context)
+                }
+            }.getOrNull()
+            if (snap != null) {
+                batteryState = BatteryDisplayState(
+                    pct = snap.pct,
+                    charging = snap.charging || snap.full,
+                    remainingText = snap.shortEtaText
+                )
+            }
+            val spent = android.os.SystemClock.elapsedRealtime() - startMs
+            delay((3_000L - spent).coerceIn(300L, 3_000L))
         }
     }
 

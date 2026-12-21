@@ -108,7 +108,7 @@ internal fun MediaRemoteView(
         mutableIntStateOf(prefs.getInt("media_btn_repeat_hz", 3).coerceIn(1, 5))
     }
     var shakeReturnSec by remember {
-        mutableIntStateOf(prefs.getInt("media_shake_return_sec", 10).coerceIn(3, 60))
+        mutableIntStateOf(prefs.getInt("media_shake_chain_sec_v2", 2).coerceIn(1, 5))
     }
     var showSettings by remember { mutableStateOf(false) }
 
@@ -131,18 +131,27 @@ internal fun MediaRemoteView(
         }
     }
 
-    // 每 1 秒按实时功耗刷新电量与预计剩余时间
-    LaunchedEffect(Unit) {
+    // 精确每 3 秒按实时硬件功耗刷新电量与预计剩余时间（后台 IO 采样 + 防异常断流 + 返回前台立刻刷新）
+    val powerResumeTick = LiveBatteryPower.resumeTick.intValue
+    LaunchedEffect(powerResumeTick) {
         while (true) {
-            val snap = LiveBatteryPower.sample(ctx)
-            batEtaText = snap.mediaBarText
-            batColor = when {
-                snap.full || snap.charging -> Color(0xFF34D399)
-                snap.pct <= 15 -> Color(0xFFF87171)
-                snap.pct <= 30 -> Color(0xFFFBBF24)
-                else -> Color(0xFFCBD5E1)
+            val startMs = android.os.SystemClock.elapsedRealtime()
+            val snap = runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    LiveBatteryPower.sample(ctx)
+                }
+            }.getOrNull()
+            if (snap != null) {
+                batEtaText = snap.mediaBarText
+                batColor = when {
+                    snap.full || snap.charging -> Color(0xFF34D399)
+                    snap.pct <= 15 -> Color(0xFFF87171)
+                    snap.pct <= 30 -> Color(0xFFFBBF24)
+                    else -> Color(0xFFCBD5E1)
+                }
             }
-            delay(1_000L)
+            val spent = android.os.SystemClock.elapsedRealtime() - startMs
+            delay((3_000L - spent).coerceIn(300L, 3_000L))
         }
     }
 
@@ -674,13 +683,13 @@ internal fun MediaRemoteView(
                     }
 
                     Text(
-                        text = "影音界面再摇进触摸板时限（超时回主远控）",
+                        text = "连摇进全屏触摸板窗口（超时再摇直接回主界面）",
                         fontSize = 13.sp,
                         color = Color(0xFF94A3B8),
                         fontWeight = FontWeight.Bold
                     )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(5, 10, 15, 30).forEach { sec ->
+                        listOf(1, 2, 3, 5).forEach { sec ->
                             val sel = shakeReturnSec == sec
                             Box(
                                 modifier = Modifier
@@ -689,7 +698,7 @@ internal fun MediaRemoteView(
                                     .background(if (sel) Color(0xFF0284C7) else Color(0xFF1E293B))
                                     .clickable {
                                         shakeReturnSec = sec
-                                        prefs.edit().putInt("media_shake_return_sec", sec).apply()
+                                        prefs.edit().putInt("media_shake_chain_sec_v2", sec).apply()
                                         vibeNow()
                                     }
                                     .padding(vertical = 8.dp),

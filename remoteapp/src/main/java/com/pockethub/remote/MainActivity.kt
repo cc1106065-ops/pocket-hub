@@ -53,8 +53,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var sensorManager: SensorManager? = null
     private var accelSensor: Sensor? = null
     private var lastShakeAtMs: Long = 0L
-    private var lastShakePeakMs: Long = 0L
-    private var shakePeakCount: Int = 0
+    private var awaitingShakeRelease: Boolean = false
+    private var quietSinceMs: Long = 0L
     private var lastSensorCheckMs: Long = 0L
     private var onShakeTriggered: (() -> Unit)? = null
 
@@ -146,17 +146,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     switchSystem(0)
                     Toast.makeText(this@MainActivity, "📳 已甩动退出：平板光标模式", Toast.LENGTH_SHORT).show()
                 } else if (prefs.getBoolean("shake_switch_enabled", true)) {
-                    val shakeSec = prefs.getInt("media_shake_return_sec", 10).coerceIn(3, 60)
+                    val chainSec = prefs.getInt("media_shake_chain_sec_v2", 2).coerceIn(1, 5)
                     val (next, tip) = when (activeSystem) {
-                        0 -> 4 to "📳 已甩动切至：影音遥控（${shakeSec}秒内再摇进触摸板）"
+                        0 -> 4 to "📳 影音遥控（${chainSec}秒内连摇进全屏触摸板）"
                         4 -> {
-                            if (SystemClock.uptimeMillis() - mediaEnteredAtMs <= shakeSec * 1000L) {
-                                3 to "📳 已甩动切至：全屏触摸板"
+                            if (SystemClock.uptimeMillis() - mediaEnteredAtMs <= chainSec * 1000L) {
+                                3 to "📳 连摇切至：全屏触摸板"
                             } else {
-                                0 to "📳 已甩动返回：主远控"
+                                0 to "📳 已返回：主界面"
                             }
                         }
-                        else -> 0 to "📳 已甩动切至：主远控"
+                        else -> 0 to "📳 已返回：主界面"
                     }
                     vibrateMaxSwitch(next == 3)
                     switchSystem(next)
@@ -312,14 +312,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     override fun onResume() {
         super.onResume()
         BackgroundShakeService.isMainForeground = true
-        // 若刚由后台重甩拉回前台，抑制 1.6 秒内前台摇晃切页，保证原界面完全不变
-        if (System.currentTimeMillis() - BackgroundShakeService.lastBgRecallAtMs < 2000L) {
-            lastShakeAtMs = System.currentTimeMillis()
-            shakePeakCount = 0
+        // 每次返回前台立即唤醒精确 3 秒功率/剩余时间刷新，绝不卡死
+        LiveBatteryPower.notifyResume()
+        // 若刚由后台重甩拉回前台，仅抑制 850ms 残余余震，保证原界面不被误切
+        if (System.currentTimeMillis() - BackgroundShakeService.lastBgRecallAtMs < 1200L) {
+            lastShakeAtMs = System.currentTimeMillis() + 450L
+            awaitingShakeRelease = true
+            quietSinceMs = 0L
+        } else {
+            awaitingShakeRelease = false
+            quietSinceMs = 0L
         }
         reloadShakeConfig()
         accelSensor?.let { sensor ->
-            sensorManager?.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
+            sensorManager?.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
         }
     }
 
@@ -332,33 +338,37 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     override fun onSensorChanged(event: SensorEvent?) {
         if (event?.sensor?.type != Sensor.TYPE_ACCELEROMETER) return
         val now = System.currentTimeMillis()
-        if (now - lastSensorCheckMs < 60L) return
+        if (now - lastSensorCheckMs < 25L) return
         lastSensorCheckMs = now
         val gx = event.values[0] / SensorManager.GRAVITY_EARTH
         val gy = event.values[1] / SensorManager.GRAVITY_EARTH
         val gz = event.values[2] / SensorManager.GRAVITY_EARTH
         val gForce = sqrt((gx * gx + gy * gy + gz * gz).toDouble()).toFloat()
-        // 5档灵敏度：1-3档(<=2.2G)单次甩动即触发，4-5档(>2.2G)需600ms内连续2次峰值防误触
-        val effThr = shakeThresholdG.coerceIn(1.35f, 3.8f)
-        val needPeaks = if (effThr > 2.25f) 2 else 1
-        if (gForce >= effThr) {
-            if (now - lastShakeAtMs < 1400L) return
-            if (needPeaks <= 1) {
-                shakePeakCount = 0
-                lastShakeAtMs = now
-                runOnUiThread { onShakeTriggered?.invoke() }
-            } else if (now - lastShakePeakMs > 600L) {
-                shakePeakCount = 1
-                lastShakePeakMs = now
-            } else if (now - lastShakePeakMs >= 100L) {
-                shakePeakCount += 1
-                lastShakePeakMs = now
-                if (shakePeakCount >= 2) {
-                    shakePeakCount = 0
-                    lastShakeAtMs = now
-                    runOnUiThread { onShakeTriggered?.invoke() }
+
+        // 迟滞回落防抖：上次重摇结束后需短暂回落到 1.45G 以下（或超过 650ms）才解锁下一次，
+        // 既杜绝单次重摇余震误连击，又让 0.35s~2s 内的连续两次重摇 100% 灵敏响应！
+        if (awaitingShakeRelease) {
+            if (gForce < 1.45f) {
+                if (quietSinceMs == 0L) {
+                    quietSinceMs = now
+                } else if (now - quietSinceMs >= 90L) {
+                    awaitingShakeRelease = false
+                    quietSinceMs = 0L
                 }
+            } else if (now - lastShakeAtMs >= 650L) {
+                awaitingShakeRelease = false
+                quietSinceMs = 0L
+            } else {
+                quietSinceMs = 0L
             }
+        }
+
+        val effThr = shakeThresholdG.coerceIn(1.35f, 3.8f)
+        if (!awaitingShakeRelease && gForce >= effThr && (now - lastShakeAtMs) >= 340L) {
+            lastShakeAtMs = now
+            awaitingShakeRelease = true
+            quietSinceMs = 0L
+            runOnUiThread { onShakeTriggered?.invoke() }
         }
     }
 
