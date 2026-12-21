@@ -189,7 +189,7 @@ internal object TabletMouseClient {
 
             for (t in targets) {
                 runCatching {
-                    val pkt = DatagramPacket(payload, payload.length, InetAddress.getByName(t), UDP_PORT)
+                    val pkt = DatagramPacket(payload, payload.size, InetAddress.getByName(t), UDP_PORT)
                     ds.send(pkt)
                 }
             }
