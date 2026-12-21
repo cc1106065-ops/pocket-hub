@@ -221,48 +221,62 @@ internal class AiVoiceHelper(private val context: Context) {
                 else -> Triple("https://api.siliconflow.cn/v1/audio/transcriptions", "FunAudioLLM/SenseVoiceSmall", false)
             }
 
-            val boundary = "----PocketHubAsr${System.currentTimeMillis()}"
-            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                if (this is HttpsURLConnection && compatSsl != null) {
-                    sslSocketFactory = compatSsl
-                }
-                requestMethod = "POST"
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                doOutput = true
-                setRequestProperty("Authorization", "Bearer $apiKey")
-                setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-                setRequestProperty("User-Agent", "PocketHub-AiChat/1.7")
-            }
+            val boundary = "----WebKitFormBoundary${System.currentTimeMillis()}"
 
-            DataOutputStream(conn.outputStream).use { dos ->
-                fun writeField(name: String, value: String) {
+            fun doPost(useCompatSsl: Boolean): Pair<Int, String> {
+                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    if (useCompatSsl && this is HttpsURLConnection && compatSsl != null) {
+                        sslSocketFactory = compatSsl
+                    }
+                    requestMethod = "POST"
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    doOutput = true
+                    setRequestProperty("Authorization", "Bearer $apiKey")
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                    setRequestProperty(
+                        "User-Agent",
+                        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+                    )
+                }
+
+                DataOutputStream(conn.outputStream).use { dos ->
+                    fun writeField(name: String, value: String) {
+                        dos.writeBytes("--$boundary\r\n")
+                        dos.writeBytes("Content-Disposition: form-data; name=\"$name\"\r\n\r\n")
+                        dos.write(value.toByteArray(Charsets.UTF_8))
+                        dos.writeBytes("\r\n")
+                    }
+
+                    writeField("model", modelId)
+                    if (isGroq) {
+                        writeField("language", "zh")
+                        writeField("temperature", "0")
+                        writeField("response_format", "json")
+                        writeField("prompt", "以下是清晰的普通话简体中文语音，请准确输出带标点符号的简体中文，保留中英文专有名词。")
+                    }
+
                     dos.writeBytes("--$boundary\r\n")
-                    dos.writeBytes("Content-Disposition: form-data; name=\"$name\"\r\n\r\n")
-                    dos.write(value.toByteArray(Charsets.UTF_8))
-                    dos.writeBytes("\r\n")
+                    dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\n")
+                    dos.writeBytes("Content-Type: audio/wav\r\n\r\n")
+                    dos.write(wavBytes)
+                    dos.writeBytes("\r\n--$boundary--\r\n")
+                    dos.flush()
                 }
 
-                writeField("model", modelId)
-                if (isGroq) {
-                    writeField("language", "zh")
-                    writeField("temperature", "0")
-                    writeField("response_format", "json")
-                    writeField("prompt", "以下是清晰的普通话简体中文语音，请准确输出带标点符号的简体中文，保留中英文专有名词。")
-                }
-
-                dos.writeBytes("--$boundary\r\n")
-                dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\n")
-                dos.writeBytes("Content-Type: audio/wav\r\n\r\n")
-                dos.write(wavBytes)
-                dos.writeBytes("\r\n--$boundary--\r\n")
-                dos.flush()
+                val c = conn.responseCode
+                val st = if (c in 200..299) conn.inputStream else conn.errorStream
+                val b = st?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                conn.disconnect()
+                return c to b
             }
 
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            conn.disconnect()
+            val (code, body) = try {
+                doPost(useCompatSsl = false)
+            } catch (_: javax.net.ssl.SSLException) {
+                doPost(useCompatSsl = true)
+            }
 
             if (code !in 200..299) {
                 val msg = runCatching {

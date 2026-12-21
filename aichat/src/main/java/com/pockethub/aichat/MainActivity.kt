@@ -605,7 +605,7 @@ internal fun AiChatRootScreen() {
                             Spacer(Modifier.width(8.dp))
                             Column {
                                 Text("AI软件", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                Text("v1.7.2 · 链接直达", color = TextSecondary, fontSize = 10.sp)
+                                Text("v1.7.3 · 云端语音修复", color = TextSecondary, fontSize = 10.sp)
                             }
                         }
                         SmallChipButton("＋ 新对话", AccentBlue) {
