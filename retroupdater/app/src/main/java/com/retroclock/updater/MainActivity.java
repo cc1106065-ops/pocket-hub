@@ -82,7 +82,8 @@ public final class MainActivity extends Activity {
     private TextView tvPcStatus;
     private EditText etPcAddr;
     private volatile String activePcHost = "";
-    private volatile String activeRouteTag = "等待连线";
+    private volatile String activeRouteTag = "自动搜寻电脑中";
+    private final AtomicBoolean autoScanning = new AtomicBoolean(false);
     private TextView tvVersionInfo;
     private TextView tvSpeedBig;
     private TextView tvSizeAndPct;
@@ -281,7 +282,8 @@ public final class MainActivity extends Activity {
                     hostSnap = etPcAddr.getText().toString().trim();
                 }
                 if (!pcConnected && (hostSnap == null || hostSnap.length() == 0)) {
-                    Toast.makeText(MainActivity.this, "未检测到同网段电脑：请在上方填电脑IP，或先开电脑端 PocketHubInput", Toast.LENGTH_SHORT).show();
+                    tvStatus.setText("状态：正在自动跨路由搜寻电脑，找到后自动开始下载...");
+                    startMultiSubnetAutoScan(true);
                     return;
                 }
                 if (hostSnap != null && hostSnap.length() > 0) {
@@ -684,6 +686,113 @@ public final class MainActivity extends Activity {
                 }
             }
         }, "Updater-RevConn").start();
+
+        // 5. Zero-config multi-subnet auto-discovery of PC 8097 pull server (works across secondary routers!)
+        startMultiSubnetAutoScan(false);
+    }
+
+    private static String buildPullBaseUrl(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        if (s.length() == 0) return "";
+        if (s.startsWith("http://") || s.startsWith("https://")) return s;
+        int c = s.lastIndexOf(':');
+        String h = (c > 0) ? s.substring(0, c).trim() : s;
+        return "http://" + h + ":8097";
+    }
+
+    private void startMultiSubnetAutoScan(final boolean downloadWhenFound) {
+        if (!autoScanning.compareAndSet(false, true)) return;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (pcConnected && activePcHost.length() > 0) {
+                        if (downloadWhenFound) {
+                            ui.post(new Runnable() { @Override public void run() { startHttpPullDownload(activePcHost); } });
+                        }
+                        return;
+                    }
+                    java.util.ArrayList<String> prefixes = new java.util.ArrayList<String>();
+                    String myIp = getWifiIp();
+                    if (myIp != null && !"0.0.0.0".equals(myIp)) {
+                        int d = myIp.lastIndexOf('.');
+                        if (d > 0) prefixes.add(myIp.substring(0, d + 1));
+                    }
+                    String[] common = new String[] {
+                        "192.168.1.", "192.168.0.", "192.168.31.", "192.168.3.",
+                        "192.168.2.", "192.168.5.", "192.168.10.", "192.168.50."
+                    };
+                    for (int i = 0; i < common.length; i++) {
+                        if (!prefixes.contains(common[i])) prefixes.add(common[i]);
+                    }
+
+                    final java.util.concurrent.atomic.AtomicReference<String> found = new java.util.concurrent.atomic.AtomicReference<String>("");
+                    for (int pIdx = 0; pIdx < prefixes.size() && running.get() && !pcConnected && found.get().length() == 0; pIdx++) {
+                        final String pfx = prefixes.get(pIdx);
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (!pcConnected) tvStatus.setText("状态：正在自动跨路由搜寻电脑 (" + pfx + "*)...");
+                            }
+                        });
+                        final java.util.concurrent.atomic.AtomicInteger cursor = new java.util.concurrent.atomic.AtomicInteger(1);
+                        int workers = 12;
+                        Thread[] pool = new Thread[workers];
+                        for (int w = 0; w < workers; w++) {
+                            pool[w] = new Thread(new Runnable() {
+                                @Override public void run() {
+                                    while (running.get() && !pcConnected && found.get().length() == 0) {
+                                        int hostNum = cursor.getAndIncrement();
+                                        if (hostNum > 254) break;
+                                        String cand = pfx + hostNum;
+                                        Socket s = null;
+                                        try {
+                                            s = new Socket();
+                                            s.connect(new InetSocketAddress(cand, 8097), 220);
+                                            if (found.compareAndSet("", cand)) {
+                                                break;
+                                            }
+                                        } catch (Throwable ignored) {
+                                        } finally {
+                                            if (s != null) { try { s.close(); } catch (Throwable ignored) {} }
+                                        }
+                                    }
+                                }
+                            });
+                            pool[w].start();
+                        }
+                        for (int w = 0; w < workers; w++) {
+                            try { pool[w].join(2500L); } catch (Throwable ignored) {}
+                        }
+                    }
+
+                    final String pcIpFound = found.get();
+                    if (pcIpFound.length() > 0) {
+                        activePcHost = pcIpFound;
+                        getSharedPreferences("retro_updater_prefs", MODE_PRIVATE).edit().putString("last_pc_ip", pcIpFound).commit();
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (etPcAddr != null) etPcAddr.setText(pcIpFound);
+                                tvStatus.setText("状态：已自动找到电脑 " + pcIpFound + "，正在同步版本...");
+                            }
+                        });
+                        fetchVersionViaHttpPull(pcIpFound);
+                        if (downloadWhenFound) {
+                            ui.post(new Runnable() { @Override public void run() { startHttpPullDownload(pcIpFound); } });
+                        }
+                    } else if (!pcConnected) {
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                tvStatus.setText("状态：未扫到电脑，请确认电脑端已升至 v4.0.1 并开启，或在上方填电脑IP/中转网址");
+                            }
+                        });
+                    }
+                } finally {
+                    autoScanning.set(false);
+                }
+            }
+        }, "Updater-AutoScan").start();
     }
 
     private void fetchVersionViaHttpPull(final String rawHost) {
@@ -691,10 +800,9 @@ public final class MainActivity extends Activity {
             @Override public void run() {
                 HttpURLConnection conn = null;
                 try {
-                    String h = rawHost.trim();
-                    int c = h.lastIndexOf(':');
-                    if (c > 0) h = h.substring(0, c).trim();
-                    conn = (HttpURLConnection) new URL("http://" + h + ":8097/retro_version.json").openConnection();
+                    String baseUrl = buildPullBaseUrl(rawHost);
+                    if (baseUrl.length() == 0) return;
+                    conn = (HttpURLConnection) new URL(baseUrl + "/retro_version.json").openConnection();
                     conn.setConnectTimeout(3000);
                     conn.setReadTimeout(6000);
                     if (conn.getResponseCode() == 200) {
@@ -706,11 +814,11 @@ public final class MainActivity extends Activity {
                         JSONObject obj = new JSONObject(sb.toString());
                         final int code = (selectedTab == 1) ? obj.optInt("retroAiVersionCode", 0) : obj.optInt("retroClockVersionCode", 0);
                         final String ver = (selectedTab == 1) ? obj.optString("retroAiVersionName", "") : obj.optString("retroClockVersionName", "");
-                        activePcHost = h;
+                        activePcHost = rawHost.trim();
                         pcConnected = true;
                         String myIp = getWifiIp();
                         boolean sameSubnet = myIp != null && !"0.0.0.0".equals(myIp) && myIp.lastIndexOf('.') > 0
-                                && h.startsWith(myIp.substring(0, myIp.lastIndexOf('.') + 1));
+                                && rawHost.trim().startsWith(myIp.substring(0, myIp.lastIndexOf('.') + 1));
                         activeRouteTag = sameSubnet ? "局域网低延迟" : "跨网/流量线路";
                         ui.post(new Runnable() {
                             @Override public void run() {
@@ -746,10 +854,9 @@ public final class MainActivity extends Activity {
                 boolean ok = false;
                 final File outFile = getApkFile();
                 try {
-                    String h = rawHost.trim();
-                    int c = h.lastIndexOf(':');
-                    if (c > 0) h = h.substring(0, c).trim();
-                    conn = (HttpURLConnection) new URL("http://" + h + ":8097/ota_apk?target=" + curTargetKey()).openConnection();
+                    String baseUrl = buildPullBaseUrl(rawHost);
+                    if (baseUrl.length() == 0) return;
+                    conn = (HttpURLConnection) new URL(baseUrl + "/ota_apk?target=" + curTargetKey()).openConnection();
                     conn.setConnectTimeout(6000);
                     conn.setReadTimeout(20000);
                     if (conn.getResponseCode() == 200) {

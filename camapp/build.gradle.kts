@@ -12,8 +12,8 @@ android {
         applicationId = "com.pockethub.cam"
         minSdk = 24
         targetSdk = 34
-        versionCode = 100
-        versionName = "4.0.0"
+        versionCode = 101
+        versionName = "4.0.1"
 
         ndk {
             abiFilters += listOf("armeabi-v7a")
