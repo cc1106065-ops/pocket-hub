@@ -3,7 +3,11 @@ package com.pockethub.retroai;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.net.Uri;
+import android.os.Build;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.media.AudioFormat;
@@ -40,6 +44,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -138,6 +143,20 @@ public class MainActivity extends Activity {
     private volatile String recDiagMsg = "";
     private MediaRecorder fallbackMediaRecorder = null;
     private File fallbackAudioFile = null;
+    private volatile String fallbackFileName = "voice.m4a";
+    private volatile String fallbackMimeType = "audio/mp4";
+    private volatile long lastStreamUiMs = 0L;
+    private volatile boolean autoUpdateBusy = false;
+
+    private static final int[] REC_DURATION_OPTIONS = new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    private static final String[] REC_DURATION_LABELS = new String[] {
+            "手动停止", "1秒", "2秒", "3秒", "4秒", "5秒", "6秒", "7秒", "8秒", "9秒", "10秒"
+    };
+    private static final String[][] REC_ENGINE_OPTIONS = new String[][] {
+            {"0", "自动兼容"},
+            {"1", "旧机MediaRecorder"},
+            {"2", "PCM直录"}
+    };
 
     // 思考进度动画
     private TextView activeThinkingView = null;
@@ -161,9 +180,21 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             if (!isRecording.get()) return;
-            long sec = (System.currentTimeMillis() - recStartMs) / 1000L;
-            btnVoice.setText("停" + sec + "s");
-            mainHandler.postDelayed(this, 400L);
+            long elapsedMs = System.currentTimeMillis() - recStartMs;
+            int targetSec = getRecDurationSec();
+            if (targetSec > 0) {
+                long remainMs = targetSec * 1000L - elapsedMs;
+                if (remainMs <= 0L) {
+                    stopVoiceAndTranscribe();
+                    return;
+                }
+                int remainSec = (int) ((remainMs + 999L) / 1000L);
+                btnVoice.setText("剩" + remainSec + "s");
+            } else {
+                long sec = elapsedMs / 1000L;
+                btnVoice.setText("停" + sec + "s");
+            }
+            mainHandler.postDelayed(this, 250L);
         }
     };
 
@@ -175,8 +206,14 @@ public class MainActivity extends Activity {
         initCompatSsl();
         autoLoadLocalKeyIfEmpty();
         buildUi();
-        addSystemTip("极简AI v4.0.5 已就绪（监听 8766 端口）\n可在「设置」里拉取/选择模型、调思考等级(低/中/高)、AI参数与字体加粗；已修复旧机录音兼容。");
+        addSystemTip("极简AI v4.0.6 已就绪（监听 8766 端口）\n已开启真流式传输(stream:true)、长按「语音」可选1~10秒定时录音、已自带自动更新功能。");
         startLanConfigServer();
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                checkSelfAutoUpdate(true);
+            }
+        }, 2500L);
     }
 
     private void initCompatSsl() {
@@ -294,7 +331,7 @@ public class MainActivity extends Activity {
         bottomBar.setGravity(Gravity.CENTER_VERTICAL);
 
         btnVoice = new Button(this);
-        btnVoice.setText("语音");
+        btnVoice.setText(getVoiceBtnIdleLabel());
         btnVoice.setTextColor(Color.WHITE);
         btnVoice.setBackgroundColor(Color.parseColor("#0D9488"));
         btnVoice.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
@@ -303,6 +340,13 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 toggleVoiceRecord();
+            }
+        });
+        btnVoice.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View v) {
+                showRecDurationPickerDialog();
+                return true;
             }
         });
         bottomBar.addView(btnVoice, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
@@ -379,6 +423,51 @@ public class MainActivity extends Activity {
         if (m < 0) m = 0;
         if (m > 2) m = 2;
         return m;
+    }
+
+    private int getRecDurationSec() {
+        int sec = prefs.getInt("rec_duration_sec", 5);
+        if (sec < 0) sec = 0;
+        if (sec > 10) sec = 10;
+        return sec;
+    }
+
+    private int getRecEngineMode() {
+        int m = prefs.getInt("rec_engine_mode", 0);
+        if (m < 0 || m > 2) m = 0;
+        return m;
+    }
+
+    private String getVoiceBtnIdleLabel() {
+        int sec = getRecDurationSec();
+        return sec > 0 ? ("语音" + sec + "s") : "语音";
+    }
+
+    private void showRecDurationPickerDialog() {
+        int cur = getRecDurationSec();
+        int checked = 0;
+        for (int i = 0; i < REC_DURATION_OPTIONS.length; i++) {
+            if (REC_DURATION_OPTIONS[i] == cur) {
+                checked = i;
+                break;
+            }
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("选择录音时长（点击即生效）")
+            .setSingleChoiceItems(REC_DURATION_LABELS, checked, new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    int sec = REC_DURATION_OPTIONS[which];
+                    prefs.edit().putInt("rec_duration_sec", sec).commit();
+                    if (!isRecording.get() && !isBusy && btnVoice != null) {
+                        btnVoice.setText(getVoiceBtnIdleLabel());
+                    }
+                    dialog.dismiss();
+                    Toast.makeText(MainActivity.this, "录音时长已设为：" + REC_DURATION_LABELS[which], Toast.LENGTH_SHORT).show();
+                }
+            })
+            .setNegativeButton("取消", null)
+            .show();
     }
 
     private void applyBubbleFontStyle(TextView tv) {
@@ -529,124 +618,158 @@ public class MainActivity extends Activity {
         isRecording.set(true);
         recStartMs = System.currentTimeMillis();
         btnVoice.setBackgroundColor(Color.parseColor("#E11D48"));
-        btnVoice.setText("停0s");
-        mainHandler.postDelayed(recTicker, 400L);
+        int initTarget = getRecDurationSec();
+        btnVoice.setText(initTarget > 0 ? ("剩" + initTarget + "s") : "停0s");
+        mainHandler.postDelayed(recTicker, 250L);
+
+        final int engineMode = getRecEngineMode();
+        final boolean preferMediaRecorder = (engineMode == 1) || (engineMode == 0 && Build.VERSION.SDK_INT <= 10);
 
         recThread = new Thread(new Runnable() {
             @Override
             public void run() {
-                // 优先多采样率 / 多音源探测 AudioRecord，并验证能否真正读出 PCM 字节
-                int[][] candidates = new int[][] {
-                        {16000, MediaRecorder.AudioSource.MIC},
-                        {8000, MediaRecorder.AudioSource.MIC},
-                        {44100, MediaRecorder.AudioSource.MIC},
-                        {8000, MediaRecorder.AudioSource.DEFAULT},
-                        {16000, MediaRecorder.AudioSource.DEFAULT},
-                        {11025, MediaRecorder.AudioSource.MIC}
-                };
-                AudioRecord activeAr = null;
-                int activeRate = 16000;
-                int activeBuf = 4096;
                 StringBuilder diag = new StringBuilder();
 
-                for (int i = 0; i < candidates.length && isRecording.get(); i++) {
-                    int rate = candidates[i][0];
-                    int src = candidates[i][1];
-                    int minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                    if (minBuf <= 0) minBuf = 4096;
-                    int bufSize = Math.max(minBuf * 2, 4096);
-                    AudioRecord ar = null;
-                    try {
-                        ar = new AudioRecord(src, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize);
-                        if (ar.getState() != AudioRecord.STATE_INITIALIZED) {
-                            diag.append(rate).append("/").append(src).append(":uninit;");
-                            ar.release();
-                            continue;
-                        }
-                        ar.startRecording();
-                        byte[] probe = new byte[Math.min(bufSize, 2048)];
-                        int gotProbe = 0;
-                        int lastRead = 0;
-                        for (int p = 0; p < 4 && isRecording.get(); p++) {
-                            lastRead = ar.read(probe, 0, probe.length);
-                            if (lastRead > 0) {
-                                synchronized (recLock) {
-                                    if (pcmBuf != null) pcmBuf.write(probe, 0, lastRead);
+                if (!preferMediaRecorder) {
+                    // 较新系统优先尝试 AudioRecord PCM
+                    int[][] candidates = new int[][] {
+                            {16000, MediaRecorder.AudioSource.MIC},
+                            {8000, MediaRecorder.AudioSource.MIC},
+                            {16000, MediaRecorder.AudioSource.DEFAULT}
+                    };
+                    AudioRecord activeAr = null;
+                    int activeRate = 16000;
+                    int activeBuf = 4096;
+
+                    for (int i = 0; i < candidates.length && isRecording.get(); i++) {
+                        int rate = candidates[i][0];
+                        int src = candidates[i][1];
+                        int minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                        if (minBuf <= 0) minBuf = 4096;
+                        int bufSize = Math.max(minBuf * 2, 4096);
+                        AudioRecord ar = null;
+                        try {
+                            ar = new AudioRecord(src, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize);
+                            if (ar.getState() != AudioRecord.STATE_INITIALIZED) {
+                                diag.append(rate).append("/").append(src).append(":uninit;");
+                                ar.release();
+                                continue;
+                            }
+                            ar.startRecording();
+                            byte[] probe = new byte[Math.min(bufSize, 2048)];
+                            int gotProbe = 0;
+                            int lastRead = 0;
+                            for (int p = 0; p < 3 && isRecording.get(); p++) {
+                                lastRead = ar.read(probe, 0, probe.length);
+                                if (lastRead > 0) {
+                                    synchronized (recLock) {
+                                        if (pcmBuf != null) pcmBuf.write(probe, 0, lastRead);
+                                    }
+                                    gotProbe += lastRead;
+                                    break;
                                 }
-                                gotProbe += lastRead;
+                                try { Thread.sleep(30L); } catch (Throwable ignored) {}
+                            }
+                            if (gotProbe > 0) {
+                                activeAr = ar;
+                                activeRate = rate;
+                                activeBuf = bufSize;
                                 break;
-                            }
-                            try { Thread.sleep(40L); } catch (Throwable ignored) {}
-                        }
-                        if (gotProbe > 0) {
-                            activeAr = ar;
-                            activeRate = rate;
-                            activeBuf = bufSize;
-                            break;
-                        } else {
-                            diag.append(rate).append("/").append(src).append(":r=").append(lastRead).append(";");
-                            try { ar.stop(); } catch (Throwable ignored) {}
-                            try { ar.release(); } catch (Throwable ignored) {}
-                        }
-                    } catch (Throwable t) {
-                        diag.append(rate).append("/").append(src).append(":ex;");
-                        if (ar != null) {
-                            try { ar.release(); } catch (Throwable ignored) {}
-                        }
-                    }
-                }
-
-                if (activeAr != null) {
-                    recSampleRate = activeRate;
-                    byte[] chunk = new byte[activeBuf];
-                    int maxBytes = activeRate * 2 * 60;
-                    try {
-                        while (isRecording.get()) {
-                            int curSize;
-                            synchronized (recLock) {
-                                curSize = pcmBuf != null ? pcmBuf.size() : maxBytes;
-                            }
-                            if (curSize >= maxBytes) break;
-                            int n = activeAr.read(chunk, 0, chunk.length);
-                            if (n > 0) {
-                                synchronized (recLock) {
-                                    if (pcmBuf != null) pcmBuf.write(chunk, 0, n);
-                                }
                             } else {
-                                try { Thread.sleep(20L); } catch (Throwable ignored) {}
+                                diag.append(rate).append("/").append(src).append(":r=").append(lastRead).append(";");
+                                try { ar.stop(); } catch (Throwable ignored) {}
+                                try { ar.release(); } catch (Throwable ignored) {}
+                            }
+                        } catch (Throwable t) {
+                            diag.append(rate).append("/").append(src).append(":ex;");
+                            if (ar != null) {
+                                try { ar.release(); } catch (Throwable ignored) {}
                             }
                         }
-                    } catch (Throwable ignored) {
-                    } finally {
-                        try { activeAr.stop(); } catch (Throwable ignored) {}
-                        try { activeAr.release(); } catch (Throwable ignored) {}
                     }
-                    return;
+
+                    if (activeAr != null) {
+                        recSampleRate = activeRate;
+                        byte[] chunk = new byte[activeBuf];
+                        int maxBytes = activeRate * 2 * 60;
+                        try {
+                            while (isRecording.get()) {
+                                int curSize;
+                                synchronized (recLock) {
+                                    curSize = pcmBuf != null ? pcmBuf.size() : maxBytes;
+                                }
+                                if (curSize >= maxBytes) break;
+                                int n = activeAr.read(chunk, 0, chunk.length);
+                                if (n > 0) {
+                                    synchronized (recLock) {
+                                        if (pcmBuf != null) pcmBuf.write(chunk, 0, n);
+                                    }
+                                } else {
+                                    try { Thread.sleep(20L); } catch (Throwable ignored) {}
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        } finally {
+                            try { activeAr.stop(); } catch (Throwable ignored) {}
+                            try { activeAr.release(); } catch (Throwable ignored) {}
+                        }
+                        return;
+                    }
+                    if (engineMode == 2) {
+                        recDiagMsg = diag.toString();
+                        return;
+                    }
                 }
 
-                // 若所有 AudioRecord 采样率均无法读出字节（安卓2.3旧机常见），自动降级使用原生 MediaRecorder (AMR-NB 写入内部缓存)
-                recDiagMsg = diag.toString();
+                // Android 2.3.5 旧机直接启动原生 MediaRecorder（零探测延迟，写内部目录免 SD 卡）
+                // 按 Groq / 硅基流动最佳兼容顺序依次尝试：MPEG_4+AAC(.m4a) -> MPEG_4+AMR_NB(.mp4) -> THREE_GPP+AMR_NB(.3gp)
                 if (!isRecording.get()) return;
+                int[][] mrConfigs = new int[][] {
+                        {MediaRecorder.AudioSource.MIC, MediaRecorder.OutputFormat.MPEG_4, MediaRecorder.AudioEncoder.AAC},
+                        {MediaRecorder.AudioSource.MIC, MediaRecorder.OutputFormat.MPEG_4, MediaRecorder.AudioEncoder.AMR_NB},
+                        {MediaRecorder.AudioSource.DEFAULT, MediaRecorder.OutputFormat.MPEG_4, MediaRecorder.AudioEncoder.AMR_NB},
+                        {MediaRecorder.AudioSource.MIC, MediaRecorder.OutputFormat.THREE_GPP, MediaRecorder.AudioEncoder.AMR_NB},
+                        {MediaRecorder.AudioSource.DEFAULT, MediaRecorder.OutputFormat.THREE_GPP, MediaRecorder.AudioEncoder.AMR_NB}
+                };
+                String[] mrFiles = new String[] {"retro_voice.m4a", "retro_voice.mp4", "retro_voice.mp4", "retro_voice.3gp", "retro_voice.3gp"};
+                String[] mrMimes = new String[] {"audio/mp4", "audio/mp4", "audio/mp4", "audio/3gpp", "audio/3gpp"};
+
+                MediaRecorder startedMr = null;
+                for (int i = 0; i < mrConfigs.length && isRecording.get(); i++) {
+                    MediaRecorder mr = null;
+                    try {
+                        File outF = new File(getFilesDir(), mrFiles[i]);
+                        if (outF.exists()) outF.delete();
+                        mr = new MediaRecorder();
+                        mr.setAudioSource(mrConfigs[i][0]);
+                        mr.setOutputFormat(mrConfigs[i][1]);
+                        mr.setAudioEncoder(mrConfigs[i][2]);
+                        mr.setOutputFile(outF.getAbsolutePath());
+                        mr.prepare();
+                        mr.start();
+                        synchronized (recLock) {
+                            fallbackMediaRecorder = mr;
+                            fallbackAudioFile = outF;
+                            fallbackFileName = mrFiles[i];
+                            fallbackMimeType = mrMimes[i];
+                            recUsedMediaRecorder = true;
+                        }
+                        startedMr = mr;
+                        break;
+                    } catch (Throwable mrErr) {
+                        diag.append("MR").append(i).append(":").append(mrErr.getClass().getSimpleName()).append(";");
+                        if (mr != null) {
+                            try { mr.reset(); } catch (Throwable ignored) {}
+                            try { mr.release(); } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+                recDiagMsg = diag.toString();
+                if (startedMr == null) return;
                 try {
-                    File outF = new File(getCacheDir(), "retro_voice.3gp");
-                    if (outF.exists()) outF.delete();
-                    MediaRecorder mr = new MediaRecorder();
-                    mr.setAudioSource(MediaRecorder.AudioSource.MIC);
-                    mr.setOutputFormat(MediaRecorder.OutputFormat.THREE_GPP);
-                    mr.setAudioEncoder(MediaRecorder.AudioEncoder.AMR_NB);
-                    mr.setOutputFile(outF.getAbsolutePath());
-                    mr.prepare();
-                    mr.start();
-                    synchronized (recLock) {
-                        fallbackMediaRecorder = mr;
-                        fallbackAudioFile = outF;
-                        recUsedMediaRecorder = true;
-                    }
                     while (isRecording.get()) {
-                        try { Thread.sleep(80L); } catch (Throwable ignored) {}
+                        try { Thread.sleep(60L); } catch (Throwable ignored) {}
                     }
-                } catch (Throwable mrErr) {
-                    recDiagMsg = diag.toString() + "MR:" + mrErr.getMessage();
                 } finally {
                     synchronized (recLock) {
                         if (fallbackMediaRecorder != null) {
@@ -692,8 +815,8 @@ public class MainActivity extends Activity {
                         while ((n = fis.read(buf)) > 0) bos.write(buf, 0, n);
                         fis.close();
                         audioPayload = bos.toByteArray();
-                        fileName = "voice.3gp";
-                        mimeType = "audio/3gpp";
+                        fileName = fallbackFileName;
+                        mimeType = fallbackMimeType;
                     } catch (Throwable ignored) {}
                 } else {
                     byte[] pcm;
@@ -706,7 +829,7 @@ public class MainActivity extends Activity {
                     }
                 }
 
-                if (audioPayload.length < 400) {
+                if (audioPayload.length < 180) {
                     final String tipMsg = elapsedMs < 600
                             ? "录音太短，请多说一会儿再点停止"
                             : ("录音未采集到音频数据（已录" + (elapsedMs / 1000.0f) + "秒），请检查麦克风是否被其他软件占用。" + (recDiagMsg.length() > 0 ? (" [" + recDiagMsg + "]") : ""));
@@ -714,7 +837,7 @@ public class MainActivity extends Activity {
                         @Override
                         public void run() {
                             isBusy = false;
-                            btnVoice.setText("语音");
+                            btnVoice.setText(getVoiceBtnIdleLabel());
                             Toast.makeText(MainActivity.this, elapsedMs < 600 ? "录音太短，请再说一次" : "未采到麦克风数据", Toast.LENGTH_LONG).show();
                             if (elapsedMs >= 600) addSystemTip(tipMsg);
                         }
@@ -737,7 +860,7 @@ public class MainActivity extends Activity {
                         @Override
                         public void run() {
                             isBusy = false;
-                            btnVoice.setText("语音");
+                            btnVoice.setText(getVoiceBtnIdleLabel());
                             if (text.length() > 0) {
                                 sendPrompt(text);
                             } else {
@@ -750,7 +873,7 @@ public class MainActivity extends Activity {
                         @Override
                         public void run() {
                             isBusy = false;
-                            btnVoice.setText("语音");
+                            btnVoice.setText(getVoiceBtnIdleLabel());
                             addSystemTip("语音失败：" + friendlyNetErr(e));
                         }
                     });
@@ -942,11 +1065,13 @@ public class MainActivity extends Activity {
             if (thinkingEnabled && effort.length() > 0 && !"none".equalsIgnoreCase(effort) && !lowM.contains("deepseek")) {
                 req.put("reasoning_effort", effort);
             }
+            req.put("stream", true);
         } else {
-            // OPENAI_RESPONSES
+            // OPENAI_RESPONSES（强制开启真流式输出，兼容 openminds.one 等仅支持流式的上游）
             upstreamUrl = buildOpenAiUrl(baseUrl, "/responses");
             relayPath = "/v1/responses";
             req.put("model", model);
+            req.put("stream", true);
             if (systemPrompt.length() > 0) {
                 req.put("instructions", systemPrompt);
             }
@@ -972,10 +1097,11 @@ public class MainActivity extends Activity {
         HttpURLConnection conn = openConn(endpoint);
         conn.setRequestMethod("POST");
         conn.setConnectTimeout(20000);
-        conn.setReadTimeout(120000);
+        conn.setReadTimeout(180000);
         conn.setDoOutput(true);
         if (!"GEMINI".equals(protocol)) {
             conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+            conn.setRequestProperty("Accept", "text/event-stream");
         }
         if (relay.length() > 0) {
             conn.setRequestProperty("X-Target-Url", upstreamUrl);
@@ -989,13 +1115,125 @@ public class MainActivity extends Activity {
         os.close();
 
         int code = conn.getResponseCode();
-        String body = readStream(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
+        if (code < 200 || code >= 300) {
+            String errBody = readStream(conn.getErrorStream());
+            conn.disconnect();
+            throw new Exception("HTTP " + code + ": " + errBody.substring(0, Math.min(errBody.length(), 220)));
+        }
+
+        String respType = conn.getContentType();
+        boolean isSse = respType != null && respType.toLowerCase(Locale.US).contains("text/event-stream");
+        BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
+        StringBuilder rawAll = new StringBuilder();
+        StringBuilder sseAnswer = new StringBuilder();
+        StringBuilder sseReason = new StringBuilder();
+        String sseFallbackFull = null;
+        boolean sawSseLine = isSse;
+        lastStreamUiMs = 0L;
+
+        String line;
+        while ((line = br.readLine()) != null) {
+            String trimmed = line.trim();
+            if (!sawSseLine) {
+                if (trimmed.startsWith("data:") || trimmed.startsWith("event:")) {
+                    sawSseLine = true;
+                } else {
+                    if (rawAll.length() > 0) rawAll.append('
+');
+                    rawAll.append(line);
+                    continue;
+                }
+            }
+            if (!trimmed.startsWith("data:")) continue;
+            String payload = trimmed.substring(5).trim();
+            if (payload.length() == 0 || "[DONE]".equals(payload)) continue;
+            try {
+                JSONObject ev = new JSONObject(payload);
+                String evType = ev.optString("type", "");
+                boolean updated = false;
+                if ("response.output_text.delta".equals(evType)) {
+                    String d = ev.optString("delta", "");
+                    if (d.length() > 0) {
+                        sseAnswer.append(d);
+                        updated = true;
+                    }
+                } else if ("response.reasoning_summary_text.delta".equals(evType)
+                        || "response.reasoning_text.delta".equals(evType)) {
+                    String d = ev.optString("delta", "");
+                    if (d.length() > 0) {
+                        sseReason.append(d);
+                        updated = true;
+                    }
+                } else if ("response.completed".equals(evType) || "response.done".equals(evType)) {
+                    JSONObject respObj = ev.optJSONObject("response");
+                    if (respObj != null) {
+                        sseFallbackFull = parseAiReplyText(respObj.toString(), showReasoning);
+                    }
+                } else {
+                    // 兼容 OpenAI /chat/completions SSE (choices[0].delta)
+                    JSONArray choices = ev.optJSONArray("choices");
+                    if (choices != null && choices.length() > 0) {
+                        JSONObject delta = choices.getJSONObject(0).optJSONObject("delta");
+                        if (delta != null) {
+                            String rc = delta.optString("reasoning_content", "");
+                            if (rc.length() > 0) {
+                                sseReason.append(rc);
+                                updated = true;
+                            }
+                            String dc = delta.optString("content", "");
+                            if (dc.length() > 0) {
+                                sseAnswer.append(dc);
+                                updated = true;
+                            }
+                        }
+                    }
+                }
+                if (updated) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastStreamUiMs >= 120L) {
+                        lastStreamUiMs = now;
+                        final String liveTxt = composeLiveReply(sseReason.toString(), sseAnswer.toString(), showReasoning);
+                        if (liveTxt.length() > 0) {
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    thinkingActive = false;
+                                    mainHandler.removeCallbacks(thinkTicker);
+                                    if (activeThinkingView != null) {
+                                        activeThinkingView.setText(liveTxt);
+                                        scrollToBottom();
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        br.close();
         conn.disconnect();
 
-        if (code < 200 || code >= 300) {
-            throw new Exception("HTTP " + code + ": " + body.substring(0, Math.min(body.length(), 160)));
+        if (sawSseLine) {
+            String composed = composeLiveReply(sseReason.toString(), sseAnswer.toString(), showReasoning);
+            if (composed.length() > 0) return composed;
+            if (sseFallbackFull != null && sseFallbackFull.length() > 0) return sseFallbackFull;
+            return "(空回复)";
         }
-        return parseAiReplyText(body, showReasoning);
+        return parseAiReplyText(rawAll.toString(), showReasoning);
+    }
+
+    private String composeLiveReply(String reason, String answer, boolean showReasoning) {
+        String r = reason == null ? "" : reason.trim();
+        String a = answer == null ? "" : answer;
+        if (showReasoning && r.length() > 0) {
+            if (a.length() > 0) return "【思考过程】
+" + r + "
+
+" + a;
+            return "【思考中】
+" + r;
+        }
+        return a;
     }
 
     private String parseAiReplyText(String body, boolean showReasoning) {
@@ -1319,6 +1557,19 @@ public class MainActivity extends Activity {
         final String[] selEffort = new String[] { prefs.getString("effort", DEFAULT_EFFORT) };
         final int[] selFontPct = new int[] { getFontScalePct() };
         final int[] selWeightMode = new int[] { getFontWeightMode() };
+        final int[] selRecDur = new int[] { getRecDurationSec() };
+        final int[] selRecEngine = new int[] { getRecEngineMode() };
+
+        // 0. 软件自动更新
+        addSectionHeader(box, "软件自动更新（当前 v4.0.6）");
+        Button btnCheckUpd = makeSmallBtn("检查并自动更新极简AI（通过中转免梯）", "#0F766E");
+        btnCheckUpd.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                checkSelfAutoUpdate(false);
+            }
+        });
+        box.addView(btnCheckUpd);
 
         // 1. 连接与协议
         addSectionHeader(box, "连接与 API 协议");
@@ -1506,6 +1757,66 @@ public class MainActivity extends Activity {
         final EditText edCtxTurns = addField(box, "历史上下文轮数 (1 ~ 30)", String.valueOf(prefs.getInt("context_turns", 12)), "12");
         final EditText edMaxTokens = addField(box, "单次最大输出 Tokens (512 ~ 16384)", String.valueOf(prefs.getInt("max_tokens", 4096)), "4096");
 
+        // 4.5 语音定时录音（1~10秒可选）与旧机录音引擎
+        addSectionHeader(box, "语音定时录音（1~10秒自选）与兼容引擎");
+        TextView tvRecDurLbl = new TextView(this);
+        tvRecDurLbl.setText("提前选好录音时长（也可在主界面长按「语音」快速切换）");
+        tvRecDurLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvRecDurLbl.setPadding(0, dp(4), 0, dp(2));
+        box.addView(tvRecDurLbl);
+
+        HorizontalScrollView hsvRecDur = new HorizontalScrollView(this);
+        LinearLayout recDurRow = new LinearLayout(this);
+        recDurRow.setOrientation(LinearLayout.HORIZONTAL);
+        final Button[] recDurBtns = new Button[REC_DURATION_OPTIONS.length];
+        for (int i = 0; i < REC_DURATION_OPTIONS.length; i++) {
+            final int idx = i;
+            Button b = makeSmallBtn(REC_DURATION_LABELS[i], REC_DURATION_OPTIONS[i] == selRecDur[0] ? "#0D9488" : "#334155");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    selRecDur[0] = REC_DURATION_OPTIONS[idx];
+                    for (int k = 0; k < recDurBtns.length; k++) {
+                        recDurBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#0D9488" : "#334155"));
+                    }
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) lp.leftMargin = dp(4);
+            recDurRow.addView(b, lp);
+            recDurBtns[i] = b;
+        }
+        hsvRecDur.addView(recDurRow);
+        box.addView(hsvRecDur);
+
+        TextView tvRecEngLbl = new TextView(this);
+        tvRecEngLbl.setText("麦克风录音引擎（旧机推荐默认「自动兼容」）");
+        tvRecEngLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvRecEngLbl.setPadding(0, dp(6), 0, dp(2));
+        box.addView(tvRecEngLbl);
+
+        final Button[] recEngBtns = new Button[REC_ENGINE_OPTIONS.length];
+        LinearLayout recEngRow = new LinearLayout(this);
+        recEngRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < REC_ENGINE_OPTIONS.length; i++) {
+            final int idx = i;
+            Button b = makeSmallBtn(REC_ENGINE_OPTIONS[i][1], selRecEngine[0] == i ? "#1A73E8" : "#334155");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    selRecEngine[0] = idx;
+                    for (int k = 0; k < recEngBtns.length; k++) {
+                        recEngBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#1A73E8" : "#334155"));
+                    }
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(4);
+            recEngRow.addView(b, lp);
+            recEngBtns[i] = b;
+        }
+        box.addView(recEngRow);
+
         // 5. 字体大小与字体加粗
         addSectionHeader(box, "字体大小与加粗显示");
         final TextView tvFontPreview = new TextView(this);
@@ -1621,8 +1932,13 @@ public class MainActivity extends Activity {
                         .putInt("max_tokens", maxTokVal)
                         .putInt("font_scale_pct", selFontPct[0])
                         .putInt("font_weight_mode", selWeightMode[0])
+                        .putInt("rec_duration_sec", selRecDur[0])
+                        .putInt("rec_engine_mode", selRecEngine[0])
                         .commit();
                     refreshTitle();
+                    if (!isRecording.get() && !isBusy && btnVoice != null) {
+                        btnVoice.setText(getVoiceBtnIdleLabel());
+                    }
                     refreshAllBubbleStyles();
                     Toast.makeText(MainActivity.this, "设置已保存并立即生效", Toast.LENGTH_SHORT).show();
                 }
@@ -2035,6 +2351,162 @@ public class MainActivity extends Activity {
         });
         b.setNegativeButton("返回", null);
         b.show();
+    }
+
+    private int getInstalledVersionCode() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return pi.versionCode;
+        } catch (Throwable ignored) {
+            return 106;
+        }
+    }
+
+    private void checkSelfAutoUpdate(final boolean silent) {
+        if (autoUpdateBusy) {
+            if (!silent) Toast.makeText(this, "正在检查/下载更新中...", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String relay = prefs.getString("relay_url", "").trim().replaceAll("/+$", "");
+        if (relay.length() == 0) {
+            if (!silent) {
+                Toast.makeText(this, "请先填好局域网中转地址（如 http://192.168.5.18:8787）再检查更新", Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        autoUpdateBusy = true;
+        if (!silent) Toast.makeText(this, "正在通过中转检查极简AI新版本...", Toast.LENGTH_SHORT).show();
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    HttpURLConnection conn = openConn(relay + "/retro_version.json");
+                    conn.setConnectTimeout(6000);
+                    conn.setReadTimeout(12000);
+                    int code = conn.getResponseCode();
+                    String body = readStream(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
+                    conn.disconnect();
+                    if (code < 200 || code >= 300) {
+                        throw new Exception("HTTP " + code);
+                    }
+                    JSONObject obj = new JSONObject(body);
+                    final int remoteCode = obj.optInt("retroAiVersionCode", 0);
+                    final String remoteName = obj.optString("retroAiVersionName", "新版本");
+                    final int localCode = getInstalledVersionCode();
+                    autoUpdateBusy = false;
+                    if (remoteCode > localCode) {
+                        mainHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle("发现极简AI新版本 v" + remoteName)
+                                    .setMessage("当前版本 code=" + localCode + "，最新版本 code=" + remoteCode + "。\n点击立即自动下载并拉起安装（免电脑、免SD卡）。")
+                                    .setPositiveButton("立即更新", new DialogInterface.OnClickListener() {
+                                        @Override
+                                        public void onClick(DialogInterface d, int w) {
+                                            downloadAndInstallSelfApk(relay + "/ota_apk?target=retroai", remoteName);
+                                        }
+                                    })
+                                    .setNegativeButton("稍后", null)
+                                    .show();
+                            }
+                        });
+                    } else if (!silent) {
+                        mainHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                Toast.makeText(MainActivity.this, "当前已是最新版 (code=" + localCode + ")", Toast.LENGTH_SHORT).show();
+                            }
+                        });
+                    }
+                } catch (final Throwable e) {
+                    autoUpdateBusy = false;
+                    if (!silent) {
+                        mainHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                Toast.makeText(MainActivity.this, "检查更新失败：" + friendlyNetErr(e), Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    }
+                }
+            }
+        }, "RetroAi-OtaCheck").start();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void downloadAndInstallSelfApk(final String apkUrl, final String verName) {
+        if (autoUpdateBusy) return;
+        autoUpdateBusy = true;
+        addSystemTip("正在后台下载极简AI v" + verName + " 更新包...");
+        Toast.makeText(this, "开始下载 v" + verName + "，完成后自动弹出安装", Toast.LENGTH_LONG).show();
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                FileOutputStream fos = null;
+                try {
+                    HttpURLConnection conn = openConn(apkUrl);
+                    conn.setConnectTimeout(10000);
+                    conn.setReadTimeout(60000);
+                    int code = conn.getResponseCode();
+                    if (code < 200 || code >= 300) {
+                        conn.disconnect();
+                        throw new Exception("下载失败 HTTP " + code);
+                    }
+                    String fname = "RetroAi_update.apk";
+                    deleteFile(fname);
+                    fos = openFileOutput(fname, MODE_WORLD_READABLE);
+                    InputStream is = conn.getInputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    long total = 0L;
+                    byte b0 = 0, b1 = 0;
+                    while ((n = is.read(buf)) > 0) {
+                        if (total == 0 && n >= 2) {
+                            b0 = buf[0];
+                            b1 = buf[1];
+                        }
+                        fos.write(buf, 0, n);
+                        total += n;
+                    }
+                    fos.flush();
+                    fos.close();
+                    fos = null;
+                    is.close();
+                    conn.disconnect();
+
+                    if (total < 30000L || b0 != 'P' || b1 != 'K') {
+                        throw new Exception("下载文件不完整(" + total + "字节)");
+                    }
+                    final File apkFile = getFileStreamPath(fname);
+                    autoUpdateBusy = false;
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            addSystemTip("极简AI v" + verName + " 下载完成，正在拉起系统安装界面...");
+                            Intent intent = new Intent(Intent.ACTION_VIEW);
+                            intent.setDataAndType(Uri.fromFile(apkFile), "application/vnd.android.package-archive");
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(intent);
+                        }
+                    });
+                } catch (final Throwable e) {
+                    if (fos != null) {
+                        try { fos.close(); } catch (Throwable ignored) {}
+                    }
+                    autoUpdateBusy = false;
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            addSystemTip("自动更新失败：" + friendlyNetErr(e));
+                            Toast.makeText(MainActivity.this, "自动更新失败：" + friendlyNetErr(e), Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
+            }
+        }, "RetroAi-OtaDl").start();
     }
 
     @Override
