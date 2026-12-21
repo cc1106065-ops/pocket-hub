@@ -37,7 +37,7 @@ public final class RemoteControlView extends LinearLayout {
     }
 
     private static final String PREFS_NAME = "retro_remote_prefs";
-    private static final String APP_VER_NAME = "v3.2.25";
+    private static final String APP_VER_NAME = "v3.2.26";
 
     private static final String[] VIBE_NAMES = { "关闭", "轻柔", "中等", "强烈", "超强" };
     private static final long[] VIBE_MS = { 0L, 18L, 36L, 65L, 100L };
@@ -1524,6 +1524,7 @@ public final class RemoteControlView extends LinearLayout {
             if (leftTouchpadMode) {
                 try {
                     if (action == MotionEvent.ACTION_DOWN) {
+                        if (x < 4f || x > getWidth() - 4f) return true; // 边缘防误触
                         downX = x;
                         downY = y;
                         padSwiped = false;
@@ -1531,7 +1532,7 @@ public final class RemoteControlView extends LinearLayout {
                     } else if (action == MotionEvent.ACTION_MOVE) {
                         if (!padSwiped) {
                             float dy = y - downY;
-                            if (Math.abs(dy) >= 28f) {
+                            if (Math.abs(dy) >= 38f) {
                                 padSwiped = true;
                                 handler.removeCallbacks(padSingleTapRun);
                                 padLastTapUpMs = 0L;
@@ -1953,7 +1954,8 @@ public final class RemoteControlView extends LinearLayout {
 
         // Pure integer 12-bar waveform (immune to Android 2.3.5 Dalvik JIT float+setColor SIGSEGV)
         private static final int WAVE_BARS = 12;
-        private final int[] waveEnvPct = { 66, 74, 82, 90, 96, 100, 100, 96, 90, 82, 74, 66 };
+        private final int[] waveEnvPct = { 82, 88, 94, 98, 100, 100, 100, 100, 98, 94, 88, 82 };
+        private long lastVoiceToggleMs = 0L;
         private final int[] waveIntHist = new int[WAVE_BARS];
 
         private boolean draggingResize = false;
@@ -2032,6 +2034,7 @@ public final class RemoteControlView extends LinearLayout {
                 this.appLabel = "语音收音";
             }
             if (!active) {
+                this.voiceDictating = false;
                 this.audioLevel = 0;
                 for (int i = 0; i < WAVE_BARS; i++) waveIntHist[i] = 0;
             }
@@ -2044,14 +2047,24 @@ public final class RemoteControlView extends LinearLayout {
                 micStreamLive = true;
             }
             if (!micStreamLive) return;
-            this.audioLevel = (this.audioLevel + clamped * 4) / 5;
-            if (!voiceDictating && !micStreamLive) return;
-            for (int i = 0; i < WAVE_BARS - 1; i++) {
-                waveIntHist[i] = (waveIntHist[i + 1] * 86) / 100;
+            if (clamped >= this.audioLevel) {
+                this.audioLevel = clamped;
+            } else {
+                this.audioLevel = (this.audioLevel * 52 + clamped * 48) / 100;
             }
-            int base = this.audioLevel < 6 ? 6 : this.audioLevel;
+            if (!voiceDictating) return;
+            for (int i = 0; i < WAVE_BARS - 1; i++) {
+                waveIntHist[i] = (waveIntHist[i + 1] * 84) / 100;
+            }
+            int base = this.audioLevel < 4 ? 4 : this.audioLevel;
             waveIntHist[WAVE_BARS - 1] = base;
-            invalidate();
+            int w = getWidth();
+            int h = getHeight();
+            if (w > 20 && h > 20) {
+                invalidate(8, h / 3, w - 8, h);
+            } else {
+                invalidate();
+            }
         }
 
         private void drawMicIcon(Canvas canvas, float cx, float cy, float scale, boolean active) {
@@ -2162,7 +2175,7 @@ public final class RemoteControlView extends LinearLayout {
             int waveLeft = 12;
             int waveRight = (int) (stopLeft - 8f);
             int waveBottom = h - 9;
-            int waveMaxH = Math.max(26, Math.min(54, (h * 52) / 100));
+            int waveMaxH = Math.max(30, Math.min(62, (h * 64) / 100));
             int waveTop = waveBottom - waveMaxH;
             int waveCenterY = waveBottom - (waveMaxH >> 1);
             int availW = waveRight - waveLeft;
@@ -2203,7 +2216,12 @@ public final class RemoteControlView extends LinearLayout {
                     startedOnThisDown = false;
                     return true;
                 }
-                voiceDownMs = SystemClock.uptimeMillis();
+                long nowUp = SystemClock.uptimeMillis();
+                if (nowUp - lastVoiceToggleMs < 450L) {
+                    return true; // 450ms 防鬼触/防连点抖动
+                }
+                lastVoiceToggleMs = nowUp;
+                voiceDownMs = nowUp;
                 // Pure F6 tap-twice toggle: 1st tap sends F6 (start), 2nd tap sends F6 (stop)
                 if (!voiceDictating) {
                     voiceDictating = true;

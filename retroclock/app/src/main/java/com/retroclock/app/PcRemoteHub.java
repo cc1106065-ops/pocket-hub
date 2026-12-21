@@ -926,7 +926,7 @@ public final class PcRemoteHub {
                     public void run() { startMl.onMicStreamState(true, "实时收音", ""); }
                 });
             }
-            int chunkSamples = (sampleRate == 16000) ? 640 : 320; // 40ms low-latency frame
+            int chunkSamples = (sampleRate == 16000) ? 320 : 160; // 20ms ultra-fast frame for 30fps waveform
             short[] sBuf = new short[chunkSamples];
             byte[] bBuf = new byte[chunkSamples * 2];
             long lastLevelPost = 0L;
@@ -935,6 +935,7 @@ public final class PcRemoteHub {
                 int read = ar.read(sBuf, 0, sBuf.length);
                 if (read <= 0) continue;
                 long sumSq = 0L;
+                int peakAbs = 0;
                 int gainQ8 = Math.round(micGain * 256f);
                 if (gainQ8 < 64) gainQ8 = 64;
                 for (int i = 0; i < read; i++) {
@@ -945,16 +946,19 @@ public final class PcRemoteHub {
                     else if (v < -32768) v = -32768;
                     bBuf[i * 2] = (byte) (v & 0xFF);
                     bBuf[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
+                    int av = v < 0 ? -v : v;
+                    if (av > peakAbs) peakAbs = av;
                     sumSq += (long) v * (long) v;
                 }
                 out.write(bBuf, 0, read * 2);
 
                 long now = System.currentTimeMillis();
-                if (now - lastLevelPost >= 110L) {
+                if (now - lastLevelPost >= 33L) {
                     lastLevelPost = now;
                     long meanSq = sumSq / Math.max(1, read);
                     int rmsInt = (int) Math.sqrt((double) meanSq);
-                    int lvl = (rmsInt <= 25) ? 0 : (int) (Math.sqrt((double) rmsInt) * 3.8);
+                    int energy = (rmsInt * 6 + peakAbs * 4) / 10;
+                    int lvl = (energy <= 80) ? 0 : (int) (Math.sqrt((double) (energy - 80)) * 2.4);
                     if (lvl > 100) lvl = 100;
                     if (lvl < 0) lvl = 0;
                     latestMicLevel = lvl;
