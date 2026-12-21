@@ -94,9 +94,9 @@ jobs:
           UPD_R_NAME=$(grep -oE 'android:versionName="[^"]+"' retroupdater/app/src/main/AndroidManifest.xml | sed -E 's/.*"([^"]+)".*/\1/' | head -n 1 || echo 1.1.2)
           cat > retro_version.json << EOF
           {
-            "versionCode": 101,
-            "versionName": "极速下载器(支持极简AI)",
-            "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RetroUpdater-Android2.3.apk",
+            "versionCode": ${VER_CODE},
+            "versionName": "${VER_NAME}",
+            "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RetroClock-Android2.3.apk",
             "retroUpdaterVersionCode": ${UPD_R_CODE},
             "retroUpdaterVersionName": "${UPD_R_NAME}",
             "retroUpdaterApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RetroUpdater-Android2.3.apk",
@@ -179,20 +179,7 @@ jobs:
             -I "$PLATFORM_JAR"
 
           mkdir -p retroai/build/gen/com/pockethub/retroai
-          python3 - << 'PYEOF'
-import os, json
-ai_k = os.environ.get("RETRO_AI_KEY", "").strip()
-vo_k = os.environ.get("RETRO_VOICE_KEY", "").strip()
-code = (
-    "package com.pockethub.retroai;\n"
-    "final class BuildSecrets {\n"
-    f"    static final String DEFAULT_AI_KEY = {json.dumps(ai_k)};\n"
-    f"    static final String DEFAULT_VOICE_KEY = {json.dumps(vo_k)};\n"
-    "}\n"
-)
-with open("retroai/build/gen/com/pockethub/retroai/BuildSecrets.java", "w", encoding="utf-8") as f:
-    f.write(code)
-PYEOF
+          python3 -c 'import os, json; ai=os.environ.get("RETRO_AI_KEY","").strip(); vo=os.environ.get("RETRO_VOICE_KEY","").strip(); open("retroai/build/gen/com/pockethub/retroai/BuildSecrets.java","w",encoding="utf-8").write("package com.pockethub.retroai;\nfinal class BuildSecrets {\n    static final String DEFAULT_AI_KEY = "+json.dumps(ai)+";\n    static final String DEFAULT_VOICE_KEY = "+json.dumps(vo)+";\n}\n")'
           find retroai/app/src/main/java retroai/build/gen -name "*.java" > retroai/build/sources.txt
           javac --release 8 -encoding UTF-8 \
             -classpath "$PLATFORM_JAR" \
