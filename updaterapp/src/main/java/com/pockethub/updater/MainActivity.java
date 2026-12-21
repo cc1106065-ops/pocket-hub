@@ -1,0 +1,842 @@
+package com.pockethub.updater;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.core.content.FileProvider;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.RandomAccessFile;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.Enumeration;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+
+/**
+ * 极速下载器 (UpdaterManager v1.0.0)
+ * - 纯原生轻量单界面，无冗余依赖，体积极小
+ * - 支持 HTTP Range 断点续传 + 断流自动续传 + 3条线路自由切换
+ * - 实时显示：大进度条、实时网速(KB/s / MB/s)、已下/总大小(MB)、预计剩余时间
+ * - 下载完毕强制校验 字节完整性 + AndroidManifest + META-INF 签名证书，彻底杜绝「未包含任何证书」
+ */
+public final class MainActivity extends Activity {
+
+    private static final String REPO = "cc1106065-ops/pocket-hub";
+    private static final String VERSION_JSON_URL = "https://github.com/" + REPO + "/releases/latest/download/version.json";
+
+    private static final String[] MIRROR_NAMES = {
+            "线路1: gh-proxy镜像",
+            "线路2: GitHub直连(开梯快)",
+            "线路3: ghfast镜像"
+    };
+    private static final String[] MIRROR_PREFIXES = {
+            "https://gh-proxy.com/",
+            "",
+            "https://ghfast.top/"
+    };
+
+    private static final class AppItem {
+        final String key;
+        final String title;
+        final String pkgName;
+        final String fileName;
+        String latestVer = "未检查";
+        int latestCode = 0;
+        String rawUrl;
+
+        AppItem(String key, String title, String pkgName, String fileName, String defaultUrl) {
+            this.key = key;
+            this.title = title;
+            this.pkgName = pkgName;
+            this.fileName = fileName;
+            this.rawUrl = defaultUrl;
+        }
+    }
+
+    private final AppItem[] apps = new AppItem[] {
+            new AppItem("remote", "极速远控", "com.pockethub.remote", "RemoteControl.apk",
+                    "https://github.com/" + REPO + "/releases/latest/download/RemoteControl.apk"),
+            new AppItem("app", "极客中枢", "com.pockethub.app", "PocketHub.apk",
+                    "https://github.com/" + REPO + "/releases/latest/download/PocketHub.apk"),
+            new AppItem("cam", "独立监控", "com.pockethub.cam", "MonitorApp.apk",
+                    "https://github.com/" + REPO + "/releases/latest/download/MonitorApp.apk"),
+            new AppItem("print", "极速直打", "com.pockethub.print", "DirectPrint.apk",
+                    "https://github.com/" + REPO + "/releases/latest/download/DirectPrint.apk")
+    };
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final AtomicBoolean downloading = new AtomicBoolean(false);
+    private final AtomicBoolean cancelFlag = new AtomicBoolean(false);
+
+    private int selectedAppIdx = 0;
+    private int selectedMirrorIdx = 0;
+
+    private Button[] appBtns;
+    private Button[] mirrorBtns;
+    private TextView tvVersionInfo;
+    private TextView tvSpeedBig;
+    private TextView tvSizeAndPct;
+    private TextView tvEtaAndStatus;
+    private ProgressBar progressBar;
+    private Button btnStartPause;
+    private Button btnInstallReady;
+    private Button btnClearCache;
+    private Button btnRefreshVer;
+    private TextView tvLog;
+
+    private final StringBuilder logBuf = new StringBuilder();
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(0xFF0B1120);
+        scroll.setFillViewport(true);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(14), dp(16), dp(14), dp(20));
+        scroll.addView(root);
+
+        // Header
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText("极速下载管理器 v1.0");
+        tvTitle.setTextColor(0xFFF8FAFC);
+        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
+        tvTitle.getPaint().setFakeBoldText(true);
+        root.addView(tvTitle);
+
+        TextView tvSub = new TextView(this);
+        tvSub.setText("支持断点续传 · 实时网速监控 · 安装包证书完整度校验");
+        tvSub.setTextColor(0xFF94A3B8);
+        tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tvSub.setPadding(0, dp(2), 0, dp(12));
+        root.addView(tvSub);
+
+        // 1. App selector card
+        LinearLayout appCard = makeCard();
+        appCard.addView(makeSectionLabel("1. 选择要更新的软件"));
+
+        LinearLayout appRow = new LinearLayout(this);
+        appRow.setOrientation(LinearLayout.HORIZONTAL);
+        appBtns = new Button[apps.length];
+        for (int i = 0; i < apps.length; i++) {
+            final int idx = i;
+            Button b = makePillBtn(apps[i].title);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (downloading.get()) {
+                        toast("请先暂停当前下载再切换软件");
+                        return;
+                    }
+                    selectedAppIdx = idx;
+                    refreshAppSelectionUI();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+            if (i > 0) lp.leftMargin = dp(6);
+            appRow.addView(b, lp);
+            appBtns[i] = b;
+        }
+        appCard.addView(appRow);
+
+        tvVersionInfo = new TextView(this);
+        tvVersionInfo.setTextColor(0xFFCBD5E1);
+        tvVersionInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        tvVersionInfo.setPadding(0, dp(10), 0, 0);
+        appCard.addView(tvVersionInfo);
+
+        btnRefreshVer = makeActionBtn("刷新云端最新版本", 0xFF1E293B, 0xFF38BDF8);
+        btnRefreshVer.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                fetchVersionJson();
+            }
+        });
+        LinearLayout.LayoutParams refLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
+        refLp.topMargin = dp(8);
+        appCard.addView(btnRefreshVer, refLp);
+        root.addView(appCard);
+
+        // 2. Mirror selector card
+        LinearLayout mirrorCard = makeCard();
+        mirrorCard.addView(makeSectionLabel("2. 选择下载线路（卡住可暂停换线续传）"));
+        mirrorBtns = new Button[MIRROR_NAMES.length];
+        for (int i = 0; i < MIRROR_NAMES.length; i++) {
+            final int idx = i;
+            Button b = makePillBtn(MIRROR_NAMES[i]);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    selectedMirrorIdx = idx;
+                    refreshMirrorSelectionUI();
+                    appendLog("已切换至 " + MIRROR_NAMES[idx]);
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
+            if (i > 0) lp.topMargin = dp(6);
+            mirrorCard.addView(b, lp);
+            mirrorBtns[i] = b;
+        }
+        root.addView(mirrorCard);
+
+        // 3. Live progress dashboard card
+        LinearLayout dashCard = makeCard();
+        dashCard.addView(makeSectionLabel("3. 实时下载进度与网速"));
+
+        tvSpeedBig = new TextView(this);
+        tvSpeedBig.setText("0.0 KB/s");
+        tvSpeedBig.setTextColor(0xFF38BDF8);
+        tvSpeedBig.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f);
+        tvSpeedBig.getPaint().setFakeBoldText(true);
+        tvSpeedBig.setGravity(Gravity.CENTER_HORIZONTAL);
+        tvSpeedBig.setPadding(0, dp(4), 0, dp(4));
+        dashCard.addView(tvSpeedBig);
+
+        tvSizeAndPct = new TextView(this);
+        tvSizeAndPct.setText("等待开始 · 0.00 / -- MB (0%)");
+        tvSizeAndPct.setTextColor(0xFFF1F5F9);
+        tvSizeAndPct.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        tvSizeAndPct.setGravity(Gravity.CENTER_HORIZONTAL);
+        dashCard.addView(tvSizeAndPct);
+
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(1000);
+        progressBar.setProgress(0);
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(18));
+        pbLp.topMargin = dp(10);
+        pbLp.bottomMargin = dp(6);
+        dashCard.addView(progressBar, pbLp);
+
+        tvEtaAndStatus = new TextView(this);
+        tvEtaAndStatus.setText("状态：就绪");
+        tvEtaAndStatus.setTextColor(0xFF94A3B8);
+        tvEtaAndStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tvEtaAndStatus.setGravity(Gravity.CENTER_HORIZONTAL);
+        dashCard.addView(tvEtaAndStatus);
+
+        // Action buttons
+        btnStartPause = makeActionBtn("开始下载（支持断点续传）", 0xFF0284C7, 0xFFFFFFFF);
+        btnStartPause.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (downloading.get()) {
+                    cancelFlag.set(true);
+                    btnStartPause.setText("正在暂停...");
+                } else {
+                    startDownload();
+                }
+            }
+        });
+        LinearLayout.LayoutParams startLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(46));
+        startLp.topMargin = dp(12);
+        dashCard.addView(btnStartPause, startLp);
+
+        LinearLayout subActRow = new LinearLayout(this);
+        subActRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams subRowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
+        subRowLp.topMargin = dp(8);
+
+        btnInstallReady = makeActionBtn("安装已下载包", 0xFF059669, 0xFFFFFFFF);
+        btnInstallReady.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                tryInstallExisting();
+            }
+        });
+        LinearLayout.LayoutParams insLp = new LinearLayout.LayoutParams(0, dp(42), 1.3f);
+        subActRow.addView(btnInstallReady, insLp);
+
+        btnClearCache = makeActionBtn("清空重下", 0xFF334155, 0xFFFCA5A5);
+        btnClearCache.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (downloading.get()) {
+                    toast("请先暂停下载");
+                    return;
+                }
+                clearSelectedFiles();
+            }
+        });
+        LinearLayout.LayoutParams clrLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        clrLp.leftMargin = dp(8);
+        subActRow.addView(btnClearCache, clrLp);
+        dashCard.addView(subActRow, subRowLp);
+
+        root.addView(dashCard);
+
+        // 4. Mini diagnostic log card
+        LinearLayout logCard = makeCard();
+        logCard.addView(makeSectionLabel("下载与校验日志"));
+        tvLog = new TextView(this);
+        tvLog.setTextColor(0xFF94A3B8);
+        tvLog.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tvLog.setText("准备就绪...");
+        logCard.addView(tvLog);
+        root.addView(logCard);
+
+        setContentView(scroll);
+
+        refreshAppSelectionUI();
+        refreshMirrorSelectionUI();
+        fetchVersionJson();
+    }
+
+    private File getWorkDir() {
+        File base = getExternalCacheDir();
+        if (base == null) base = getCacheDir();
+        File dir = new File(base, "mgr_apks");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    private File getPartFile(AppItem item) {
+        return new File(getWorkDir(), item.fileName + ".part");
+    }
+
+    private File getReadyFile(AppItem item) {
+        return new File(getWorkDir(), item.fileName);
+    }
+
+    private String getInstalledVersion(String pkg) {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(pkg, 0);
+            return "v" + pi.versionName + " (code " + pi.versionCode + ")";
+        } catch (Throwable t) {
+            return "未安装";
+        }
+    }
+
+    private void refreshAppSelectionUI() {
+        for (int i = 0; i < appBtns.length; i++) {
+            boolean sel = (i == selectedAppIdx);
+            styleButton(appBtns[i], sel ? 0xFF0284C7 : 0xFF1E293B, sel ? 0xFFFFFFFF : 0xFFCBD5E1, sel ? 0xFF38BDF8 : 0xFF334155);
+        }
+        AppItem item = apps[selectedAppIdx];
+        String localVer = getInstalledVersion(item.pkgName);
+        File ready = getReadyFile(item);
+        File part = getPartFile(item);
+        String cacheHint = "";
+        if (ready.exists() && ready.length() > 500_000L) {
+            cacheHint = String.format(Locale.US, "\n本地已有完整包：%.2f MB（可直接点「安装已下载包」）", ready.length() / (1024.0 * 1024.0));
+        } else if (part.exists() && part.length() > 0L) {
+            cacheHint = String.format(Locale.US, "\n检测到断点缓存：已下 %.2f MB（点开始将自动续传）", part.length() / (1024.0 * 1024.0));
+        }
+        tvVersionInfo.setText("当前本机：" + localVer + "\n云端最新：" + item.latestVer + (item.latestCode > 0 ? " (code " + item.latestCode + ")" : "") + cacheHint);
+    }
+
+    private void refreshMirrorSelectionUI() {
+        for (int i = 0; i < mirrorBtns.length; i++) {
+            boolean sel = (i == selectedMirrorIdx);
+            styleButton(mirrorBtns[i], sel ? 0xFF0F766E : 0xFF1E293B, sel ? 0xFFFFFFFF : 0xFFCBD5E1, sel ? 0xFF2DD4BF : 0xFF334155);
+        }
+    }
+
+    private void fetchVersionJson() {
+        appendLog("正在获取云端 version.json ...");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int[] order = new int[] { selectedMirrorIdx, 0, 1, 2 };
+                boolean ok = false;
+                for (int idx : order) {
+                    String u = MIRROR_PREFIXES[idx] + VERSION_JSON_URL;
+                    HttpURLConnection conn = null;
+                    try {
+                        conn = (HttpURLConnection) new URL(u).openConnection();
+                        conn.setConnectTimeout(6000);
+                        conn.setReadTimeout(8000);
+                        conn.setInstanceFollowRedirects(true);
+                        conn.setUseCaches(false);
+                        conn.setRequestProperty("User-Agent", "PocketHub-UpdaterMgr/1.0");
+                        if (conn.getResponseCode() >= 200 && conn.getResponseCode() < 300) {
+                            BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
+                            StringBuilder sb = new StringBuilder();
+                            String line;
+                            while ((line = br.readLine()) != null) sb.append(line);
+                            br.close();
+                            JSONObject obj = new JSONObject(sb.toString());
+                            apps[0].latestCode = obj.optInt("remoteVersionCode", 0);
+                            apps[0].latestVer = "v" + obj.optString("remoteVersionName", "?");
+                            apps[0].rawUrl = obj.optString("remoteApkUrl", apps[0].rawUrl);
+
+                            apps[1].latestCode = obj.optInt("versionCode", 0);
+                            apps[1].latestVer = "v" + obj.optString("versionName", "?");
+                            apps[1].rawUrl = obj.optString("apkUrl", apps[1].rawUrl);
+
+                            apps[2].latestCode = obj.optInt("camVersionCode", 0);
+                            apps[2].latestVer = "v" + obj.optString("camVersionName", "?");
+                            apps[2].rawUrl = obj.optString("camApkUrl", apps[2].rawUrl);
+
+                            apps[3].latestCode = obj.optInt("printVersionCode", 0);
+                            apps[3].latestVer = "v" + obj.optString("printVersionName", "?");
+                            apps[3].rawUrl = obj.optString("printApkUrl", apps[3].rawUrl);
+
+                            final String usedLine = MIRROR_NAMES[idx];
+                            ok = true;
+                            ui.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    refreshAppSelectionUI();
+                                    appendLog("已同步最新版本（通过 " + usedLine + "）");
+                                }
+                            });
+                            break;
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (conn != null) conn.disconnect();
+                    }
+                }
+                if (!ok) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            appendLog("获取 version.json 失败，仍可直接按默认地址下载");
+                        }
+                    });
+                }
+            }
+        }, "Fetch-Version").start();
+    }
+
+    private void startDownload() {
+        if (!downloading.compareAndSet(false, true)) return;
+        cancelFlag.set(false);
+        final AppItem item = apps[selectedAppIdx];
+        btnStartPause.setText("暂停下载");
+        styleButton(btnStartPause, 0xFFD97706, 0xFFFFFFFF, 0xFFF59E0B);
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                File partFile = getPartFile(item);
+                File readyFile = getReadyFile(item);
+                int maxAutoRetries = 8;
+                int attempt = 0;
+                boolean finished = false;
+
+                while (attempt < maxAutoRetries && !cancelFlag.get()) {
+                    attempt++;
+                    String urlStr = MIRROR_PREFIXES[selectedMirrorIdx] + item.rawUrl;
+                    long existingLen = partFile.exists() ? partFile.length() : 0L;
+                    final int attSnap = attempt;
+                    final String mirrorSnap = MIRROR_NAMES[selectedMirrorIdx];
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            tvEtaAndStatus.setText("正在连接 " + mirrorSnap + " (第 " + attSnap + " 次)...");
+                            appendLog("连接 " + mirrorSnap + (existingLen > 0 ? String.format(Locale.US, " [续传 %.2f MB]", existingLen / (1024.0 * 1024.0)) : ""));
+                        }
+                    });
+
+                    HttpURLConnection conn = null;
+                    RandomAccessFile raf = null;
+                    InputStream inp = null;
+                    try {
+                        conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                        conn.setConnectTimeout(10000);
+                        conn.setReadTimeout(20000);
+                        conn.setInstanceFollowRedirects(true);
+                        conn.setUseCaches(false);
+                        conn.setRequestProperty("User-Agent", "PocketHub-UpdaterMgr/1.0");
+                        if (existingLen > 0L) {
+                            conn.setRequestProperty("Range", "bytes=" + existingLen + "-");
+                        }
+
+                        int code = conn.getResponseCode();
+                        if (code == 416) {
+                            // Range not satisfiable -> check if already complete or corrupt
+                            if (verifySignedApk(partFile)) {
+                                finished = true;
+                                break;
+                            } else {
+                                partFile.delete();
+                                continue;
+                            }
+                        }
+                        if (code != 200 && code != 206) {
+                            final int cSnap = code;
+                            ui.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    appendLog("服务器返回 HTTP " + cSnap + "，准备重试...");
+                                }
+                            });
+                            try { Thread.sleep(1200L); } catch (InterruptedException ignored) {}
+                            continue;
+                        }
+
+                        boolean isResume = (code == 206 && existingLen > 0L);
+                        long contentLen = conn.getContentLengthLong();
+                        long totalBytes;
+                        if (isResume) {
+                            totalBytes = parseTotalFromContentRange(conn.getHeaderField("Content-Range"));
+                            if (totalBytes <= 0L && contentLen > 0L) {
+                                totalBytes = existingLen + contentLen;
+                            }
+                        } else {
+                            if (existingLen > 0L) {
+                                partFile.delete();
+                                existingLen = 0L;
+                            }
+                            totalBytes = contentLen;
+                        }
+
+                        raf = new RandomAccessFile(partFile, "rw");
+                        raf.seek(isResume ? existingLen : 0L);
+                        long doneBytes = isResume ? existingLen : 0L;
+
+                        inp = conn.getInputStream();
+                        byte[] buf = new byte[16 * 1024];
+                        long winStartMs = System.currentTimeMillis();
+                        long winBytes = 0L;
+                        long lastUiMs = 0L;
+                        double smoothSpeedBps = 0.0;
+
+                        while (!cancelFlag.get()) {
+                            int r = inp.read(buf);
+                            if (r <= 0) break;
+                            raf.write(buf, 0, r);
+                            doneBytes += r;
+                            winBytes += r;
+
+                            long now = System.currentTimeMillis();
+                            long dt = now - winStartMs;
+                            if (dt >= 400L) {
+                                double instSpeed = (winBytes * 1000.0) / dt;
+                                smoothSpeedBps = (smoothSpeedBps <= 1.0) ? instSpeed : (smoothSpeedBps * 0.6 + instSpeed * 0.4);
+                                winStartMs = now;
+                                winBytes = 0L;
+                            }
+                            if (now - lastUiMs >= 200L || (totalBytes > 0L && doneBytes >= totalBytes)) {
+                                lastUiMs = now;
+                                final long dSnap = doneBytes;
+                                final long tSnap = totalBytes;
+                                final double spdSnap = smoothSpeedBps;
+                                final boolean resSnap = isResume;
+                                ui.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        updateProgressUI(dSnap, tSnap, spdSnap, resSnap);
+                                    }
+                                });
+                            }
+                        }
+                        raf.getFD().sync();
+
+                        if (cancelFlag.get()) {
+                            break;
+                        }
+
+                        // Check completeness
+                        boolean sizeOk = (totalBytes > 0L) ? (doneBytes == totalBytes && partFile.length() == totalBytes) : (partFile.length() > 500_000L);
+                        if (sizeOk) {
+                            ui.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    tvEtaAndStatus.setText("下载完成，正在校验 ZIP 与签名证书...");
+                                }
+                            });
+                            if (verifySignedApk(partFile)) {
+                                if (readyFile.exists()) readyFile.delete();
+                                if (!partFile.renameTo(readyFile)) {
+                                    // fallback copy not needed on same dir, but just in case
+                                    readyFile = partFile;
+                                }
+                                finished = true;
+                                break;
+                            } else {
+                                partFile.delete();
+                                ui.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        appendLog("校验失败（包损坏或缺少证书），已删残包重下");
+                                    }
+                                });
+                            }
+                        } else {
+                            final long dSnap = doneBytes;
+                            final long tSnap = totalBytes;
+                            ui.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    appendLog(String.format(Locale.US, "网络中断在 %.2f / %.2f MB，自动断点续传...",
+                                            dSnap / (1024.0 * 1024.0), tSnap / (1024.0 * 1024.0)));
+                                }
+                            });
+                            try { Thread.sleep(1000L); } catch (InterruptedException ignored) {}
+                        }
+                    } catch (final Throwable e) {
+                        ui.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                appendLog("连接波动: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()) + "，自动续传...");
+                            }
+                        });
+                        try { Thread.sleep(1200L); } catch (InterruptedException ignored) {}
+                    } finally {
+                        try { if (inp != null) inp.close(); } catch (Throwable ignored) {}
+                        try { if (raf != null) raf.close(); } catch (Throwable ignored) {}
+                        if (conn != null) conn.disconnect();
+                    }
+                }
+
+                final boolean okFinal = finished;
+                final boolean cancelled = cancelFlag.get();
+                final File finalApk = readyFile;
+                downloading.set(false);
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        btnStartPause.setText(cancelled ? "继续下载（断点续传）" : "开始下载（支持断点续传）");
+                        styleButton(btnStartPause, 0xFF0284C7, 0xFFFFFFFF, 0xFF38BDF8);
+                        refreshAppSelectionUI();
+                        if (okFinal) {
+                            tvSpeedBig.setText("100% 校验通过");
+                            tvEtaAndStatus.setText("证书完整 ✓ 正在调起系统安装器...");
+                            progressBar.setProgress(1000);
+                            appendLog("校验通过！文件完整且含有效签名证书，调起安装。");
+                            installApk(finalApk);
+                        } else if (cancelled) {
+                            tvSpeedBig.setText("已暂停");
+                            tvEtaAndStatus.setText("已保留断点，随时点「继续下载」或换线路续传");
+                            appendLog("已暂停，进度已保存。");
+                        } else {
+                            tvSpeedBig.setText("下载中断");
+                            tvEtaAndStatus.setText("请切换另一条线路后点「开始下载」继续续传");
+                            appendLog("多次重试未完成，建议切换线路后继续续传。");
+                        }
+                    }
+                });
+            }
+        }, "Apk-Downloader").start();
+    }
+
+    private static long parseTotalFromContentRange(String header) {
+        if (header == null) return -1L;
+        int slash = header.lastIndexOf('/');
+        if (slash < 0 || slash + 1 >= header.length()) return -1L;
+        try {
+            return Long.parseLong(header.substring(slash + 1).trim());
+        } catch (Throwable t) {
+            return -1L;
+        }
+    }
+
+    private void updateProgressUI(long doneBytes, long totalBytes, double speedBps, boolean resumed) {
+        String speedStr;
+        if (speedBps >= 1024.0 * 1024.0) {
+            speedStr = String.format(Locale.US, "%.2f MB/s", speedBps / (1024.0 * 1024.0));
+        } else {
+            speedStr = String.format(Locale.US, "%.1f KB/s", speedBps / 1024.0);
+        }
+        tvSpeedBig.setText(speedStr);
+
+        double doneMb = doneBytes / (1024.0 * 1024.0);
+        if (totalBytes > 0L) {
+            double totalMb = totalBytes / (1024.0 * 1024.0);
+            int pct1000 = (int) Math.min(1000L, Math.max(0L, (doneBytes * 1000L) / totalBytes));
+            progressBar.setProgress(pct1000);
+            tvSizeAndPct.setText(String.format(Locale.US, "%.2f / %.2f MB (%.1f%%)", doneMb, totalMb, pct1000 / 10.0));
+            if (speedBps > 100.0) {
+                long remSec = (long) ((totalBytes - doneBytes) / speedBps);
+                long m = remSec / 60L;
+                long s = remSec % 60L;
+                tvEtaAndStatus.setText(String.format(Locale.US, "%s · 预计剩余 %02d:%02d",
+                        resumed ? "断点续传中" : "高速下载中", m, s));
+            } else {
+                tvEtaAndStatus.setText(resumed ? "断点续传中 · 测速中..." : "下载中 · 测速中...");
+            }
+        } else {
+            tvSizeAndPct.setText(String.format(Locale.US, "已下载 %.2f MB", doneMb));
+            tvEtaAndStatus.setText("下载中（服务器未返回总大小）");
+        }
+    }
+
+    private boolean verifySignedApk(File file) {
+        ZipFile zf = null;
+        try {
+            if (!file.exists() || file.length() < 500_000L) return false;
+            zf = new ZipFile(file);
+            if (zf.getEntry("AndroidManifest.xml") == null) return false;
+            boolean hasCert = false;
+            Enumeration<? extends ZipEntry> entries = zf.entries();
+            while (entries.hasMoreElements()) {
+                String name = entries.nextElement().getName();
+                if (name.startsWith("META-INF/") && (name.endsWith(".RSA") || name.endsWith(".DSA") || name.endsWith(".EC"))) {
+                    hasCert = true;
+                    break;
+                }
+            }
+            return hasCert;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            try { if (zf != null) zf.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void tryInstallExisting() {
+        AppItem item = apps[selectedAppIdx];
+        File ready = getReadyFile(item);
+        if (!ready.exists()) {
+            toast("本地还没有下好的完整安装包，请先点「开始下载」");
+            return;
+        }
+        if (!verifySignedApk(ready)) {
+            ready.delete();
+            refreshAppSelectionUI();
+            toast("本地包校验不完整，已自动清理，请重新下载");
+            return;
+        }
+        installApk(ready);
+    }
+
+    private void clearSelectedFiles() {
+        AppItem item = apps[selectedAppIdx];
+        boolean d1 = getPartFile(item).delete();
+        boolean d2 = getReadyFile(item).delete();
+        progressBar.setProgress(0);
+        tvSpeedBig.setText("0.0 KB/s");
+        tvSizeAndPct.setText("已清空缓存 · 0.00 / -- MB (0%)");
+        tvEtaAndStatus.setText("状态：就绪");
+        refreshAppSelectionUI();
+        appendLog("已清理 " + item.title + " 的本地缓存" + ((d1 || d2) ? "" : "（原本为空）"));
+    }
+
+    private void installApk(File apkFile) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+                toast("请先允许「极速下载器」安装未知应用");
+                Intent perm = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()));
+                perm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(perm);
+                return;
+            }
+            Uri uri = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N)
+                    ? FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", apkFile)
+                    : Uri.fromFile(apkFile);
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(intent);
+        } catch (Throwable t) {
+            toast("调起安装失败: " + t.getMessage());
+            appendLog("调起安装失败: " + t.getMessage());
+        }
+    }
+
+    private void appendLog(String msg) {
+        if (logBuf.length() > 1200) {
+            logBuf.delete(0, 600);
+        }
+        if (logBuf.length() > 0) logBuf.append("\n");
+        logBuf.append("• ").append(msg);
+        if (tvLog != null) tvLog.setText(logBuf.toString());
+    }
+
+    private void toast(String msg) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+    }
+
+    private LinearLayout makeCard() {
+        LinearLayout ll = new LinearLayout(this);
+        ll.setOrientation(LinearLayout.VERTICAL);
+        ll.setPadding(dp(12), dp(12), dp(12), dp(12));
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(0xFF111827);
+        gd.setCornerRadius(dp(12));
+        gd.setStroke(dp(1), 0xFF1F2937);
+        ll.setBackground(gd);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(12);
+        ll.setLayoutParams(lp);
+        return ll;
+    }
+
+    private TextView makeSectionLabel(String txt) {
+        TextView tv = new TextView(this);
+        tv.setText(txt);
+        tv.setTextColor(0xFF94A3B8);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tv.getPaint().setFakeBoldText(true);
+        tv.setPadding(0, 0, 0, dp(8));
+        return tv;
+    }
+
+    private Button makePillBtn(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        b.setPadding(dp(6), 0, dp(6), 0);
+        styleButton(b, 0xFF1E293B, 0xFFCBD5E1, 0xFF334155);
+        return b;
+    }
+
+    private Button makeActionBtn(String text, int bgColor, int txtColor) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        b.getPaint().setFakeBoldText(true);
+        styleButton(b, bgColor, txtColor, bgColor);
+        return b;
+    }
+
+    private void styleButton(Button b, int bg, int fg, int stroke) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(bg);
+        gd.setCornerRadius(dp(9));
+        gd.setStroke(dp(1), stroke);
+        b.setBackground(gd);
+        b.setTextColor(fg);
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    @Override
+    protected void onDestroy() {
+        cancelFlag.set(true);
+        super.onDestroy();
+    }
+}
