@@ -2028,8 +2028,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 66;
-        private const string CURRENT_VERSION_NAME = "1.9.39";
+        private const int CURRENT_VERSION_CODE = 67;
+        private const string CURRENT_VERSION_NAME = "1.9.40";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -5882,7 +5882,7 @@ namespace PocketHubInput
                     int remoteCode = Convert.ToInt32(obj["versionCode"]);
                     string remoteName = obj.ContainsKey("versionName") ? Convert.ToString(obj["versionName"]) : ("v" + remoteCode);
                     string apkUrl = obj.ContainsKey("apkUrl") ? Convert.ToString(obj["apkUrl"]) : "";
-                    if ((string.Equals(target, "retroclock", StringComparison.OrdinalIgnoreCase) || phoneVerCode >= 45) && obj.ContainsKey("retroClockApkUrl"))
+                    if (!string.Equals(target, "retroupdater", StringComparison.OrdinalIgnoreCase) && obj.ContainsKey("retroClockApkUrl"))
                     {
                         if (obj.ContainsKey("retroClockVersionCode")) remoteCode = Convert.ToInt32(obj["retroClockVersionCode"]);
                         if (obj.ContainsKey("retroClockVersionName")) remoteName = Convert.ToString(obj["retroClockVersionName"]);

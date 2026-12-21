@@ -356,7 +356,15 @@ public final class MainActivity extends Activity {
                             byte[] data = ("POCKETHUB_INPUT_HOST|" + ip + "|" + TCP_PORT).getBytes("UTF-8");
                             DatagramSocket ds = new DatagramSocket();
                             ds.setBroadcast(true);
-                            ds.send(new DatagramPacket(data, data.length, InetAddress.getByName("255.255.255.255"), UDP_DISCOVERY_PORT));
+                            try {
+                                ds.send(new DatagramPacket(data, data.length, InetAddress.getByName("255.255.255.255"), UDP_DISCOVERY_PORT));
+                            } catch (Throwable ignored2) {}
+                            int lastDot = ip.lastIndexOf('.');
+                            if (lastDot > 0) {
+                                try {
+                                    ds.send(new DatagramPacket(data, data.length, InetAddress.getByName(ip.substring(0, lastDot) + ".255"), UDP_DISCOVERY_PORT));
+                                } catch (Throwable ignored2) {}
+                            }
                             ds.close();
                         }
                     } catch (Throwable ignored) {}
@@ -364,6 +372,35 @@ public final class MainActivity extends Activity {
                 }
             }
         }, "Updater-Beacon").start();
+
+        // 1b. UDP probe responder (18921) so PC PocketHubInput discovery probes get an instant reply
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                DatagramSocket ds = null;
+                try {
+                    ds = new DatagramSocket(null);
+                    ds.setReuseAddress(true);
+                    ds.bind(new InetSocketAddress(UDP_DISCOVERY_PORT));
+                    byte[] buf = new byte[512];
+                    while (running.get()) {
+                        DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                        ds.receive(pkt);
+                        String txt = new String(pkt.getData(), 0, pkt.getLength(), "UTF-8").trim();
+                        if (txt.startsWith("POCKETHUB_DISCOVER")) {
+                            String ip = getWifiIp();
+                            if (!"0.0.0.0".equals(ip)) {
+                                byte[] resp = ("POCKETHUB_INPUT_HOST|" + ip + "|" + TCP_PORT).getBytes("UTF-8");
+                                ds.send(new DatagramPacket(resp, resp.length, pkt.getAddress(), pkt.getPort()));
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    try { if (ds != null) ds.close(); } catch (Throwable ignored) {}
+                }
+            }
+        }, "Updater-UdpResp").start();
 
         // 2. TCP control server (8099) for PC PocketHubInput handshake + OTA status
         new Thread(new Runnable() {
@@ -392,7 +429,9 @@ public final class MainActivity extends Activity {
                                         try {
                                             JSONObject obj = new JSONObject(line);
                                             final int code = obj.optInt("latestCode", 0);
-                                            final String ver = obj.optString("latestVer", "");
+                                            String verTmp = obj.optString("latestName", "");
+                                            if (verTmp.length() == 0) verTmp = obj.optString("latestVer", "");
+                                            final String ver = verTmp;
                                             final String msg = obj.optString("msg", "");
                                             ui.post(new Runnable() {
                                                 @Override public void run() {
