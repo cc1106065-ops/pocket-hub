@@ -42,7 +42,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     internal fun reloadShakeConfig() {
         val prefs = getSharedPreferences("remote_hub_prefs", Context.MODE_PRIVATE)
-        shakeThresholdG = prefs.getFloat("shake_switch_g", 2.75f).coerceIn(2.2f, 3.8f)
+        shakeThresholdG = prefs.getFloat("shake_switch_g", 2.10f).coerceIn(1.35f, 3.8f)
     }
 
     @Suppress("DEPRECATION")
@@ -221,14 +221,19 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val gy = event.values[1] / SensorManager.GRAVITY_EARTH
         val gz = event.values[2] / SensorManager.GRAVITY_EARTH
         val gForce = sqrt((gx * gx + gy * gy + gz * gz).toDouble()).toFloat()
-        // 严格实体摇晃防误触：需在 600ms 内连续检测到 2 次间隔 >= 110ms 的大力甩动峰值，正常握持/点击绝不误触
-        val effThr = if (shakeThresholdG < 2.65f) 2.65f else shakeThresholdG
+        // 5档灵敏度：1-3档(<=2.2G)单次甩动即触发，4-5档(>2.2G)需600ms内连续2次峰值防误触
+        val effThr = shakeThresholdG.coerceIn(1.35f, 3.8f)
+        val needPeaks = if (effThr > 2.25f) 2 else 1
         if (gForce >= effThr) {
-            if (now - lastShakeAtMs < 1600L) return
-            if (now - lastShakePeakMs > 600L) {
+            if (now - lastShakeAtMs < 1400L) return
+            if (needPeaks <= 1) {
+                shakePeakCount = 0
+                lastShakeAtMs = now
+                runOnUiThread { onShakeTriggered?.invoke() }
+            } else if (now - lastShakePeakMs > 600L) {
                 shakePeakCount = 1
                 lastShakePeakMs = now
-            } else if (now - lastShakePeakMs >= 110L) {
+            } else if (now - lastShakePeakMs >= 100L) {
                 shakePeakCount += 1
                 lastShakePeakMs = now
                 if (shakePeakCount >= 2) {

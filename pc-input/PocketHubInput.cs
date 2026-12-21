@@ -1363,16 +1363,30 @@ namespace PocketHubInput
             else if (upper == "VIDEO_REWIND_10")
             {
                 SendKeybdEventTap(VK_LEFT, 35);
-                Thread.Sleep(45);
+                Thread.Sleep(140);
                 SendKeybdEventTap(VK_LEFT, 35);
                 return "已倒退10秒 (←×2)";
             }
             else if (upper == "VIDEO_FORWARD_10")
             {
                 SendKeybdEventTap(VK_RIGHT, 35);
-                Thread.Sleep(45);
+                Thread.Sleep(140);
                 SendKeybdEventTap(VK_RIGHT, 35);
                 return "已快进10秒 (→×2)";
+            }
+            else if (upper == "VIDEO_REWIND_15")
+            {
+                SendKeybdEventTap(VK_LEFT, 35); Thread.Sleep(140);
+                SendKeybdEventTap(VK_LEFT, 35); Thread.Sleep(140);
+                SendKeybdEventTap(VK_LEFT, 35);
+                return "已倒退15秒 (←×3)";
+            }
+            else if (upper == "VIDEO_FORWARD_15")
+            {
+                SendKeybdEventTap(VK_RIGHT, 35); Thread.Sleep(140);
+                SendKeybdEventTap(VK_RIGHT, 35); Thread.Sleep(140);
+                SendKeybdEventTap(VK_RIGHT, 35);
+                return "已快进15秒 (→×3)";
             }
             else if (upper == "VIDEO_REWIND_5") { SendKeybdEventTap(VK_LEFT, 35); return "已倒退5秒 (←)"; }
             else if (upper == "VIDEO_FORWARD_5") { SendKeybdEventTap(VK_RIGHT, 35); return "已快进5秒 (→)"; }
@@ -1941,7 +1955,7 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 60;
+        private const int CURRENT_VERSION_CODE = 61;
         private const string CURRENT_VERSION_NAME = "1.9.32";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;

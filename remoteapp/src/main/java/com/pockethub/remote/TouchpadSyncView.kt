@@ -1117,7 +1117,7 @@ internal fun TouchpadSyncView(
     // ================= ⚙ 完整设置总弹窗（全面迁移复古版全部选项）=================
     if (showPadSettings) {
         var shakeSwitchOn by remember(showPadSettings) { mutableStateOf(hubPrefs.getBoolean("shake_switch_enabled", true)) }
-        var shakeG by remember(showPadSettings) { mutableFloatStateOf(hubPrefs.getFloat("shake_switch_g", 2.55f)) }
+        var shakeG by remember(showPadSettings) { mutableFloatStateOf(hubPrefs.getFloat("shake_switch_g", 2.10f)) }
         var autoSyncOn by remember(showPadSettings) { mutableStateOf(CloudSyncManager.isAutoSyncEnabled(context)) }
         var ghTokenInput by remember(showPadSettings) { mutableStateOf(CloudSyncManager.getGithubToken(context)) }
 
@@ -1183,9 +1183,15 @@ internal fun TouchpadSyncView(
                         )
                     }
                     if (shakeSwitchOn) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(2.1f to "较轻", 2.55f to "标准", 3.05f to "使劲").forEach { (g, lbl) ->
-                                val sel = abs(shakeG - g) < 0.15f
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            listOf(
+                                1.45f to "1极轻",
+                                1.75f to "2轻甩",
+                                2.10f to "3适中",
+                                2.45f to "4较重",
+                                2.85f to "5大力"
+                            ).forEach { (g, lbl) ->
+                                val sel = abs(shakeG - g) < 0.14f
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
@@ -1200,7 +1206,7 @@ internal fun TouchpadSyncView(
                                         .padding(vertical = 7.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text("力度:$lbl", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.green else p.textMain)
+                                    Text(lbl, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = if (sel) p.green else p.textMain)
                                 }
                             }
                         }

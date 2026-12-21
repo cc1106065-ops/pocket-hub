@@ -176,7 +176,7 @@ internal fun FullScreenPcTouchpadView(
 
                                         longPressJob?.cancel()
                                         longPressJob = scope.launch {
-                                            delay(440L)
+                                            delay(500L)
                                             if (!moved && !twoFingerMode && isTouching && !dragHeld) {
                                                 longFired = true
                                                 dragHeld = true
@@ -216,15 +216,12 @@ internal fun FullScreenPcTouchpadView(
                                         if (!moved && (abs(p.x - downPos.x) > 9f || abs(p.y - downPos.y) > 9f)) {
                                             moved = true
                                             longPressJob?.cancel()
-                                            // 核心向日葵选字逻辑：第一下轻点抬起后，第二下按下立刻滑动 -> 自动按住左键拖拽/选文字！
-                                            if (secondTapArmed && !dragHeld) {
-                                                dragHeld = true
-                                                isLeftDragging = true
+                                            // 单点一下后第二下立刻滑动：第一下立即左键确认点击，第二下纯粹移动光标（绝不误触框选）
+                                            if (secondTapArmed) {
                                                 secondTapArmed = false
                                                 lastTapUpMs = 0L
-                                                vibe(24L)
-                                                RemoteControlServer.sendMouseBtn("left", "down")
-                                                showPopup("✦ 左键按住 · 选字/拖拽中")
+                                                vibe(14L)
+                                                RemoteControlServer.sendMouseBtn("left", "click")
                                             }
                                         }
 
