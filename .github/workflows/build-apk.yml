@@ -57,6 +57,8 @@ jobs:
           PRINT_NAME=$(grep -E 'versionName\s*=' printapp/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           AI_CODE=$(grep -E 'versionCode\s*=' aichat/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
           AI_NAME=$(grep -E 'versionName\s*=' aichat/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          UPD_CODE=$(grep -E 'versionCode\s*=' updaterapp/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
+          UPD_NAME=$(grep -E 'versionName\s*=' updaterapp/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           PC_CODE=$(grep -E 'CURRENT_VERSION_CODE\s*=' pc-input/PocketHubInput.cs | head -n 1 | grep -oE '[0-9]+' || echo 1)
           PC_NAME=$(grep -E 'CURRENT_VERSION_NAME\s*=' pc-input/PocketHubInput.cs | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || echo "1.0.0")
           cp remoteapp/build/outputs/apk/debug/remoteapp-debug.apk RemoteControl.apk
@@ -94,6 +96,9 @@ jobs:
             "aiVersionCode": ${AI_CODE},
             "aiVersionName": "${AI_NAME}",
             "aiApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/AiChat.apk",
+            "updaterVersionCode": ${UPD_CODE},
+            "updaterVersionName": "${UPD_NAME}",
+            "updaterApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/UpdaterManager.apk",
             "pcInputVersionCode": ${PC_CODE},
             "pcInputVersionName": "${PC_NAME}",
             "pcInputExeUrl": "https://github.com/${{ github.repository }}/releases/latest/download/PocketHubInput.exe",

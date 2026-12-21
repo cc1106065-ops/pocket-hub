@@ -90,7 +90,9 @@ public final class MainActivity extends Activity {
             new AppItem("cam", "独立监控", "com.pockethub.cam", "MonitorApp.apk",
                     "https://github.com/" + REPO + "/releases/latest/download/MonitorApp.apk"),
             new AppItem("print", "极速直打", "com.pockethub.print", "DirectPrint.apk",
-                    "https://github.com/" + REPO + "/releases/latest/download/DirectPrint.apk")
+                    "https://github.com/" + REPO + "/releases/latest/download/DirectPrint.apk"),
+            new AppItem("updater", "下载器自身", "com.pockethub.updater", "UpdaterManager.apk",
+                    "https://github.com/" + REPO + "/releases/latest/download/UpdaterManager.apk")
     };
 
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -111,6 +113,7 @@ public final class MainActivity extends Activity {
     private Button btnInstallReady;
     private Button btnClearCache;
     private Button btnRefreshVer;
+    private Button btnSelfUpdateBanner;
     private TextView tvLog;
 
     private final StringBuilder logBuf = new StringBuilder();
@@ -141,8 +144,27 @@ public final class MainActivity extends Activity {
         tvSub.setText("支持断点续传 · 实时网速监控 · 安装包证书完整度校验");
         tvSub.setTextColor(0xFF94A3B8);
         tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        tvSub.setPadding(0, dp(2), 0, dp(12));
+        tvSub.setPadding(0, dp(2), 0, dp(10));
         root.addView(tvSub);
+
+        btnSelfUpdateBanner = makeActionBtn("发现下载器新版本，点此一键原地升级", 0xFF059669, 0xFFFFFFFF);
+        btnSelfUpdateBanner.setVisibility(View.GONE);
+        btnSelfUpdateBanner.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (downloading.get()) {
+                    toast("请先暂停当前下载");
+                    return;
+                }
+                selectedAppIdx = 5;
+                refreshAppSelectionUI();
+                startDownload();
+            }
+        });
+        LinearLayout.LayoutParams bannerLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
+        bannerLp.bottomMargin = dp(10);
+        root.addView(btnSelfUpdateBanner, bannerLp);
 
         // 1. App selector card
         LinearLayout appCard = makeCard();
@@ -343,6 +365,18 @@ public final class MainActivity extends Activity {
         return new File(getWorkDir(), item.fileName);
     }
 
+    private int getInstalledVersionCode(String pkg) {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(pkg, 0);
+            if (Build.VERSION.SDK_INT >= 28) {
+                return (int) pi.getLongVersionCode();
+            }
+            return pi.versionCode;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
     private String getInstalledVersion(String pkg) {
         try {
             PackageInfo pi = getPackageManager().getPackageInfo(pkg, 0);
@@ -421,12 +455,23 @@ public final class MainActivity extends Activity {
                             apps[4].latestVer = "v" + obj.optString("printVersionName", "?");
                             apps[4].rawUrl = obj.optString("printApkUrl", apps[4].rawUrl);
 
+                            apps[5].latestCode = obj.optInt("updaterVersionCode", 0);
+                            apps[5].latestVer = "v" + obj.optString("updaterVersionName", "?");
+                            apps[5].rawUrl = obj.optString("updaterApkUrl", apps[5].rawUrl);
+
                             final String usedLine = MIRROR_NAMES[idx];
                             ok = true;
                             ui.post(new Runnable() {
                                 @Override
                                 public void run() {
                                     refreshAppSelectionUI();
+                                    int myCode = getInstalledVersionCode(getPackageName());
+                                    if (apps[5].latestCode > myCode && myCode > 0) {
+                                        btnSelfUpdateBanner.setText("发现下载器新版 " + apps[5].latestVer + "（点此一键原地升级）");
+                                        btnSelfUpdateBanner.setVisibility(View.VISIBLE);
+                                    } else {
+                                        btnSelfUpdateBanner.setVisibility(View.GONE);
+                                    }
                                     appendLog("已同步最新版本（通过 " + usedLine + "）");
                                 }
                             });
