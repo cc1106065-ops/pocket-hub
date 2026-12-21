@@ -106,7 +106,7 @@ jobs:
           PLATFORM_JAR=$(ls -d "$SDK_ROOT"/platforms/android-*/android.jar | sort -V | tail -n 1)
 
           rm -rf retroupdater/build
-          mkdir -p retroupdater/build/gen retroupdater/build/obj retroupdater/build/apk
+          mkdir -p retroupdater/app/src/main/res retroupdater/build/gen retroupdater/build/obj retroupdater/build/apk
 
           "$BUILD_TOOLS/aapt" package -f -m \
             -J retroupdater/build/gen \
