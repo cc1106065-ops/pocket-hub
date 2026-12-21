@@ -281,8 +281,7 @@ internal fun MediaRemoteView(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             FlatBlockBtn(
-                text = "<<
-倒退${seekStepSec}秒",
+                text = "<<\n倒退${seekStepSec}秒",
                 bg = Color(0xFF1E293B),
                 fontSizeSp = 18f,
                 modifier = Modifier.weight(1f).fillMaxHeight(),
@@ -296,8 +295,7 @@ internal fun MediaRemoteView(
                 onClick = { fireKey("MEDIA_PLAY_PAUSE", "播放/暂停") }
             )
             FlatBlockBtn(
-                text = ">>
-快进${seekStepSec}秒",
+                text = ">>\n快进${seekStepSec}秒",
                 bg = Color(0xFF1E293B),
                 fontSizeSp = 18f,
                 modifier = Modifier.weight(1f).fillMaxHeight(),
