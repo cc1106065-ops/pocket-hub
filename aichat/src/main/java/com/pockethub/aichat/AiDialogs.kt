@@ -131,7 +131,15 @@ internal fun ProviderManagerDialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                    Text(p.name, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        p.name,
+                                        color = TextPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
                                     Spacer(Modifier.width(6.dp))
                                     Box(
                                         modifier = Modifier
@@ -156,14 +164,18 @@ internal fun ProviderManagerDialog(
                                                 ApiProtocol.OPENAI_RESPONSES -> Color(0xFFA78BFA)
                                                 ApiProtocol.OPENAI -> AccentCyan
                                             },
-                                            fontSize = 10.sp
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            softWrap = false
                                         )
                                     }
                                     Spacer(Modifier.width(6.dp))
                                     Text(
-                                        if (hasKey) "● 已填Key" else "○ 未填Key",
+                                        if (hasKey) "● 已填" else "○ 未填",
                                         color = if (hasKey) Color(0xFF4ADE80) else AccentAmber,
-                                        fontSize = 11.sp
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                                 Switch(

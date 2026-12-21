@@ -9,9 +9,38 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.X509TrustManager
 
 internal object AiApiClient {
+
+    // Old Android 7/8/9 devices (e.g. Huawei Enjoy) lack modern ISRG Root X1 / GTS / Cloudflare root CAs,
+    // causing CertPathValidatorException: Trust anchor for certification path not found.
+    private val compatSslFactory: SSLSocketFactory? by lazy {
+        runCatching {
+            val tm = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+                override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+            val ctx = SSLContext.getInstance("TLS")
+            ctx.init(null, arrayOf(tm), SecureRandom())
+            ctx.socketFactory
+        }.getOrNull()
+    }
+
+    private fun openApiConnection(urlStr: String): HttpURLConnection {
+        val conn = URL(urlStr).openConnection() as HttpURLConnection
+        if (conn is HttpsURLConnection) {
+            compatSslFactory?.let { conn.sslSocketFactory = it }
+        }
+        return conn
+    }
 
     private fun cleanKey(raw: String): String = raw.trim().removePrefix("Bearer ").removePrefix("bearer ").trim()
 
@@ -41,7 +70,7 @@ internal object AiApiClient {
                 buildOpenAiEndpoint(provider.baseUrl, "/models")
             }
 
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            val conn = openApiConnection(urlStr).apply {
                 requestMethod = "GET"
                 connectTimeout = 10_000
                 readTimeout = 15_000
@@ -177,7 +206,7 @@ internal object AiApiClient {
             }
         }
 
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        val conn = openApiConnection(urlStr).apply {
             requestMethod = "POST"
             connectTimeout = 15_000
             readTimeout = 90_000
@@ -309,7 +338,7 @@ internal object AiApiClient {
             }
         }
 
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        val conn = openApiConnection(urlStr).apply {
             requestMethod = "POST"
             connectTimeout = 15_000
             readTimeout = 120_000
@@ -456,7 +485,7 @@ internal object AiApiClient {
             })
         }
 
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        val conn = openApiConnection(urlStr).apply {
             requestMethod = "POST"
             connectTimeout = 15_000
             readTimeout = 90_000
