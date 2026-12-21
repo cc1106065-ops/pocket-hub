@@ -37,6 +37,115 @@ jobs:
             exit 1
           fi
 
+      - name: Build RetroClock APK (Lenovo A278t Android 2.3.5)
+        run: |
+          set -e
+          VER_CODE=$(grep -oE 'android:versionCode="[0-9]+"' retroclock/app/src/main/AndroidManifest.xml | grep -oE '[0-9]+' | head -n 1)
+          VER_NAME=$(grep -oE 'android:versionName="[^"]+"' retroclock/app/src/main/AndroidManifest.xml | sed -E 's/.*"([^"]+)".*/\1/' | head -n 1)
+          echo "Building RetroClock v${VER_NAME} (code ${VER_CODE})..."
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS=$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          PLATFORM_JAR=$(ls -d "$SDK_ROOT"/platforms/android-*/android.jar | sort -V | tail -n 1)
+
+          rm -rf retroclock/build
+          mkdir -p retroclock/build/gen retroclock/build/obj retroclock/build/apk
+
+          "$BUILD_TOOLS/aapt" package -f -m \
+            -J retroclock/build/gen \
+            -M retroclock/app/src/main/AndroidManifest.xml \
+            -S retroclock/app/src/main/res \
+            -I "$PLATFORM_JAR"
+
+          find retroclock/app/src/main/java retroclock/build/gen -name "*.java" > retroclock/build/sources.txt
+          javac --release 8 -encoding UTF-8 \
+            -classpath "$PLATFORM_JAR" \
+            -d retroclock/build/obj \
+            @retroclock/build/sources.txt
+
+          CLASS_FILES=$(find retroclock/build/obj -name "*.class")
+          "$BUILD_TOOLS/d8" --min-api 10 --release --output retroclock/build/apk --lib "$PLATFORM_JAR" $CLASS_FILES
+
+          "$BUILD_TOOLS/aapt" package -f \
+            -M retroclock/app/src/main/AndroidManifest.xml \
+            -S retroclock/app/src/main/res \
+            -I "$PLATFORM_JAR" \
+            -F retroclock/build/apk/unsigned.apk
+
+          (cd retroclock/build/apk && "$BUILD_TOOLS/aapt" add -v unsigned.apk classes.dex)
+          "$BUILD_TOOLS/zipalign" -f 4 retroclock/build/apk/unsigned.apk retroclock/build/apk/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks retroclock/app/retroclock.jks \
+            --ks-pass pass:retro2026 \
+            --key-pass pass:retro2026 \
+            --ks-key-alias retroclock \
+            --min-sdk-version 9 \
+            --v1-signing-enabled true \
+            --v2-signing-enabled false \
+            --v3-signing-enabled false \
+            --v4-signing-enabled false \
+            --out RetroClock-Android2.3.apk \
+            retroclock/build/apk/aligned.apk
+
+          cat > retro_version.json << EOF
+          {
+            "versionCode": ${VER_CODE},
+            "versionName": "${VER_NAME}",
+            "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RetroClock-Android2.3.apk"
+          }
+          EOF
+          ls -lh RetroClock-Android2.3.apk retro_version.json
+          cat retro_version.json
+
+      - name: Build RetroUpdater APK (Lenovo A278t Android 2.3.5)
+        run: |
+          set -e
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS=$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          PLATFORM_JAR=$(ls -d "$SDK_ROOT"/platforms/android-*/android.jar | sort -V | tail -n 1)
+
+          rm -rf retroupdater/build
+          mkdir -p retroupdater/build/gen retroupdater/build/obj retroupdater/build/apk
+
+          "$BUILD_TOOLS/aapt" package -f -m \
+            -J retroupdater/build/gen \
+            -M retroupdater/app/src/main/AndroidManifest.xml \
+            -S retroupdater/app/src/main/res \
+            -I "$PLATFORM_JAR"
+
+          find retroupdater/app/src/main/java retroupdater/build/gen -name "*.java" > retroupdater/build/sources.txt
+          javac --release 8 -encoding UTF-8 \
+            -classpath "$PLATFORM_JAR" \
+            -d retroupdater/build/obj \
+            @retroupdater/build/sources.txt
+
+          CLASS_FILES=$(find retroupdater/build/obj -name "*.class")
+          "$BUILD_TOOLS/d8" --min-api 10 --release --output retroupdater/build/apk --lib "$PLATFORM_JAR" $CLASS_FILES
+
+          "$BUILD_TOOLS/aapt" package -f \
+            -M retroupdater/app/src/main/AndroidManifest.xml \
+            -S retroupdater/app/src/main/res \
+            -I "$PLATFORM_JAR" \
+            -F retroupdater/build/apk/unsigned.apk
+
+          (cd retroupdater/build/apk && "$BUILD_TOOLS/aapt" add -v unsigned.apk classes.dex)
+          "$BUILD_TOOLS/zipalign" -f 4 retroupdater/build/apk/unsigned.apk retroupdater/build/apk/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks retroclock/app/retroclock.jks \
+            --ks-pass pass:retro2026 \
+            --key-pass pass:retro2026 \
+            --ks-key-alias retroclock \
+            --min-sdk-version 9 \
+            --v1-signing-enabled true \
+            --v2-signing-enabled false \
+            --v3-signing-enabled false \
+            --v4-signing-enabled false \
+            --out RetroUpdater-Android2.3.apk \
+            retroupdater/build/apk/aligned.apk
+          ls -lh RetroUpdater-Android2.3.apk
+
       - name: Build PadMouse Static ARM64 Daemon (Xiaomi Pad Root)
         run: |
           sudo apt-get update -qq
@@ -119,6 +228,9 @@ jobs:
             PocketHub.apk
             MonitorApp.apk
             DirectPrint.apk
+            RetroClock-Android2.3.apk
+            RetroUpdater-Android2.3.apk
+            retro_version.json
             padmouse_arm64
 
       - name: Upload version.json Artifact (Published only after PC EXE succeeds)
@@ -141,6 +253,9 @@ jobs:
             PocketHub.apk
             MonitorApp.apk
             DirectPrint.apk
+            RetroClock-Android2.3.apk
+            RetroUpdater-Android2.3.apk
+            retro_version.json
             padmouse_arm64
 
   build-pc-input:

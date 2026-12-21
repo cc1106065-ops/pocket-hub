@@ -1,0 +1,621 @@
+package com.retroclock.updater;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * 极速下载器 · 复古专版 (Android 2.3.5 / API 9+)
+ * - 通过电脑端 PocketHubInput 局域网免梯子极速中转下载 RetroClock-Android2.3.apk
+ * - 实时显示网速 (KB/s / MB/s)、大进度条、本机与云端版本号
+ * - 支持白天/黑夜切换、自动 1 秒状态同步、已是最新版防误点
+ */
+public final class MainActivity extends Activity {
+
+    private static final String TARGET_PKG = "com.retroclock.app";
+    private static final int TCP_PORT = 8099;
+    private static final int HTTP_PORT = 8088;
+    private static final int UDP_DISCOVERY_PORT = 18921;
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean downloading = new AtomicBoolean(false);
+
+    private volatile Socket pcClient = null;
+    private volatile ServerSocket tcpServer = null;
+    private volatile ServerSocket httpServer = null;
+
+    private boolean isDarkMode = false;
+    private boolean pcConnected = false;
+    private int cloudVerCode = 0;
+    private String cloudVerName = "等待电脑连线...";
+    private long lastBytes = 0L;
+    private long lastTickMs = 0L;
+
+    private TextView tvPcStatus;
+    private TextView tvVersionInfo;
+    private TextView tvSpeedBig;
+    private TextView tvSizeAndPct;
+    private TextView tvStatus;
+    private ProgressBar progressBar;
+    private Button btnDownload;
+    private Button btnInstall;
+    private Button btnClear;
+
+    private final Runnable autoTick = new Runnable() {
+        @Override
+        public void run() {
+            refreshUiState();
+            if (pcConnected && !downloading.get() && cloudVerCode <= 0) {
+                sendOtaCheck(false);
+            }
+            ui.postDelayed(this, 1000L);
+        }
+    };
+
+    private int colBg() { return isDarkMode ? 0xFF0B1120 : 0xFFF1F5F9; }
+    private int colCard() { return isDarkMode ? 0xFF111827 : 0xFFFFFFFF; }
+    private int colBorder() { return isDarkMode ? 0xFF1F2937 : 0xFFCBD5E1; }
+    private int colTextMain() { return isDarkMode ? 0xFFF8FAFC : 0xFF0F172A; }
+    private int colTextSub() { return isDarkMode ? 0xFF94A3B8 : 0xFF475569; }
+    private int colSpeed() { return isDarkMode ? 0xFF38BDF8 : 0xFF0284C7; }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        SharedPreferences sp = getSharedPreferences("retro_updater_prefs", MODE_PRIVATE);
+        isDarkMode = sp.getBoolean("dark_mode", false);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(colBg());
+        scroll.setFillViewport(true);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(12), dp(14), dp(12), dp(16));
+        scroll.addView(root);
+
+        // Header
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText("极速下载器 (小破机版)");
+        tvTitle.setTextColor(colTextMain());
+        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+        tvTitle.getPaint().setFakeBoldText(true);
+        header.addView(tvTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button btnTheme = makeBtn(isDarkMode ? "切白天" : "切夜间", isDarkMode ? 0xFF1E293B : 0xFFE2E8F0, colTextMain());
+        btnTheme.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                getSharedPreferences("retro_updater_prefs", MODE_PRIVATE)
+                        .edit().putBoolean("dark_mode", !isDarkMode).commit();
+                Intent i = getIntent();
+                finish();
+                startActivity(i);
+            }
+        });
+        header.addView(btnTheme, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)));
+        root.addView(header);
+
+        tvPcStatus = new TextView(this);
+        tvPcStatus.setTextColor(colTextSub());
+        tvPcStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tvPcStatus.setPadding(0, dp(4), 0, dp(10));
+        root.addView(tvPcStatus);
+
+        // Card 1: Version info
+        LinearLayout c1 = makeCard();
+        TextView s1 = new TextView(this);
+        s1.setText("1. 小破机版「极速远控」版本状态");
+        s1.setTextColor(colTextSub());
+        s1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        c1.addView(s1);
+
+        tvVersionInfo = new TextView(this);
+        tvVersionInfo.setTextColor(colTextMain());
+        tvVersionInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        tvVersionInfo.setPadding(0, dp(6), 0, 0);
+        c1.addView(tvVersionInfo);
+        root.addView(c1);
+
+        // Card 2: Speed + progress + buttons
+        LinearLayout c2 = makeCard();
+        TextView s2 = new TextView(this);
+        s2.setText("2. 实时下载进度与网速（电脑免梯子中转）");
+        s2.setTextColor(colTextSub());
+        s2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        c2.addView(s2);
+
+        tvSpeedBig = new TextView(this);
+        tvSpeedBig.setText("0.0 KB/s");
+        tvSpeedBig.setTextColor(colSpeed());
+        tvSpeedBig.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f);
+        tvSpeedBig.getPaint().setFakeBoldText(true);
+        tvSpeedBig.setGravity(Gravity.CENTER_HORIZONTAL);
+        tvSpeedBig.setPadding(0, dp(6), 0, dp(2));
+        c2.addView(tvSpeedBig);
+
+        tvSizeAndPct = new TextView(this);
+        tvSizeAndPct.setText("等待开始 · 0.00 / -- MB (0%)");
+        tvSizeAndPct.setTextColor(colTextMain());
+        tvSizeAndPct.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tvSizeAndPct.setGravity(Gravity.CENTER_HORIZONTAL);
+        c2.addView(tvSizeAndPct);
+
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(1000);
+        progressBar.setProgress(0);
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(16));
+        pbLp.topMargin = dp(8);
+        pbLp.bottomMargin = dp(6);
+        c2.addView(progressBar, pbLp);
+
+        tvStatus = new TextView(this);
+        tvStatus.setText("状态：请确保电脑端 PocketHubInput 已开启且同Wi-Fi");
+        tvStatus.setTextColor(colTextSub());
+        tvStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tvStatus.setGravity(Gravity.CENTER_HORIZONTAL);
+        c2.addView(tvStatus);
+
+        btnDownload = makeBtn("下载 极速远控 最新版本", 0xFF0284C7, 0xFFFFFFFF);
+        btnDownload.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!pcConnected) {
+                    Toast.makeText(MainActivity.this, "请先打开电脑端 PocketHubInput（同Wi-Fi自动连线）", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                downloading.set(true);
+                lastBytes = 0L;
+                lastTickMs = System.currentTimeMillis();
+                tvStatus.setText("已请求电脑端拉取云端最新安装包...");
+                sendOtaCheck(true);
+                refreshUiState();
+            }
+        });
+        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
+        dLp.topMargin = dp(10);
+        c2.addView(btnDownload, dLp);
+
+        LinearLayout subRow = new LinearLayout(this);
+        subRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
+        srLp.topMargin = dp(8);
+
+        btnInstall = makeBtn("安装已下载包", 0xFF059669, 0xFFFFFFFF);
+        btnInstall.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                File f = getApkFile();
+                if (!f.exists() || f.length() < 30_000L) {
+                    Toast.makeText(MainActivity.this, "本地还没有下好的安装包", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                installApk(f);
+            }
+        });
+        subRow.addView(btnInstall, new LinearLayout.LayoutParams(0, dp(38), 1.3f));
+
+        btnClear = makeBtn("清空缓存", isDarkMode ? 0xFF334155 : 0xFFFEE2E2, isDarkMode ? 0xFFFCA5A5 : 0xFFDC2626);
+        btnClear.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                getApkFile().delete();
+                progressBar.setProgress(0);
+                tvSpeedBig.setText("0.0 KB/s");
+                tvSizeAndPct.setText("已清空缓存 · 0.00 / -- MB (0%)");
+                refreshUiState();
+            }
+        });
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        cLp.leftMargin = dp(8);
+        subRow.addView(btnClear, cLp);
+        c2.addView(subRow, srLp);
+
+        root.addView(c2);
+        setContentView(scroll);
+
+        startNetworkThreads();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        ui.removeCallbacks(autoTick);
+        ui.post(autoTick);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        ui.removeCallbacks(autoTick);
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        running.set(false);
+        try { if (pcClient != null) pcClient.close(); } catch (Throwable ignored) {}
+        try { if (tcpServer != null) tcpServer.close(); } catch (Throwable ignored) {}
+        try { if (httpServer != null) httpServer.close(); } catch (Throwable ignored) {}
+    }
+
+    private File getApkFile() {
+        File ext = Environment.getExternalStorageDirectory();
+        if (ext != null && ext.canWrite()) {
+            return new File(ext, "RetroClock_update.apk");
+        }
+        return new File("/sdcard/RetroClock_update.apk");
+    }
+
+    private int getLocalTargetCode() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(TARGET_PKG, 0);
+            return pi.versionCode;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private String getLocalTargetVer() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(TARGET_PKG, 0);
+            return "v" + pi.versionName + " (code " + pi.versionCode + ")";
+        } catch (Throwable ignored) {
+            return "未安装";
+        }
+    }
+
+    private void refreshUiState() {
+        String ip = getWifiIp();
+        tvPcStatus.setText((pcConnected ? "● 已连接电脑中转" : "○ 等待电脑自动连线") + " · 本机IP: " + ip);
+
+        int localCode = getLocalTargetCode();
+        File ready = getApkFile();
+        String cacheHint = (ready.exists() && ready.length() > 30_000L)
+                ? String.format(Locale.US, "\n本地已有完整包：%.2f MB（可直接点「安装已下载包」）", ready.length() / (1024.0 * 1024.0))
+                : "";
+        tvVersionInfo.setText("当前本机：" + getLocalTargetVer()
+                + "\n云端最新：" + cloudVerName + (cloudVerCode > 0 ? " (code " + cloudVerCode + ")" : "")
+                + cacheHint);
+
+        if (!downloading.get()) {
+            boolean isLatest = (cloudVerCode > 0 && localCode >= cloudVerCode);
+            if (isLatest) {
+                btnDownload.setEnabled(false);
+                btnDownload.setText("极速远控 已是最新版本");
+                styleBtn(btnDownload, isDarkMode ? 0xFF1E293B : 0xFFCBD5E1, 0xFF64748B);
+            } else {
+                btnDownload.setEnabled(true);
+                btnDownload.setText(localCode > 0 ? "下载 极速远控 最新版本" : "开始下载 极速远控");
+                styleBtn(btnDownload, 0xFF0284C7, 0xFFFFFFFF);
+            }
+        } else {
+            btnDownload.setEnabled(false);
+            btnDownload.setText("正在极速下载中...");
+            styleBtn(btnDownload, 0xFFD97706, 0xFFFFFFFF);
+        }
+    }
+
+    private void startNetworkThreads() {
+        if (!running.compareAndSet(false, true)) return;
+
+        // 1. UDP beacon so PC PocketHubInput discovers this phone automatically
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (running.get()) {
+                    try {
+                        String ip = getWifiIp();
+                        if (!"0.0.0.0".equals(ip)) {
+                            byte[] data = ("POCKETHUB_INPUT_HOST|" + ip + "|" + TCP_PORT).getBytes("UTF-8");
+                            DatagramSocket ds = new DatagramSocket();
+                            ds.setBroadcast(true);
+                            ds.send(new DatagramPacket(data, data.length, InetAddress.getByName("255.255.255.255"), UDP_DISCOVERY_PORT));
+                            ds.close();
+                        }
+                    } catch (Throwable ignored) {}
+                    try { Thread.sleep(2000L); } catch (InterruptedException ignored) {}
+                }
+            }
+        }, "Updater-Beacon").start();
+
+        // 2. TCP control server (8099) for PC PocketHubInput handshake + OTA status
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (running.get()) {
+                    try {
+                        tcpServer = new ServerSocket();
+                        tcpServer.setReuseAddress(true);
+                        tcpServer.bind(new InetSocketAddress(TCP_PORT));
+                        while (running.get()) {
+                            final Socket s = tcpServer.accept();
+                            pcClient = s;
+                            pcConnected = true;
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    refreshUiState();
+                                    sendOtaCheck(false);
+                                }
+                            });
+                            try {
+                                BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
+                                String line;
+                                while (running.get() && (line = br.readLine()) != null) {
+                                    if (line.indexOf("legacy_ota_status") >= 0) {
+                                        try {
+                                            JSONObject obj = new JSONObject(line);
+                                            final int code = obj.optInt("latestCode", 0);
+                                            final String ver = obj.optString("latestVer", "");
+                                            final String msg = obj.optString("msg", "");
+                                            ui.post(new Runnable() {
+                                                @Override public void run() {
+                                                    if (code > 0) cloudVerCode = code;
+                                                    if (ver.length() > 0) cloudVerName = ver.startsWith("v") ? ver : ("v" + ver);
+                                                    if (msg.length() > 0) tvStatus.setText("状态：" + msg);
+                                                    refreshUiState();
+                                                }
+                                            });
+                                        } catch (Throwable ignored) {}
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            } finally {
+                                pcConnected = false;
+                                if (pcClient == s) pcClient = null;
+                                try { s.close(); } catch (Throwable ignored) {}
+                                ui.post(new Runnable() { @Override public void run() { refreshUiState(); } });
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                        try { Thread.sleep(1200L); } catch (InterruptedException ignored2) {}
+                    } finally {
+                        try { if (tcpServer != null) tcpServer.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        }, "Updater-TCP").start();
+
+        // 3. HTTP /ota_upload receiver (8088) with live speed + progress bar
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (running.get()) {
+                    try {
+                        httpServer = new ServerSocket();
+                        httpServer.setReuseAddress(true);
+                        httpServer.bind(new InetSocketAddress(HTTP_PORT));
+                        while (running.get()) {
+                            Socket s = httpServer.accept();
+                            handleHttpUpload(s);
+                        }
+                    } catch (Throwable ignored) {
+                        try { Thread.sleep(1200L); } catch (InterruptedException ignored2) {}
+                    } finally {
+                        try { if (httpServer != null) httpServer.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        }, "Updater-HTTP").start();
+    }
+
+    private void sendOtaCheck(final boolean push) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Socket s = pcClient;
+                    if (s == null || s.isClosed()) return;
+                    int verCode = push ? 1 : getLocalTargetCode();
+                    String msg = "{\"type\":\"legacy_ota_check\",\"verCode\":" + verCode
+                            + ",\"httpPort\":" + HTTP_PORT + ",\"push\":" + push + "}\n";
+                    OutputStream out = s.getOutputStream();
+                    out.write(msg.getBytes("UTF-8"));
+                    out.flush();
+                } catch (Throwable ignored) {}
+            }
+        }, "Updater-Send").start();
+    }
+
+    private void handleHttpUpload(Socket sock) {
+        try {
+            sock.setSoTimeout(15000);
+            BufferedInputStream bis = new BufferedInputStream(sock.getInputStream(), 16384);
+            StringBuilder hdr = new StringBuilder();
+            int prev = -1, cur;
+            int contentLength = -1;
+            while ((cur = bis.read()) != -1) {
+                hdr.append((char) cur);
+                int len = hdr.length();
+                if (len >= 4 && hdr.charAt(len - 4) == '\r' && hdr.charAt(len - 3) == '\n'
+                        && hdr.charAt(len - 2) == '\r' && hdr.charAt(len - 1) == '\n') {
+                    break;
+                }
+                if (len > 8192) break;
+            }
+            String headerText = hdr.toString();
+            for (String line : headerText.split("\r\n")) {
+                if (line.toLowerCase(Locale.US).startsWith("content-length:")) {
+                    try { contentLength = Integer.parseInt(line.substring(15).trim()); } catch (Throwable ignored) {}
+                }
+            }
+            if (headerText.startsWith("POST /ota_upload") && contentLength > 0) {
+                downloading.set(true);
+                File outFile = getApkFile();
+                FileOutputStream fos = new FileOutputStream(outFile);
+                byte[] buf = new byte[16384];
+                int total = 0;
+                lastBytes = 0L;
+                lastTickMs = System.currentTimeMillis();
+                while (total < contentLength) {
+                    int n = bis.read(buf, 0, Math.min(buf.length, contentLength - total));
+                    if (n <= 0) break;
+                    fos.write(buf, 0, n);
+                    total += n;
+                    final int doneNow = total;
+                    final int totNow = contentLength;
+                    long now = System.currentTimeMillis();
+                    if (now - lastTickMs >= 180L || doneNow >= totNow) {
+                        double dt = Math.max(0.05, (now - lastTickMs) / 1000.0);
+                        final double bps = (doneNow - lastBytes) / dt;
+                        lastBytes = doneNow;
+                        lastTickMs = now;
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                updateProgress(doneNow, totNow, bps);
+                            }
+                        });
+                    }
+                }
+                fos.flush();
+                fos.close();
+
+                String resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+                sock.getOutputStream().write(resp.getBytes("UTF-8"));
+                sock.getOutputStream().flush();
+
+                final boolean ok = (total == contentLength);
+                final File finalApk = outFile;
+                downloading.set(false);
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        refreshUiState();
+                        if (ok) {
+                            tvSpeedBig.setText("100% 下载完成");
+                            tvStatus.setText("正在调起系统安装器...");
+                            installApk(finalApk);
+                        } else {
+                            tvStatus.setText("传输中断，请重试");
+                        }
+                    }
+                });
+            }
+        } catch (Throwable ignored) {
+            downloading.set(false);
+            ui.post(new Runnable() { @Override public void run() { refreshUiState(); } });
+        } finally {
+            try { sock.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void updateProgress(int done, int total, double bps) {
+        if (bps >= 1024.0 * 1024.0) {
+            tvSpeedBig.setText(String.format(Locale.US, "%.2f MB/s", bps / (1024.0 * 1024.0)));
+        } else {
+            tvSpeedBig.setText(String.format(Locale.US, "%.1f KB/s", bps / 1024.0));
+        }
+        int pct1000 = (total > 0) ? Math.min(1000, (int) ((done * 1000L) / total)) : 0;
+        progressBar.setProgress(pct1000);
+        tvSizeAndPct.setText(String.format(Locale.US, "%.2f / %.2f MB (%.1f%%)",
+                done / (1024.0 * 1024.0), total / (1024.0 * 1024.0), pct1000 / 10.0));
+        tvStatus.setText("局域网极速下载中...");
+    }
+
+    private void installApk(File apk) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(Uri.fromFile(apk), "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Throwable t) {
+            Toast.makeText(this, "调起安装失败: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private String getWifiIp() {
+        try {
+            WifiManager wm = (WifiManager) getSystemService(WIFI_SERVICE);
+            if (wm != null) {
+                WifiInfo wi = wm.getConnectionInfo();
+                int ip = wi != null ? wi.getIpAddress() : 0;
+                if (ip != 0) {
+                    return (ip & 0xFF) + "." + ((ip >> 8) & 0xFF) + "." + ((ip >> 16) & 0xFF) + "." + ((ip >> 24) & 0xFF);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "0.0.0.0";
+    }
+
+    private LinearLayout makeCard() {
+        LinearLayout ll = new LinearLayout(this);
+        ll.setOrientation(LinearLayout.VERTICAL);
+        ll.setPadding(dp(11), dp(11), dp(11), dp(11));
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(colCard());
+        gd.setCornerRadius(dp(10));
+        gd.setStroke(dp(1), colBorder());
+        ll.setBackgroundDrawable(gd);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(10);
+        ll.setLayoutParams(lp);
+        return ll;
+    }
+
+    private Button makeBtn(String text, int bg, int fg) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        b.getPaint().setFakeBoldText(true);
+        styleBtn(b, bg, fg);
+        return b;
+    }
+
+    private void styleBtn(Button b, int bg, int fg) {
+        b.setTextColor(fg);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(bg);
+        gd.setCornerRadius(dp(8));
+        b.setBackgroundDrawable(gd);
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+}

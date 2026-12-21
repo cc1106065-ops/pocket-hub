@@ -2012,8 +2012,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 63;
-        private const string CURRENT_VERSION_NAME = "1.9.36";
+        private const int CURRENT_VERSION_CODE = 64;
+        private const string CURRENT_VERSION_NAME = "1.9.37";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -2022,9 +2022,9 @@ namespace PocketHubInput
         private const string RUN_REG_NAME = "PocketHubInput";
         private const string VERSION_JSON_MIRROR = "https://gh-proxy.com/https://github.com/cc1106065-ops/pocket-hub/releases/latest/download/version.json";
         private const string VERSION_JSON_DIRECT = "https://github.com/cc1106065-ops/pocket-hub/releases/latest/download/version.json";
-        private const string LEGACY_VERSION_JSON_MIRROR = "https://gh-proxy.com/https://github.com/cc1106065-ops/retro-clock/releases/latest/download/version.json";
-        private const string LEGACY_VERSION_JSON_MIRROR2 = "https://ghfast.top/https://github.com/cc1106065-ops/retro-clock/releases/latest/download/version.json";
-        private const string LEGACY_VERSION_JSON_DIRECT = "https://github.com/cc1106065-ops/retro-clock/releases/latest/download/version.json";
+        private const string LEGACY_VERSION_JSON_MIRROR = "https://gh-proxy.com/https://github.com/cc1106065-ops/pocket-hub/releases/latest/download/retro_version.json";
+        private const string LEGACY_VERSION_JSON_MIRROR2 = "https://ghfast.top/https://github.com/cc1106065-ops/pocket-hub/releases/latest/download/retro_version.json";
+        private const string LEGACY_VERSION_JSON_DIRECT = "https://github.com/cc1106065-ops/pocket-hub/releases/latest/download/retro_version.json";
 
         private readonly string configPath;
         private readonly bool startMinimized;
