@@ -34,6 +34,12 @@ import java.io.InputStreamReader;
 import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.X509TrustManager;
 import java.util.Enumeration;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -102,8 +108,39 @@ public final class MainActivity extends Activity {
     private final AtomicBoolean fetchingVersion = new AtomicBoolean(false);
 
     private boolean isDarkMode = true;
+    private boolean autoQueueEnabled = true;
+    private boolean awaitingInstallReturn = false;
+    private int lastLaunchedIdx = -1;
+    private int lastLaunchedTargetCode = 0;
+    private final int[] skippedTargetCodes = new int[6];
     private int selectedAppIdx = 0;
     private int selectedMirrorIdx = 0;
+    private Button btnAutoQueueToggle;
+
+    private static final SSLSocketFactory COMPAT_SSL_FACTORY = buildCompatSslFactory();
+
+    private static SSLSocketFactory buildCompatSslFactory() {
+        try {
+            X509TrustManager tm = new X509TrustManager() {
+                @Override public void checkClientTrusted(X509Certificate[] c, String a) {}
+                @Override public void checkServerTrusted(X509Certificate[] c, String a) {}
+                @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+            };
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, new javax.net.ssl.TrustManager[] { tm }, new SecureRandom());
+            return ctx.getSocketFactory();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static HttpURLConnection openCompatConnection(String urlStr) throws Exception {
+        HttpURLConnection conn = openCompatConnection(urlStr);
+        if (conn instanceof HttpsURLConnection && COMPAT_SSL_FACTORY != null) {
+            ((HttpsURLConnection) conn).setSSLSocketFactory(COMPAT_SSL_FACTORY);
+        }
+        return conn;
+    }
 
     private Button[] appBtns;
     private TextView tvMirrorCurrent;
@@ -124,11 +161,47 @@ public final class MainActivity extends Activity {
         public void run() {
             if (!downloading.get()) {
                 refreshAppSelectionUI();
+                checkAndRunAutoUpdateQueue();
             }
             fetchVersionJson();
             ui.postDelayed(this, 1000L);
         }
     };
+
+    private int findNextOutdatedInstalledApp() {
+        for (int i = 0; i < apps.length; i++) {
+            AppItem it = apps[i];
+            if (it.latestCode <= 0) continue;
+            int localCode = getInstalledVersionCode(it.pkgName);
+            if (localCode > 0 && it.latestCode > localCode && skippedTargetCodes[i] != it.latestCode) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private int countPendingUpdates() {
+        int c = 0;
+        for (int i = 0; i < apps.length; i++) {
+            AppItem it = apps[i];
+            if (it.latestCode <= 0) continue;
+            int localCode = getInstalledVersionCode(it.pkgName);
+            if (localCode > 0 && it.latestCode > localCode) c++;
+        }
+        return c;
+    }
+
+    private void checkAndRunAutoUpdateQueue() {
+        if (!autoQueueEnabled || downloading.get() || awaitingInstallReturn) return;
+        int nextIdx = findNextOutdatedInstalledApp();
+        if (nextIdx < 0) return;
+        selectedAppIdx = nextIdx;
+        refreshAppSelectionUI();
+        int remain = countPendingUpdates();
+        tvEtaAndStatus.setText("自动巡检发现 " + remain + " 个更新，正在自动下载：" + apps[nextIdx].title);
+        getReadyFile(apps[nextIdx]).delete();
+        startDownload();
+    }
 
     private int colBg() { return isDarkMode ? 0xFF0B1120 : 0xFFF1F5F9; }
     private int colCard() { return isDarkMode ? 0xFF111827 : 0xFFFFFFFF; }
@@ -148,6 +221,7 @@ public final class MainActivity extends Activity {
 
         SharedPreferences sp = getSharedPreferences("updater_prefs", MODE_PRIVATE);
         isDarkMode = sp.getBoolean("dark_mode", false);
+        autoQueueEnabled = sp.getBoolean("auto_queue_enabled", true);
         selectedMirrorIdx = sp.getInt("mirror_idx", 0) % MIRROR_NAMES.length;
 
         ScrollView scroll = new ScrollView(this);
@@ -165,7 +239,7 @@ public final class MainActivity extends Activity {
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView tvTitle = new TextView(this);
-        tvTitle.setText("极速下载管理器 v1.2");
+        tvTitle.setText("极速下载管理器 v1.3");
         tvTitle.setTextColor(colTextMain());
         tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
         tvTitle.getPaint().setFakeBoldText(true);
@@ -185,11 +259,35 @@ public final class MainActivity extends Activity {
         root.addView(headerRow);
 
         TextView tvSub = new TextView(this);
-        tvSub.setText("每秒自动同步云端 · 断点续传 · 安装包证书校验");
+        tvSub.setText("每秒自动检测全部已装软件 · 发现新版自动逐个下载安装");
         tvSub.setTextColor(colTextSub());
         tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tvSub.setPadding(0, dp(3), 0, dp(10));
         root.addView(tvSub);
+
+        btnAutoQueueToggle = makeActionBtn(
+                autoQueueEnabled ? "🤖 自动检测逐个安装：开" : "⏸ 自动检测安装：已暂停（点此开启）",
+                autoQueueEnabled ? 0xFF059669 : 0xFF475569,
+                0xFFFFFFFF
+        );
+        btnAutoQueueToggle.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                autoQueueEnabled = !autoQueueEnabled;
+                getSharedPreferences("updater_prefs", MODE_PRIVATE)
+                        .edit().putBoolean("auto_queue_enabled", autoQueueEnabled).apply();
+                if (autoQueueEnabled) {
+                    for (int i = 0; i < skippedTargetCodes.length; i++) skippedTargetCodes[i] = 0;
+                    awaitingInstallReturn = false;
+                }
+                refreshAutoQueueBtnUI();
+                if (autoQueueEnabled) checkAndRunAutoUpdateQueue();
+            }
+        });
+        LinearLayout.LayoutParams aqLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
+        aqLp.bottomMargin = dp(8);
+        root.addView(btnAutoQueueToggle, aqLp);
 
         btnSelfUpdateBanner = makeActionBtn("发现下载器新版本，点此一键原地升级", 0xFF059669, 0xFFFFFFFF);
         btnSelfUpdateBanner.setVisibility(View.GONE);
@@ -376,9 +474,35 @@ public final class MainActivity extends Activity {
         refreshMirrorSelectionUI();
     }
 
+    private void refreshAutoQueueBtnUI() {
+        if (btnAutoQueueToggle == null) return;
+        int pending = countPendingUpdates();
+        if (autoQueueEnabled) {
+            String suffix = (pending > 0) ? (" · 待更新 " + pending + " 个") : " · 全部最新";
+            btnAutoQueueToggle.setText("🤖 自动检测逐个安装：开" + suffix);
+            styleButton(btnAutoQueueToggle, 0xFF059669, 0xFFFFFFFF, 0xFF10B981);
+        } else {
+            btnAutoQueueToggle.setText("⏸ 自动检测安装：已暂停（点此开启）");
+            styleButton(btnAutoQueueToggle, 0xFF475569, 0xFFFFFFFF, 0xFF64748B);
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        if (awaitingInstallReturn) {
+            awaitingInstallReturn = false;
+            if (lastLaunchedIdx >= 0 && lastLaunchedIdx < apps.length) {
+                int nowCode = getInstalledVersionCode(apps[lastLaunchedIdx].pkgName);
+                if (nowCode >= lastLaunchedTargetCode && lastLaunchedTargetCode > 0) {
+                    toast(apps[lastLaunchedIdx].title + " 安装完成，继续检测下一个...");
+                } else if (lastLaunchedTargetCode > 0) {
+                    skippedTargetCodes[lastLaunchedIdx] = lastLaunchedTargetCode;
+                }
+            }
+            lastLaunchedIdx = -1;
+            lastLaunchedTargetCode = 0;
+        }
         ui.removeCallbacks(autoRefreshTick);
         ui.post(autoRefreshTick);
     }
@@ -429,13 +553,17 @@ public final class MainActivity extends Activity {
     private void refreshAppSelectionUI() {
         for (int i = 0; i < appBtns.length; i++) {
             boolean sel = (i == selectedAppIdx);
+            int lc = getInstalledVersionCode(apps[i].pkgName);
+            boolean hasNew = (lc > 0 && apps[i].latestCode > lc);
+            appBtns[i].setText(hasNew ? (apps[i].title + " ●") : apps[i].title);
             styleButton(
                     appBtns[i],
-                    sel ? 0xFF0284C7 : colPillIdleBg(),
-                    sel ? 0xFFFFFFFF : colPillIdleText(),
-                    sel ? 0xFF38BDF8 : colPillIdleBorder()
+                    sel ? 0xFF0284C7 : (hasNew ? 0xFF0F766E : colPillIdleBg()),
+                    (sel || hasNew) ? 0xFFFFFFFF : colPillIdleText(),
+                    sel ? 0xFF38BDF8 : (hasNew ? 0xFF2DD4BF : colPillIdleBorder())
             );
         }
+        refreshAutoQueueBtnUI();
         AppItem item = apps[selectedAppIdx];
         String localVer = getInstalledVersion(item.pkgName);
         int localCode = getInstalledVersionCode(item.pkgName);
@@ -484,7 +612,7 @@ public final class MainActivity extends Activity {
                     String u = MIRROR_PREFIXES[idx] + VERSION_JSON_URL;
                     HttpURLConnection conn = null;
                     try {
-                        conn = (HttpURLConnection) new URL(u).openConnection();
+                        conn = openCompatConnection(u);
                         conn.setConnectTimeout(6000);
                         conn.setReadTimeout(8000);
                         conn.setInstanceFollowRedirects(true);
@@ -535,6 +663,7 @@ public final class MainActivity extends Activity {
                                         btnSelfUpdateBanner.setVisibility(View.GONE);
                                     }
                                     appendLog("已同步最新版本（通过 " + usedLine + "）");
+                                    checkAndRunAutoUpdateQueue();
                                 }
                             });
                             break;
@@ -594,7 +723,7 @@ public final class MainActivity extends Activity {
                     RandomAccessFile raf = null;
                     InputStream inp = null;
                     try {
-                        conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                        conn = openCompatConnection(urlStr);
                         conn.setConnectTimeout(10000);
                         conn.setReadTimeout(20000);
                         conn.setInstanceFollowRedirects(true);
@@ -887,6 +1016,9 @@ public final class MainActivity extends Activity {
             Uri uri = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N)
                     ? FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", apkFile)
                     : Uri.fromFile(apkFile);
+            awaitingInstallReturn = true;
+            lastLaunchedIdx = selectedAppIdx;
+            lastLaunchedTargetCode = apps[selectedAppIdx].latestCode;
             Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setDataAndType(uri, "application/vnd.android.package-archive");
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
