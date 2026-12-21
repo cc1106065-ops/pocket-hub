@@ -178,6 +178,7 @@ internal object TabletMouseClient {
         var ds: DatagramSocket? = null
         return try {
             ds = DatagramSocket()
+            VpnBypassNet.bindDatagramDirect(appCtx, ds)
             ds.broadcast = true
             ds.soTimeout = 900
             val payload = "POCKETHUB_PAD_DISCOVER".toByteArray(Charsets.UTF_8)
@@ -218,8 +219,10 @@ internal object TabletMouseClient {
                 continue
             }
 
+            VpnBypassNet.ensureProcessBypassesVpn(appCtx)
             val sock = Socket()
             try {
+                VpnBypassNet.bindSocketDirect(appCtx, sock)
                 sock.connect(InetSocketAddress(targetIp, TCP_PORT), 1_600)
                 sock.tcpNoDelay = true
                 runCatching { sock.trafficClass = 0x10 }

@@ -4,6 +4,10 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.content.ContentValues
@@ -45,6 +49,75 @@ import java.net.URL
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+
+
+internal object VpnBypassNet {
+    private val callbackRegistered = AtomicBoolean(false)
+
+    @Suppress("DEPRECATION")
+    fun findDirectWifiNetwork(ctx: Context?): Network? {
+        if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+        return runCatching {
+            val cm = ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching null
+            var fallbackNet: Network? = null
+            val nets = cm.allNetworks
+            for (net in nets) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    return@runCatching net
+                }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) && fallbackNet == null) {
+                    fallbackNet = net
+                }
+            }
+            fallbackNet
+        }.getOrNull()
+    }
+
+    fun ensureProcessBypassesVpn(ctx: Context?) {
+        if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        runCatching {
+            val app = ctx.applicationContext
+            val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            findDirectWifiNetwork(app)?.let { wifiNet ->
+                cm.bindProcessToNetwork(wifiNet)
+            }
+            if (callbackRegistered.compareAndSet(false, true)) {
+                val req = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build()
+                cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        runCatching { cm.bindProcessToNetwork(network) }
+                    }
+                    override fun onLost(network: Network) {
+                        runCatching {
+                            val alt = findDirectWifiNetwork(app)
+                            cm.bindProcessToNetwork(alt)
+                        }
+                    }
+                })
+            }
+        }
+    }
+
+    fun bindSocketDirect(ctx: Context?, sock: Socket) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        runCatching {
+            findDirectWifiNetwork(ctx)?.bindSocket(sock)
+        }
+    }
+
+    fun bindDatagramDirect(ctx: Context?, ds: DatagramSocket) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        runCatching {
+            findDirectWifiNetwork(ctx)?.bindSocket(ds)
+        }
+    }
+}
 
 internal data class RemotePalette(
     val bg: Color = Color(0xFF090E1A),
@@ -176,6 +249,7 @@ internal object RemoteControlServer {
     fun start() {
         if (!running.compareAndSet(false, true)) return
         acquireHighPerfWifiLock()
+        VpnBypassNet.ensureProcessBypassesVpn(appCtx)
         Thread({
             runCatching {
                 val ss = ServerSocket()
@@ -469,9 +543,11 @@ internal object RemoteControlServer {
             val pcIp = prefs.getString("last_pc_ip", "")?.trim() ?: ""
             val rport = prefs.getInt("last_pc_rport", 8098)
             if (pcIp.isEmpty() || pcIp == "127.0.0.1") continue
+            VpnBypassNet.ensureProcessBypassesVpn(appCtx)
             val sock = Socket()
             var handedOff = false
             runCatching {
+                VpnBypassNet.bindSocketDirect(appCtx, sock)
                 sock.connect(InetSocketAddress(pcIp, rport), 1_800)
                 if (clients.isEmpty()) {
                     handedOff = true
@@ -502,6 +578,7 @@ internal object RemoteControlServer {
     private fun runUdpDiscoveryLoop() {
         runCatching {
             val ds = DatagramSocket(null)
+            VpnBypassNet.bindDatagramDirect(appCtx, ds)
             ds.reuseAddress = true
             ds.broadcast = true
             ds.bind(InetSocketAddress(UDP_DISCOVERY_PORT))

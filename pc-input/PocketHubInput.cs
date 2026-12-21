@@ -346,6 +346,130 @@ namespace PocketHubInput
             catch { }
         }
 
+        public static bool GetCursorPosition(out int x, out int y)
+        {
+            POINT pt = new POINT();
+            if (GetCursorPos(out pt))
+            {
+                x = pt.X;
+                y = pt.Y;
+                return true;
+            }
+            x = 0;
+            y = 0;
+            return false;
+        }
+
+        public static bool TrySwitchHoverTab(IntPtr selfHwnd, ref string lastTabKey, ref int lastTabSwitchTick)
+        {
+            try
+            {
+                if (IsLeftMouseDown()) return false;
+                if ((GetAsyncKeyState(0x02) & 0x8000) != 0) return false;
+                POINT pt = new POINT();
+                if (!GetCursorPos(out pt)) return false;
+                IntPtr child = WindowFromPoint(pt);
+                if (child == IntPtr.Zero) return false;
+                IntPtr top = GetAncestor(child, 2); // GA_ROOT
+                if (top == IntPtr.Zero) top = child;
+                if (top == IntPtr.Zero || !IsWindow(top) || top == selfHwnd) return false;
+
+                StringBuilder cls = new StringBuilder(64);
+                GetClassName(top, cls, cls.Capacity);
+                string clsName = cls.ToString();
+                if (clsName == "Progman" || clsName == "WorkerW" || clsName == "Shell_TrayWnd" || clsName == "Shell_SecondaryTrayWnd")
+                {
+                    return false;
+                }
+
+                // Always ensure the window under cursor is foreground first
+                if (top != GetForegroundWindow())
+                {
+                    ActivateWindowUnderCursor(selfHwnd);
+                }
+
+                // UI Automation check for browser/app tabs (Chrome, Edge, Electron/AI windows, etc.)
+                AutomationElement el = AutomationElement.FromPoint(new System.Windows.Point(pt.X, pt.Y));
+                if (el == null) return false;
+
+                ControlType ct = el.Current.ControlType;
+                if (ct == ControlType.Button) return false;
+
+                string elName = "";
+                try { elName = el.Current.Name ?? ""; } catch { }
+                if (elName.IndexOf("关闭", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    elName.IndexOf("Close", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    elName.IndexOf("新建标签", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    elName.IndexOf("New Tab", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return false;
+                }
+
+                AutomationElement tabEl = null;
+                AutomationElement cur = el;
+                for (int depth = 0; depth < 4 && cur != null; depth++)
+                {
+                    ControlType curType = cur.Current.ControlType;
+                    if (curType == ControlType.Button) return false;
+                    if (curType == ControlType.TabItem)
+                    {
+                        tabEl = cur;
+                        break;
+                    }
+                    cur = TreeWalker.ControlViewWalker.GetParent(cur);
+                }
+                if (tabEl == null) return false;
+
+                System.Windows.Rect rect = tabEl.Current.BoundingRectangle;
+                if (rect.IsEmpty || rect.Width <= 0 || rect.Height <= 0) return false;
+                // Exclude right-edge close (x) button area of a tab
+                if (rect.Width > 42 && pt.X > rect.Right - 28) return false;
+
+                string tabName = "";
+                try { tabName = tabEl.Current.Name ?? ""; } catch { }
+                string tabKey = top.ToInt64().ToString() + "|" + tabName + "|" + ((int)rect.Left).ToString();
+                int nowTick = Environment.TickCount;
+                if (tabKey == lastTabKey && unchecked(nowTick - lastTabSwitchTick) < 1200)
+                {
+                    return false;
+                }
+
+                bool selectedViaPattern = false;
+                object patObj;
+                if (tabEl.TryGetCurrentPattern(SelectionItemPattern.Pattern, out patObj))
+                {
+                    SelectionItemPattern sel = patObj as SelectionItemPattern;
+                    if (sel != null)
+                    {
+                        if (sel.Current.IsSelected)
+                        {
+                            lastTabKey = tabKey;
+                            return false;
+                        }
+                        try
+                        {
+                            sel.Select();
+                            Thread.Sleep(25);
+                            if (sel.Current.IsSelected)
+                            {
+                                selectedViaPattern = true;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                if (!selectedViaPattern)
+                {
+                    SendMouseButton("left", "click");
+                }
+                lastTabKey = tabKey;
+                lastTabSwitchTick = Environment.TickCount;
+                return true;
+            }
+            catch { }
+            return false;
+        }
+
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
 
@@ -880,7 +1004,7 @@ namespace PocketHubInput
             }
             else if (mode == "iflytek_f6")
             {
-                SendVoiceSingleVk(isStart ? VK_F6 : VK_ESCAPE);
+                SendVoiceSingleVk(VK_F6);
             }
             else if (mode == "doubao_ralt_space")
             {
@@ -1635,8 +1759,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 56;
-        private const string CURRENT_VERSION_NAME = "1.9.29";
+        private const int CURRENT_VERSION_CODE = 57;
+        private const string CURRENT_VERSION_NAME = "1.9.30";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -1872,6 +1996,7 @@ namespace PocketHubInput
         private volatile bool lockInputEnabled = true;
         private volatile bool autoFocusUnderCursor = true;
         private int lastHoverActivateTick = 0;
+        private volatile int lastTouchMoveTick = 0;
         private IntPtr selfHwnd = IntPtr.Zero;
         private IntPtr lockedHwnd = IntPtr.Zero;
         private string lockedTitle = "";
@@ -2244,7 +2369,7 @@ namespace PocketHubInput
             {
                 autoFocusUnderCursor = !autoFocusUnderCursor;
                 hoverItem.Checked = autoFocusUnderCursor;
-                try { trayIcon.ShowBalloonTip(1500, "光标跟手切窗口", autoFocusUnderCursor ? "已开启：光标移到任意窗口自动激活置顶" : "已关闭：需手动点击切换窗口", ToolTipIcon.Info); } catch { }
+                try { trayIcon.ShowBalloonTip(1500, "光标跟手切窗口/标签页", autoFocusUnderCursor ? "已开启：光标移到任意窗口或浏览器标签页自动切换" : "已关闭：需手动点击切换窗口", ToolTipIcon.Info); } catch { }
             };
             menu.Items.Add(hoverItem);
             menu.Items.Add("检查更新", null, delegate { CheckUpdateAsync(true); });
@@ -2287,11 +2412,7 @@ namespace PocketHubInput
 
         private void ExitApp()
         {
-            if (rctrlHeldByPhone)
-            {
-                rctrlHeldByPhone = false;
-                try { Win32Input.SendRightCtrlHold(false); } catch { }
-            }
+            rctrlHeldByPhone = false;
             forceExit = true;
             this.Close();
         }
@@ -2884,11 +3005,7 @@ namespace PocketHubInput
 
         private void CloseActiveTcp()
         {
-            if (rctrlHeldByPhone)
-            {
-                rctrlHeldByPhone = false;
-                try { Win32Input.SendRightCtrlHold(false); } catch { }
-            }
+            rctrlHeldByPhone = false;
             CloseActiveMicTcp();
             List<PhoneSession> list;
             lock (sessionsLock)
@@ -2904,6 +3021,53 @@ namespace PocketHubInput
         }
 
         private bool workersStarted = false;
+        private void HoverTabWatcherWorker()
+        {
+            int anchorX = -99999;
+            int anchorY = -99999;
+            int settleStartTick = 0;
+            bool checkedAtAnchor = false;
+            string lastTabKey = "";
+            int lastTabSwitchTick = 0;
+
+            while (!forceExit)
+            {
+                try
+                {
+                    Thread.Sleep(45);
+                    if (syncPaused || !autoFocusUnderCursor)
+                    {
+                        checkedAtAnchor = false;
+                        continue;
+                    }
+                    int nowTick = Environment.TickCount;
+                    // Only run within 2.5s of phone touchpad movement so physical PC mouse is unaffected
+                    if (unchecked(nowTick - lastTouchMoveTick) > 2500)
+                    {
+                        checkedAtAnchor = false;
+                        continue;
+                    }
+                    int cx, cy;
+                    if (!Win32Input.GetCursorPosition(out cx, out cy)) continue;
+                    int dx = cx - anchorX;
+                    int dy = cy - anchorY;
+                    if (dx * dx + dy * dy > 256) // moved > 16px
+                    {
+                        anchorX = cx;
+                        anchorY = cy;
+                        settleStartTick = nowTick;
+                        checkedAtAnchor = false;
+                    }
+                    else if (!checkedAtAnchor && unchecked(nowTick - settleStartTick) >= 130)
+                    {
+                        checkedAtAnchor = true;
+                        Win32Input.TrySwitchHoverTab(selfHwnd, ref lastTabKey, ref lastTabSwitchTick);
+                    }
+                }
+                catch { }
+            }
+        }
+
         private void StartBackgroundWorkers()
         {
             if (workersStarted) return;
@@ -2936,6 +3100,10 @@ namespace PocketHubInput
             Thread selThread = new Thread(SelectionMonitorWorker);
             selThread.IsBackground = true;
             selThread.Start();
+
+            Thread hoverTabThread = new Thread(HoverTabWatcherWorker);
+            hoverTabThread.IsBackground = true;
+            hoverTabThread.Start();
 
             Thread statsThread = new Thread(PcStatsAndClipMonitorWorker);
             statsThread.IsBackground = true;
@@ -3662,7 +3830,8 @@ namespace PocketHubInput
                                 if (autoFocusUnderCursor)
                                 {
                                     int nowTick = Environment.TickCount;
-                                    if (unchecked(nowTick - lastHoverActivateTick) > 160)
+                                    lastTouchMoveTick = nowTick;
+                                    if (unchecked(nowTick - lastHoverActivateTick) > 140)
                                     {
                                         lastHoverActivateTick = nowTick;
                                         Win32Input.ActivateWindowUnderCursor(selfHwnd);
@@ -3813,7 +3982,7 @@ namespace PocketHubInput
                         if (syncPaused) continue;
                         string code = obj.ContainsKey("code") ? Convert.ToString(obj["code"]) : "";
                         string upper = code.ToUpperInvariant();
-                        if (upper == "VOICE_RCTRL_DOWN")
+                        if (upper == "VOICE_F6_START" || upper == "VOICE_RCTRL_DOWN" || (upper == "VOICE_F6_TOGGLE" && !rctrlHeldByPhone))
                         {
                             if (!liveMicStreaming)
                             {
@@ -3839,9 +4008,9 @@ namespace PocketHubInput
                                                 SetLockTarget(fgCheck);
                                             }
                                             EnsureLockedFocusBeforeTyping();
-                                            Win32Input.SendRightCtrlHold(true);
+                                            Win32Input.TriggerVoiceImeHotkey("iflytek_f6", true);
                                         }
-                                        AppendPreview("[语音右Ctrl -> 已持续按住 (说话中...)]\r\n");
+                                        AppendPreview("[语音F6 -> 已点按 F6 开始说话]\r\n");
                                     }
                                     catch { }
                                 }));
@@ -3849,7 +4018,7 @@ namespace PocketHubInput
                                 rtDown.Start();
                             }
                         }
-                        else if (upper == "VOICE_RCTRL_UP")
+                        else if (upper == "VOICE_F6_STOP" || upper == "VOICE_RCTRL_UP" || (upper == "VOICE_F6_TOGGLE" && rctrlHeldByPhone))
                         {
                             bool wasHeld = rctrlHeldByPhone;
                             rctrlHeldByPhone = false;
@@ -3864,11 +4033,11 @@ namespace PocketHubInput
                                         Thread.Sleep(60);
                                         lock (win32InputLock)
                                         {
-                                            Win32Input.SendRightCtrlHold(false);
+                                            Win32Input.TriggerVoiceImeHotkey("iflytek_f6", false);
                                         }
                                         VirtualMicPlayer p = activeMicPlayer;
                                         if (p != null) p.ResetWaveQueue();
-                                        AppendPreview("[语音右Ctrl -> 已松开]\r\n");
+                                        AppendPreview("[语音F6 -> 已点按 F6 停止说话]\r\n");
                                     }
                                     catch { }
                                 }));
@@ -4133,7 +4302,8 @@ namespace PocketHubInput
                             if (autoFocusUnderCursor)
                             {
                                 int nowTick = Environment.TickCount;
-                                if (unchecked(nowTick - lastHoverActivateTick) > 160)
+                                lastTouchMoveTick = nowTick;
+                                if (unchecked(nowTick - lastHoverActivateTick) > 140)
                                 {
                                     lastHoverActivateTick = nowTick;
                                     Win32Input.ActivateWindowUnderCursor(selfHwnd);
