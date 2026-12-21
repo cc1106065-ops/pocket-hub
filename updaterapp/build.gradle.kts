@@ -10,8 +10,8 @@ android {
         applicationId = "com.pockethub.updater"
         minSdk = 21
         targetSdk = 34
-        versionCode = 7
-        versionName = "1.3.3"
+        versionCode = 100
+        versionName = "4.0.0"
         resourceConfigurations += listOf("zh", "zh-rCN", "en")
     }
 

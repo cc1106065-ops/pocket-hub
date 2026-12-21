@@ -863,7 +863,7 @@ public final class PcRemoteHub {
         if (updCode <= 0) {
             broadcastLine("{\"type\":\"legacy_ota_check\",\"verCode\":0,\"httpPort\":" + LanStatusServer.HTTP_PORT + ",\"push\":" + autoPush + ",\"target\":\"retroupdater\"}");
         } else {
-            int myCode = getInstalledCode(appContext != null ? appContext.getPackageName() : "com.retroclock.app", 48);
+            int myCode = getInstalledCode(appContext != null ? appContext.getPackageName() : "com.retroclock.app", 100);
             broadcastLine("{\"type\":\"legacy_ota_check\",\"verCode\":" + myCode + ",\"httpPort\":" + LanStatusServer.HTTP_PORT + ",\"push\":" + autoPush + ",\"target\":\"retroclock\"}");
         }
     }
@@ -885,6 +885,50 @@ public final class PcRemoteHub {
             }
         }
         broadcastLine("{\"type\":\"mic_stream_req\",\"active\":" + (active ? "true" : "false") + "}");
+        if (active) {
+            triggerReverseMicIfNeeded();
+        }
+    }
+
+    private void triggerReverseMicIfNeeded() {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try { Thread.sleep(350L); } catch (Throwable ignored) {}
+                if (activeMicClient != null || !running.get() || appContext == null) return;
+                String pcHost = "";
+                try {
+                    android.content.SharedPreferences sp = appContext.getSharedPreferences("retro_hub_prefs", Context.MODE_PRIVATE);
+                    pcHost = sp.getString("last_pc_ip", "");
+                    if (pcHost == null || pcHost.trim().length() == 0) {
+                        pcHost = sp.getString("wan_pc_addr", "");
+                    }
+                } catch (Throwable ignored) {}
+                if (pcHost == null || pcHost.trim().length() == 0) return;
+                String h = pcHost.trim();
+                int colon = h.lastIndexOf(':');
+                if (colon > 0) h = h.substring(0, colon).trim();
+                if (h.length() == 0 || "127.0.0.1".equals(h)) return;
+                Socket s = null;
+                try {
+                    s = new Socket();
+                    s.setTcpNoDelay(true);
+                    s.connect(new InetSocketAddress(h, 8102), 2000);
+                    if (activeMicClient != null) {
+                        try { s.close(); } catch (Throwable ignored) {}
+                        return;
+                    }
+                    activeMicClient = s;
+                    streamAudioToPc(s);
+                } catch (Throwable ignored) {
+                } finally {
+                    if (s != null) {
+                        if (activeMicClient == s) activeMicClient = null;
+                        try { s.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        }, "Retro-RevMic").start();
     }
 
     private void runMicStreamServer() {

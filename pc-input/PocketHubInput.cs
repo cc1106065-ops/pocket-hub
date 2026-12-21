@@ -2028,8 +2028,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 71;
-        private const string CURRENT_VERSION_NAME = "1.9.44";
+        private const int CURRENT_VERSION_CODE = 100;
+        private const string CURRENT_VERSION_NAME = "4.0.0";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -3365,6 +3365,10 @@ namespace PocketHubInput
             Thread otaHttpThread = new Thread(OtaHttpPullServerWorker);
             otaHttpThread.IsBackground = true;
             otaHttpThread.Start();
+
+            Thread revMicThread = new Thread(ReverseMicServerWorker);
+            revMicThread.IsBackground = true;
+            revMicThread.Start();
 
             Thread streamThread = new Thread(ScreenStreamWorker);
             streamThread.IsBackground = true;
@@ -5740,6 +5744,83 @@ namespace PocketHubInput
                 offset += n;
             }
             return true;
+        }
+
+        // 反向麦克风监听端口 8102：跨路由 NAT / 流量穿透时，手机主动推 PCM 音频流到电脑，解决小破机/华为语音波形不动问题！
+        private void ReverseMicServerWorker()
+        {
+            TcpListener listener = null;
+            try
+            {
+                listener = new TcpListener(IPAddress.Any, 8102);
+                listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                listener.Start(8);
+                while (appRunning)
+                {
+                    TcpClient incoming = null;
+                    try { incoming = listener.AcceptTcpClient(); } catch { if (!appRunning) break; Thread.Sleep(200); continue; }
+                    if (incoming == null) continue;
+                    TcpClient captured = incoming;
+                    Thread t = new Thread(new ThreadStart(delegate { HandleReverseMicClient(captured); }));
+                    t.IsBackground = true;
+                    t.Start();
+                }
+            }
+            catch { }
+            finally
+            {
+                if (listener != null) { try { listener.Stop(); } catch { } }
+            }
+        }
+
+        private void HandleReverseMicClient(TcpClient tc)
+        {
+            using (VirtualMicPlayer player = new VirtualMicPlayer())
+            {
+                try
+                {
+                    tc.NoDelay = true;
+                    tc.ReceiveBufferSize = 16384;
+                    tc.ReceiveTimeout = 6000;
+                    string cableName;
+                    int devId = VirtualMicPlayer.FindVirtualCableDeviceId(out cableName);
+                    if (devId < 0)
+                    {
+                        BroadcastLineToAllPhones("{\"type\":\"mic_stream_status\",\"ok\":false,\"msg\":\"请在电脑端点「一键安装虚拟声卡」\"}");
+                        return;
+                    }
+                    lock (micTcpLock)
+                    {
+                        if (activeMicTcp != null && activeMicTcp != tc)
+                        {
+                            try { activeMicTcp.Close(); } catch { }
+                        }
+                        activeMicTcp = tc;
+                    }
+                    NetworkStream ns = tc.GetStream();
+                    byte[] rateHdr = new byte[4];
+                    if (!ReadExactBytes(ns, rateHdr, 4)) return;
+                    int sampleRate = rateHdr[0] | (rateHdr[1] << 8) | (rateHdr[2] << 16) | (rateHdr[3] << 24);
+                    if (sampleRate < 8000 || sampleRate > 48000) sampleRate = 16000;
+                    if (!player.Open(devId, sampleRate)) return;
+                    activeMicPlayer = player;
+                    byte[] pcmBuf = new byte[1280];
+                    while (appRunning && tc.Connected)
+                    {
+                        int n = ns.Read(pcmBuf, 0, pcmBuf.Length);
+                        if (n <= 0) break;
+                        player.WritePcm(pcmBuf, n);
+                    }
+                }
+                catch { }
+                finally
+                {
+                    lock (micTcpLock) { if (activeMicTcp == tc) activeMicTcp = null; }
+                    if (activeMicPlayer == player) activeMicPlayer = null;
+                    try { tc.Close(); } catch { }
+                    player.Close();
+                }
+            }
         }
 
         private void MicStreamReceiverWorker(string phoneIp, int waveOutDevId)
