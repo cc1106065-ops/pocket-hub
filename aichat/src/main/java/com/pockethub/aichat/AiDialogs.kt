@@ -1,0 +1,770 @@
+package com.pockethub.aichat
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+internal val BgDark = Color(0xFF0B1120)
+internal val SurfaceDark = Color(0xFF111A2E)
+internal val CardDark = Color(0xFF162038)
+internal val BorderDark = Color(0xFF24324F)
+internal val AccentCyan = Color(0xFF38BDF8)
+internal val AccentBlue = Color(0xFF2563EB)
+internal val AccentTeal = Color(0xFF14B8A6)
+internal val AccentAmber = Color(0xFFF59E0B)
+internal val AccentRose = Color(0xFFF43F5E)
+internal val TextPrimary = Color(0xFFF8FAFC)
+internal val TextSecondary = Color(0xFF94A3B8)
+
+@Composable
+internal fun ProviderManagerDialog(
+    providers: List<AiProvider>,
+    activeProviderId: String,
+    onDismiss: () -> Unit,
+    onSaveProviders: (List<AiProvider>, selectedProviderId: String?) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var list by remember { mutableStateOf(providers) }
+    var editing by remember { mutableStateOf<AiProvider?>(null) }
+    var testStatus by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var fetchingId by remember { mutableStateOf<String?>(null) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.95f)
+                .fillMaxHeight(0.88f),
+            shape = RoundedCornerShape(16.dp),
+            color = SurfaceDark
+        ) {
+            Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text("API 服务商与密钥管理", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                        Text("支持 DeepSeek / Gemini / OpenAI / 硅基流动 / 中转站", color = TextSecondary, fontSize = 11.sp)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(onClick = {
+                            editing = AiProvider(
+                                id = "p_" + UUID.randomUUID().toString().take(6),
+                                name = "自定义中转站",
+                                protocol = ApiProtocol.OPENAI,
+                                baseUrl = "https://api.openai.com/v1",
+                                apiKey = "",
+                                defaultModel = "gpt-4o-mini",
+                                models = listOf("gpt-4o-mini", "gpt-4o", "deepseek-chat"),
+                                enabled = true
+                            )
+                        }) {
+                            Text("＋ 新增", color = AccentCyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        TextButton(onClick = onDismiss) {
+                            Text("关闭", color = TextSecondary, fontSize = 13.sp)
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                HorizontalDivider(color = BorderDark)
+                Spacer(Modifier.height(8.dp))
+
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(list, key = { it.id }) { p ->
+                        val isActive = p.id == activeProviderId
+                        val hasKey = p.apiKey.isNotBlank()
+                        val st = testStatus[p.id]
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (isActive) Color(0xFF172542) else CardDark)
+                                .border(1.dp, if (isActive) AccentCyan else BorderDark, RoundedCornerShape(12.dp))
+                                .padding(12.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                    Text(p.name, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Spacer(Modifier.width(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (p.protocol == ApiProtocol.GEMINI) Color(0xFF0F3D3E) else Color(0xFF1E293B))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            if (p.protocol == ApiProtocol.GEMINI) "Gemini" else "OpenAI",
+                                            color = if (p.protocol == ApiProtocol.GEMINI) AccentTeal else AccentCyan,
+                                            fontSize = 10.sp
+                                        )
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        if (hasKey) "● 已填Key" else "○ 未填Key",
+                                        color = if (hasKey) Color(0xFF4ADE80) else AccentAmber,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Switch(
+                                    checked = p.enabled,
+                                    onCheckedChange = { checked ->
+                                        list = list.map { if (it.id == p.id) it.copy(enabled = checked) else it }
+                                        onSaveProviders(list, null)
+                                    },
+                                    modifier = Modifier.height(26.dp)
+                                )
+                            }
+
+                            Spacer(Modifier.height(4.dp))
+                            Text(p.baseUrl, color = TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("默认模型：${p.defaultModel} · 共 ${p.models.size} 个模型", color = Color(0xFFCBD5E1), fontSize = 11.sp)
+
+                            if (!st.isNullOrBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(st, color = if (st.startsWith("✓")) Color(0xFF4ADE80) else AccentRose, fontSize = 11.sp)
+                            }
+
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                SmallChipButton("编辑配置", AccentBlue) { editing = p }
+                                SmallChipButton(if (isActive) "当前使用中" else "设为当前", if (isActive) AccentTeal else Color(0xFF334155)) {
+                                    onSaveProviders(list, p.id)
+                                }
+                                SmallChipButton(
+                                    if (fetchingId == p.id) "拉取中..." else "拉取模型",
+                                    Color(0xFF1E3A5F)
+                                ) {
+                                    if (fetchingId == null) {
+                                        fetchingId = p.id
+                                        scope.launch {
+                                            val res = AiApiClient.fetchModels(p)
+                                            fetchingId = null
+                                            res.onSuccess { fetched ->
+                                                val merged = (fetched + p.models).distinct()
+                                                list = list.map {
+                                                    if (it.id == p.id) it.copy(
+                                                        models = merged,
+                                                        defaultModel = it.defaultModel.ifBlank { merged.firstOrNull().orEmpty() }
+                                                    ) else it
+                                                }
+                                                onSaveProviders(list, null)
+                                                testStatus = testStatus + (p.id to "✓ 成功拉取 ${fetched.size} 个模型")
+                                            }.onFailure { err ->
+                                                testStatus = testStatus + (p.id to "✕ 拉取失败: ${err.message}")
+                                            }
+                                        }
+                                    }
+                                }
+                                SmallChipButton("测速", Color(0xFF1E293B)) {
+                                    testStatus = testStatus + (p.id to "测试连接中...")
+                                    scope.launch {
+                                        val res = AiApiClient.testProvider(p)
+                                        res.onSuccess { ms ->
+                                            testStatus = testStatus + (p.id to "✓ 连通正常 (${ms} ms)")
+                                        }.onFailure { err ->
+                                            testStatus = testStatus + (p.id to "✕ ${err.message}")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val editTarget = editing
+    if (editTarget != null) {
+        ProviderEditSubDialog(
+            provider = editTarget,
+            canDelete = list.size > 1 && list.any { it.id == editTarget.id },
+            onDismiss = { editing = null },
+            onDelete = {
+                list = list.filterNot { it.id == editTarget.id }
+                onSaveProviders(list, list.firstOrNull()?.id)
+                editing = null
+            },
+            onSave = { updated ->
+                val exists = list.any { it.id == updated.id }
+                list = if (exists) list.map { if (it.id == updated.id) updated else it } else list + updated
+                onSaveProviders(list, updated.id)
+                editing = null
+            }
+        )
+    }
+}
+
+@Composable
+private fun ProviderEditSubDialog(
+    provider: AiProvider,
+    canDelete: Boolean,
+    onDismiss: () -> Unit,
+    onDelete: () -> Unit,
+    onSave: (AiProvider) -> Unit
+) {
+    var name by remember { mutableStateOf(provider.name) }
+    var protocol by remember { mutableStateOf(provider.protocol) }
+    var baseUrl by remember { mutableStateOf(provider.baseUrl) }
+    var apiKey by remember { mutableStateOf(provider.apiKey) }
+    var showKey by remember { mutableStateOf(false) }
+    var defaultModel by remember { mutableStateOf(provider.defaultModel) }
+    var modelsText by remember { mutableStateOf(provider.models.joinToString("\n")) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceDark,
+        title = { Text("配置服务商", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("名称", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = darkFieldColors()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SmallChipButton(
+                        "OpenAI 兼容协议",
+                        if (protocol == ApiProtocol.OPENAI) AccentBlue else Color(0xFF1E293B)
+                    ) { protocol = ApiProtocol.OPENAI }
+                    SmallChipButton(
+                        "Google Gemini 原生",
+                        if (protocol == ApiProtocol.GEMINI) AccentTeal else Color(0xFF1E293B)
+                    ) { protocol = ApiProtocol.GEMINI }
+                }
+                OutlinedTextField(
+                    value = baseUrl,
+                    onValueChange = { baseUrl = it },
+                    label = { Text("API Base URL", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = darkFieldColors()
+                )
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    label = { Text("API Key (支持 sk- / AIza...)", fontSize = 12.sp) },
+                    singleLine = true,
+                    visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        Text(
+                            if (showKey) "隐藏" else "显示",
+                            color = AccentCyan,
+                            fontSize = 11.sp,
+                            modifier = Modifier.clickable { showKey = !showKey }.padding(end = 8.dp)
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = darkFieldColors()
+                )
+                OutlinedTextField(
+                    value = defaultModel,
+                    onValueChange = { defaultModel = it },
+                    label = { Text("默认模型 ID", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = darkFieldColors()
+                )
+                OutlinedTextField(
+                    value = modelsText,
+                    onValueChange = { modelsText = it },
+                    label = { Text("模型列表（每行一个，可手动增删）", fontSize = 12.sp) },
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = darkFieldColors()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val parsedModels = modelsText.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct()
+                    val def = defaultModel.trim().ifBlank { parsedModels.firstOrNull().orEmpty() }
+                    val finalModels = if (def.isNotBlank() && def !in parsedModels) listOf(def) + parsedModels else parsedModels
+                    onSave(
+                        provider.copy(
+                            name = name.trim().ifBlank { "未命名服务商" },
+                            protocol = protocol,
+                            baseUrl = baseUrl.trim(),
+                            apiKey = apiKey.trim(),
+                            defaultModel = def,
+                            models = finalModels
+                        )
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
+            ) { Text("保存") }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (canDelete) {
+                    TextButton(onClick = onDelete) { Text("删除", color = AccentRose) }
+                }
+                TextButton(onClick = onDismiss) { Text("取消", color = TextSecondary) }
+            }
+        }
+    )
+}
+
+@Composable
+internal fun ModelPickerDialog(
+    providers: List<AiProvider>,
+    activeProviderId: String,
+    activeModel: String,
+    compareEnabled: Boolean,
+    compareTargets: List<Pair<String, String>>,
+    onDismiss: () -> Unit,
+    onSelectSingle: (providerId: String, model: String) -> Unit,
+    onUpdateCompare: (enabled: Boolean, targets: List<Pair<String, String>>) -> Unit
+) {
+    var search by remember { mutableStateOf("") }
+    var multiMode by remember { mutableStateOf(compareEnabled) }
+    var picked by remember { mutableStateOf(compareTargets) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(0.94f).fillMaxHeight(0.84f),
+            shape = RoundedCornerShape(16.dp),
+            color = SurfaceDark
+        ) {
+            Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text("切换模型 / 一问多答对比", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            if (multiMode) "已选 ${picked.size}/3 个模型并发回答" else "点击任意模型立即切换",
+                            color = AccentCyan,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("一问多答", color = TextPrimary, fontSize = 12.sp)
+                        Spacer(Modifier.width(6.dp))
+                        Switch(checked = multiMode, onCheckedChange = {
+                            multiMode = it
+                            if (it && picked.isEmpty()) {
+                                picked = listOf(activeProviderId to activeModel)
+                            }
+                        })
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    placeholder = { Text("搜索模型名称，如 deepseek / gemini / gpt...", fontSize = 12.sp, color = TextSecondary) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = darkFieldColors()
+                )
+                Spacer(Modifier.height(8.dp))
+
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val enabledProviders = providers.filter { it.enabled }
+                    items(enabledProviders, key = { it.id }) { p ->
+                        val filteredModels = p.models.filter {
+                            search.isBlank() || it.contains(search, ignoreCase = true) || p.name.contains(search, ignoreCase = true)
+                        }
+                        if (filteredModels.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(CardDark)
+                                    .border(1.dp, BorderDark, RoundedCornerShape(12.dp))
+                                    .padding(10.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(p.name, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        if (p.apiKey.isNotBlank()) "已配置Key" else "未填Key",
+                                        color = if (p.apiKey.isNotBlank()) Color(0xFF4ADE80) else AccentAmber,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                filteredModels.forEach { m ->
+                                    val pair = p.id to m
+                                    val selected = if (multiMode) pair in picked else (p.id == activeProviderId && m == activeModel)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 3.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (selected) Color(0xFF1D4ED8) else Color(0xFF0F172A))
+                                            .clickable {
+                                                if (multiMode) {
+                                                    picked = if (pair in picked) {
+                                                        picked - pair
+                                                    } else if (picked.size < 3) {
+                                                        picked + pair
+                                                    } else {
+                                                        picked
+                                                    }
+                                                } else {
+                                                    onUpdateCompare(false, emptyList())
+                                                    onSelectSingle(p.id, m)
+                                                    onDismiss()
+                                                }
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(m, color = TextPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (selected) {
+                                            Text("✓", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss) { Text("取消", color = TextSecondary) }
+                    if (multiMode) {
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = {
+                                onUpdateCompare(picked.size >= 2, picked)
+                                if (picked.size == 1) {
+                                    onSelectSingle(picked[0].first, picked[0].second)
+                                }
+                                onDismiss()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
+                        ) {
+                            Text(if (picked.size >= 2) "启用 ${picked.size} 模型并发" else "确定")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AssistantMarketDialog(
+    assistants: List<AiAssistant>,
+    activeAssistantId: String,
+    onDismiss: () -> Unit,
+    onSelect: (AiAssistant) -> Unit,
+    onSaveAssistants: (List<AiAssistant>) -> Unit
+) {
+    var list by remember { mutableStateOf(assistants) }
+    var editing by remember { mutableStateOf<AiAssistant?>(null) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(0.94f).fillMaxHeight(0.84f),
+            shape = RoundedCornerShape(16.dp),
+            color = SurfaceDark
+        ) {
+            Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text("智能体助手市场", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text("内置专家角色，也可自定义 System Prompt", color = TextSecondary, fontSize = 11.sp)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(onClick = {
+                            editing = AiAssistant(
+                                id = "ast_" + UUID.randomUUID().toString().take(6),
+                                name = "自定义助手",
+                                badge = "专",
+                                systemPrompt = "你是一个专业、高效的AI助手，请直接给出清晰可落地的回答。"
+                            )
+                        }) { Text("＋ 新建", color = AccentCyan, fontSize = 13.sp) }
+                        TextButton(onClick = onDismiss) { Text("关闭", color = TextSecondary, fontSize = 13.sp) }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(list, key = { it.id }) { a ->
+                        val active = a.id == activeAssistantId
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (active) Color(0xFF172542) else CardDark)
+                                .border(1.dp, if (active) AccentCyan else BorderDark, RoundedCornerShape(12.dp))
+                                .clickable {
+                                    onSelect(a)
+                                    onDismiss()
+                                }
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (active) AccentBlue else Color(0xFF1E293B)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(a.badge.ifBlank { "问" }, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(a.name, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                                Text(a.systemPrompt, color = TextSecondary, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                            TextButton(onClick = { editing = a }) {
+                                Text("编辑", color = AccentCyan, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val target = editing
+    if (target != null) {
+        var name by remember { mutableStateOf(target.name) }
+        var badge by remember { mutableStateOf(target.badge) }
+        var prompt by remember { mutableStateOf(target.systemPrompt) }
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            containerColor = SurfaceDark,
+            title = { Text("编辑助手角色", color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = badge,
+                            onValueChange = { badge = it.take(2) },
+                            label = { Text("徽章字", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.width(80.dp),
+                            colors = darkFieldColors()
+                        )
+                        OutlinedTextField(
+                            value = name,
+                            onValueChange = { name = it },
+                            label = { Text("助手名称", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            colors = darkFieldColors()
+                        )
+                    }
+                    OutlinedTextField(
+                        value = prompt,
+                        onValueChange = { prompt = it },
+                        label = { Text("System Prompt（角色设定）", fontSize = 11.sp) },
+                        minLines = 4,
+                        maxLines = 8,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = darkFieldColors()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val updated = target.copy(
+                        name = name.trim().ifBlank { "自定义助手" },
+                        badge = badge.trim().ifBlank { "问" },
+                        systemPrompt = prompt.trim()
+                    )
+                    val exists = list.any { it.id == updated.id }
+                    list = if (exists) list.map { if (it.id == updated.id) updated else it } else list + updated
+                    onSaveAssistants(list)
+                    editing = null
+                }, colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)) { Text("保存") }
+            },
+            dismissButton = {
+                Row {
+                    if (list.size > 1 && list.any { it.id == target.id }) {
+                        TextButton(onClick = {
+                            list = list.filterNot { it.id == target.id }
+                            onSaveAssistants(list)
+                            editing = null
+                        }) { Text("删除", color = AccentRose) }
+                    }
+                    TextButton(onClick = { editing = null }) { Text("取消", color = TextSecondary) }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+internal fun ParamsTuningDialog(
+    settings: AiGlobalSettings,
+    onDismiss: () -> Unit,
+    onSave: (AiGlobalSettings) -> Unit
+) {
+    var temp by remember { mutableStateOf(settings.temperature) }
+    var topP by remember { mutableStateOf(settings.topP) }
+    var ctxTurns by remember { mutableStateOf(settings.contextTurns.toFloat()) }
+    var maxTokens by remember { mutableStateOf(settings.maxTokens.toFloat()) }
+    var stream by remember { mutableStateOf(settings.streamEnabled) }
+    var thinking by remember { mutableStateOf(settings.thinkingEnabled) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceDark,
+        title = { Text("模型参数调节", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("流式输出 (SSE 打字机)", color = TextPrimary, fontSize = 13.sp)
+                    Switch(checked = stream, onCheckedChange = { stream = it })
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("深度思考模式 (R1 / Think)", color = TextPrimary, fontSize = 13.sp)
+                        Text("DeepSeek 选 chat 时自动切 deepseek-reasoner", color = TextSecondary, fontSize = 10.sp)
+                    }
+                    Switch(checked = thinking, onCheckedChange = { thinking = it })
+                }
+
+                Text("Temperature 温度：${String.format("%.2f", temp)}", color = TextPrimary, fontSize = 12.sp)
+                Slider(value = temp, onValueChange = { temp = it }, valueRange = 0f..2f)
+
+                Text("Top-P 核采样：${String.format("%.2f", topP)}", color = TextPrimary, fontSize = 12.sp)
+                Slider(value = topP, onValueChange = { topP = it }, valueRange = 0.1f..1f)
+
+                Text("附带历史上下文轮数：${ctxTurns.toInt()} 轮", color = TextPrimary, fontSize = 12.sp)
+                Slider(value = ctxTurns, onValueChange = { ctxTurns = it }, valueRange = 1f..30f)
+
+                Text("单次最大输出 Tokens：${maxTokens.toInt()}", color = TextPrimary, fontSize = 12.sp)
+                Slider(value = maxTokens, onValueChange = { maxTokens = it }, valueRange = 512f..16384f)
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onSave(
+                        settings.copy(
+                            temperature = temp,
+                            topP = topP,
+                            contextTurns = ctxTurns.toInt(),
+                            maxTokens = maxTokens.toInt(),
+                            streamEnabled = stream,
+                            thinkingEnabled = thinking
+                        )
+                    )
+                    onDismiss()
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
+            ) { Text("应用") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", color = TextSecondary) }
+        }
+    )
+}
+
+@Composable
+internal fun SmallChipButton(
+    text: String,
+    bg: Color,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    ) {
+        Text(text, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+internal fun darkFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = TextPrimary,
+    unfocusedTextColor = TextPrimary,
+    focusedBorderColor = AccentCyan,
+    unfocusedBorderColor = BorderDark,
+    focusedLabelColor = AccentCyan,
+    unfocusedLabelColor = TextSecondary,
+    cursorColor = AccentCyan,
+    focusedContainerColor = BgDark,
+    unfocusedContainerColor = BgDark
+)

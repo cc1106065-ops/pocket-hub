@@ -83,6 +83,8 @@ public final class MainActivity extends Activity {
     private final AppItem[] apps = new AppItem[] {
             new AppItem("remote", "极速远控", "com.pockethub.remote", "RemoteControl.apk",
                     "https://github.com/" + REPO + "/releases/latest/download/RemoteControl.apk"),
+            new AppItem("aichat", "AI软件", "com.pockethub.aichat", "AiChat.apk",
+                    "https://github.com/" + REPO + "/releases/latest/download/AiChat.apk"),
             new AppItem("app", "极客中枢", "com.pockethub.app", "PocketHub.apk",
                     "https://github.com/" + REPO + "/releases/latest/download/PocketHub.apk"),
             new AppItem("cam", "独立监控", "com.pockethub.cam", "MonitorApp.apk",
@@ -129,7 +131,7 @@ public final class MainActivity extends Activity {
 
         // Header
         TextView tvTitle = new TextView(this);
-        tvTitle.setText("极速下载管理器 v1.0");
+        tvTitle.setText("极速下载管理器 v1.1");
         tvTitle.setTextColor(0xFFF8FAFC);
         tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
         tvTitle.getPaint().setFakeBoldText(true);
@@ -146,8 +148,13 @@ public final class MainActivity extends Activity {
         LinearLayout appCard = makeCard();
         appCard.addView(makeSectionLabel("1. 选择要更新的软件"));
 
-        LinearLayout appRow = new LinearLayout(this);
-        appRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout appRow1 = new LinearLayout(this);
+        appRow1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout appRow2 = new LinearLayout(this);
+        appRow2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams row2Lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        row2Lp.topMargin = dp(6);
         appBtns = new Button[apps.length];
         for (int i = 0; i < apps.length; i++) {
             final int idx = i;
@@ -163,12 +170,15 @@ public final class MainActivity extends Activity {
                     refreshAppSelectionUI();
                 }
             });
+            LinearLayout targetRow = (i < 3) ? appRow1 : appRow2;
+            int colInRow = (i < 3) ? i : (i - 3);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
-            if (i > 0) lp.leftMargin = dp(6);
-            appRow.addView(b, lp);
+            if (colInRow > 0) lp.leftMargin = dp(6);
+            targetRow.addView(b, lp);
             appBtns[i] = b;
         }
-        appCard.addView(appRow);
+        appCard.addView(appRow1);
+        appCard.addView(appRow2, row2Lp);
 
         tvVersionInfo = new TextView(this);
         tvVersionInfo.setTextColor(0xFFCBD5E1);
@@ -395,17 +405,21 @@ public final class MainActivity extends Activity {
                             apps[0].latestVer = "v" + obj.optString("remoteVersionName", "?");
                             // Always keep RemoteControl.apk direct URL so bootstrap bridge never loops back to UpdaterManager.apk
 
-                            apps[1].latestCode = obj.optInt("versionCode", 0);
-                            apps[1].latestVer = "v" + obj.optString("versionName", "?");
-                            apps[1].rawUrl = obj.optString("apkUrl", apps[1].rawUrl);
+                            apps[1].latestCode = obj.optInt("aiVersionCode", 0);
+                            apps[1].latestVer = "v" + obj.optString("aiVersionName", "?");
+                            apps[1].rawUrl = obj.optString("aiApkUrl", apps[1].rawUrl);
 
-                            apps[2].latestCode = obj.optInt("camVersionCode", 0);
-                            apps[2].latestVer = "v" + obj.optString("camVersionName", "?");
-                            apps[2].rawUrl = obj.optString("camApkUrl", apps[2].rawUrl);
+                            apps[2].latestCode = obj.optInt("versionCode", 0);
+                            apps[2].latestVer = "v" + obj.optString("versionName", "?");
+                            apps[2].rawUrl = obj.optString("apkUrl", apps[2].rawUrl);
 
-                            apps[3].latestCode = obj.optInt("printVersionCode", 0);
-                            apps[3].latestVer = "v" + obj.optString("printVersionName", "?");
-                            apps[3].rawUrl = obj.optString("printApkUrl", apps[3].rawUrl);
+                            apps[3].latestCode = obj.optInt("camVersionCode", 0);
+                            apps[3].latestVer = "v" + obj.optString("camVersionName", "?");
+                            apps[3].rawUrl = obj.optString("camApkUrl", apps[3].rawUrl);
+
+                            apps[4].latestCode = obj.optInt("printVersionCode", 0);
+                            apps[4].latestVer = "v" + obj.optString("printVersionName", "?");
+                            apps[4].rawUrl = obj.optString("printApkUrl", apps[4].rawUrl);
 
                             final String usedLine = MIRROR_NAMES[idx];
                             ok = true;

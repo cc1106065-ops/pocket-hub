@@ -1,0 +1,1147 @@
+package com.pockethub.aichat
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.util.Base64
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = AccentBlue,
+                    secondary = AccentCyan,
+                    background = BgDark,
+                    surface = SurfaceDark,
+                    onBackground = TextPrimary,
+                    onSurface = TextPrimary
+                )
+            ) {
+                AiChatRootScreen()
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AiChatRootScreen() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var appData by remember { mutableStateOf(AiStore.load(ctx)) }
+    var activeSessionId by remember {
+        mutableStateOf(appData.sessions.firstOrNull()?.id.orEmpty())
+    }
+
+    var compareEnabled by remember { mutableStateOf(false) }
+    var compareTargets by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+
+    var inputText by remember { mutableStateOf("") }
+    var pendingAttachments by remember { mutableStateOf<List<ChatAttachment>>(emptyList()) }
+    var drawerSearch by remember { mutableStateOf("") }
+
+    var showProvidersDialog by remember { mutableStateOf(false) }
+    var showModelDialog by remember { mutableStateOf(false) }
+    var showAssistantDialog by remember { mutableStateOf(false) }
+    var showParamsDialog by remember { mutableStateOf(false) }
+    var renameSessionTarget by remember { mutableStateOf<ChatSession?>(null) }
+
+    var isGenerating by remember { mutableStateOf(false) }
+    var activeJob by remember { mutableStateOf<Job?>(null) }
+    var cancelFlag by remember { mutableStateOf(AtomicBoolean(false)) }
+
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val listState = rememberLazyListState()
+
+    fun persist(updated: AiAppStateData) {
+        appData = updated
+        AiStore.save(ctx, updated)
+    }
+
+    val currentSession = appData.sessions.firstOrNull { it.id == activeSessionId }
+        ?: appData.sessions.firstOrNull()
+        ?: ChatSession(
+            id = "s_" + UUID.randomUUID().toString().take(8),
+            title = "新对话",
+            assistantId = appData.assistants.firstOrNull()?.id ?: "ast_general",
+            providerId = appData.providers.firstOrNull()?.id ?: "p_deepseek",
+            modelName = appData.providers.firstOrNull()?.defaultModel ?: "deepseek-chat"
+        )
+
+    val activeProvider = appData.providers.firstOrNull { it.id == currentSession.providerId }
+        ?: appData.providers.firstOrNull { it.enabled }
+        ?: appData.providers.first()
+
+    val activeModel = currentSession.modelName.ifBlank { activeProvider.defaultModel }
+    val activeAssistant = appData.assistants.firstOrNull { it.id == currentSession.assistantId }
+        ?: appData.assistants.first()
+
+    fun updateSession(sessionId: String, transform: (ChatSession) -> ChatSession) {
+        val nextSessions = appData.sessions.map { if (it.id == sessionId) transform(it) else it }
+        persist(appData.copy(sessions = nextSessions))
+    }
+
+    fun createNewSession(assistantId: String = activeAssistant.id) {
+        val s = ChatSession(
+            id = "s_" + UUID.randomUUID().toString().take(8),
+            title = "新对话",
+            assistantId = assistantId,
+            providerId = activeProvider.id,
+            modelName = activeModel,
+            updatedAt = System.currentTimeMillis()
+        )
+        persist(appData.copy(sessions = listOf(s) + appData.sessions))
+        activeSessionId = s.id
+    }
+
+    fun stopGeneration() {
+        cancelFlag.set(true)
+        activeJob?.cancel()
+        activeJob = null
+        isGenerating = false
+    }
+
+    fun runGeneration(sessionId: String, historyForApi: List<ChatMessage>) {
+        stopGeneration()
+        val flag = AtomicBoolean(false)
+        cancelFlag = flag
+        isGenerating = true
+
+        val targets: List<Pair<AiProvider, String>> = if (compareEnabled && compareTargets.size >= 2) {
+            compareTargets.mapNotNull { (pid, m) ->
+                val p = appData.providers.firstOrNull { it.id == pid }
+                if (p != null) p to m else null
+            }.ifEmpty { listOf(activeProvider to activeModel) }
+        } else {
+            listOf(activeProvider to activeModel)
+        }
+
+        val sessionObj = appData.sessions.firstOrNull { it.id == sessionId } ?: currentSession
+        val assistantObj = appData.assistants.firstOrNull { it.id == sessionObj.assistantId } ?: activeAssistant
+        val settingsSnapshot = appData.settings
+
+        val placeholderIds = targets.map { (prov, mdl) ->
+            val msgId = "m_" + UUID.randomUUID().toString().take(8)
+            val displayModel = if (settingsSnapshot.thinkingEnabled && mdl.equals("deepseek-chat", ignoreCase = true)) {
+                "deepseek-reasoner"
+            } else {
+                mdl
+            }
+            val placeholder = ChatMessage(
+                id = msgId,
+                role = "assistant",
+                content = "",
+                reasoning = "",
+                modelName = displayModel,
+                providerName = prov.name
+            )
+            updateSession(sessionId) { s ->
+                s.copy(messages = s.messages + placeholder, updatedAt = System.currentTimeMillis())
+            }
+            Triple(msgId, prov, mdl)
+        }
+
+        activeJob = scope.launch {
+            try {
+                placeholderIds.map { (msgId, prov, mdl) ->
+                    async {
+                        val contentBuf = StringBuilder()
+                        val reasonBuf = StringBuilder()
+                        val startNs = System.nanoTime()
+                        var reasonStartNs = 0L
+                        var reasonMs = 0L
+                        var lastUiFlush = 0L
+
+                        fun flushMessage(force: Boolean = false) {
+                            val now = System.currentTimeMillis()
+                            if (!force && now - lastUiFlush < 55L) return
+                            lastUiFlush = now
+                            val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.1)
+                            val totalChars = contentBuf.length + reasonBuf.length
+                            val speed = (totalChars / elapsedSec).toFloat()
+                            val curContent = contentBuf.toString()
+                            val curReason = reasonBuf.toString()
+                            val curReasonMs = reasonMs
+                            updateSession(sessionId) { s ->
+                                s.copy(
+                                    messages = s.messages.map { m ->
+                                        if (m.id == msgId) m.copy(
+                                            content = curContent,
+                                            reasoning = curReason,
+                                            thinkingMs = curReasonMs,
+                                            speedCps = speed
+                                        ) else m
+                                    },
+                                    updatedAt = System.currentTimeMillis()
+                                )
+                            }
+                        }
+
+                        val res = AiApiClient.streamChat(
+                            provider = prov,
+                            modelName = mdl,
+                            systemPrompt = assistantObj.systemPrompt,
+                            history = historyForApi,
+                            settings = settingsSnapshot,
+                            cancelFlag = flag
+                        ) { contentDelta, reasoningDelta ->
+                            if (reasoningDelta.isNotEmpty()) {
+                                if (reasonStartNs == 0L) reasonStartNs = System.nanoTime()
+                                reasonBuf.append(reasoningDelta)
+                                reasonMs = (System.nanoTime() - reasonStartNs) / 1_000_000L
+                            }
+                            if (contentDelta.isNotEmpty()) {
+                                contentBuf.append(contentDelta)
+                            }
+                            scope.launch(Dispatchers.Main) { flushMessage(false) }
+                        }
+
+                        withContext(Dispatchers.Main) {
+                            res.onFailure { err ->
+                                if (contentBuf.isEmpty()) {
+                                    contentBuf.append("⚠️ 请求失败：${err.message ?: "未知错误"}")
+                                } else {
+                                    contentBuf.append("\n\n⚠️ [中断: ${err.message}]")
+                                }
+                            }
+                            if (contentBuf.isEmpty() && reasonBuf.isEmpty()) {
+                                contentBuf.append(if (flag.get()) "（已停止生成）" else "（模型返回空内容）")
+                            }
+                            flushMessage(true)
+                        }
+                    }
+                }.awaitAll()
+            } finally {
+                isGenerating = false
+                activeJob = null
+            }
+        }
+    }
+
+    fun sendUserMessage(overrideText: String? = null) {
+        val text = (overrideText ?: inputText).trim()
+        val atts = pendingAttachments
+        if (text.isBlank() && atts.isEmpty()) return
+        if (isGenerating) {
+            Toast.makeText(ctx, "正在生成中，可先点击停止", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val userMsg = ChatMessage(
+            id = "u_" + UUID.randomUUID().toString().take(8),
+            role = "user",
+            content = text.ifBlank { "请分析我上传的附件内容。" },
+            attachments = atts
+        )
+
+        val sid = currentSession.id
+        val newTitle = if (currentSession.messages.isEmpty() && currentSession.title == "新对话") {
+            userMsg.content.replace("\n", " ").take(20)
+        } else {
+            currentSession.title
+        }
+
+        val updatedMessages = currentSession.messages + userMsg
+        updateSession(sid) { s ->
+            s.copy(
+                title = newTitle,
+                messages = updatedMessages,
+                updatedAt = System.currentTimeMillis()
+            )
+        }
+        if (overrideText == null) {
+            inputText = ""
+            pendingAttachments = emptyList()
+        }
+        runGeneration(sid, updatedMessages)
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                val att = loadImageAttachment(ctx, uri)
+                withContext(Dispatchers.Main) {
+                    if (att != null) {
+                        pendingAttachments = pendingAttachments + att
+                    } else {
+                        Toast.makeText(ctx, "读取图片失败", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                val att = loadTextAttachment(ctx, uri)
+                withContext(Dispatchers.Main) {
+                    if (att != null) {
+                        pendingAttachments = pendingAttachments + att
+                    } else {
+                        Toast.makeText(ctx, "仅支持文本/代码类文件（如 txt/md/json/py/kt/log）", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(currentSession.messages.size) {
+        if (currentSession.messages.isNotEmpty()) {
+            listState.animateScrollToItem(currentSession.messages.lastIndex)
+        }
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet(
+                drawerContainerColor = SurfaceDark,
+                modifier = Modifier.width(296.dp)
+            ) {
+                Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(AccentBlue),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("问", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Column {
+                                Text("AI软件", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                                Text("v1.0 · 多模型工作台", color = TextSecondary, fontSize = 10.sp)
+                            }
+                        }
+                        SmallChipButton("＋ 新对话", AccentBlue) {
+                            createNewSession()
+                            scope.launch { drawerState.close() }
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = drawerSearch,
+                        onValueChange = { drawerSearch = it },
+                        placeholder = { Text("搜索历史对话...", fontSize = 12.sp, color = TextSecondary) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = darkFieldColors()
+                    )
+                    Spacer(Modifier.height(8.dp))
+
+                    val sortedSessions = remember(appData.sessions, drawerSearch) {
+                        appData.sessions
+                            .filter { s ->
+                                drawerSearch.isBlank() ||
+                                    s.title.contains(drawerSearch, ignoreCase = true) ||
+                                    s.messages.any { it.content.contains(drawerSearch, ignoreCase = true) }
+                            }
+                            .sortedWith(compareByDescending<ChatSession> { it.pinned }.thenByDescending { it.updatedAt })
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(sortedSessions, key = { it.id }) { s ->
+                            val selected = s.id == currentSession.id
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) Color(0xFF1A2B4C) else CardDark)
+                                    .border(1.dp, if (selected) AccentCyan else BorderDark, RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        activeSessionId = s.id
+                                        scope.launch { drawerState.close() }
+                                    }
+                                    .padding(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        (if (s.pinned) "📌 " else "") + s.title,
+                                        color = TextPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text("${s.messages.size}条", color = TextSecondary, fontSize = 10.sp)
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(
+                                        if (s.pinned) "取消置顶" else "置顶",
+                                        color = AccentCyan,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.clickable {
+                                            updateSession(s.id) { it.copy(pinned = !it.pinned) }
+                                        }
+                                    )
+                                    Text(
+                                        "改名",
+                                        color = TextSecondary,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.clickable { renameSessionTarget = s }
+                                    )
+                                    Text(
+                                        "导出MD",
+                                        color = AccentTeal,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.clickable {
+                                            val r = AiStore.exportSessionMarkdown(ctx, s)
+                                            r.onSuccess { path ->
+                                                Toast.makeText(ctx, "已导出：$path", Toast.LENGTH_LONG).show()
+                                            }.onFailure { err ->
+                                                Toast.makeText(ctx, "导出失败：${err.message}", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    )
+                                    Text(
+                                        "删除",
+                                        color = AccentRose,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.clickable {
+                                            val remain = appData.sessions.filterNot { it.id == s.id }
+                                            if (remain.isEmpty()) {
+                                                val fresh = ChatSession(
+                                                    id = "s_" + UUID.randomUUID().toString().take(8),
+                                                    title = "新对话",
+                                                    assistantId = activeAssistant.id,
+                                                    providerId = activeProvider.id,
+                                                    modelName = activeModel
+                                                )
+                                                persist(appData.copy(sessions = listOf(fresh)))
+                                                activeSessionId = fresh.id
+                                            } else {
+                                                persist(appData.copy(sessions = remain))
+                                                if (activeSessionId == s.id) {
+                                                    activeSessionId = remain.first().id
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    HorizontalDivider(color = BorderDark)
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        SmallChipButton("🔑 API服务商", Color(0xFF1E3A5F)) {
+                            scope.launch { drawerState.close() }
+                            showProvidersDialog = true
+                        }
+                        SmallChipButton("🤖 助手市场", Color(0xFF1E293B)) {
+                            scope.launch { drawerState.close() }
+                            showAssistantDialog = true
+                        }
+                        SmallChipButton("⚙ 参数", Color(0xFF1E293B)) {
+                            scope.launch { drawerState.close() }
+                            showParamsDialog = true
+                        }
+                    }
+                }
+            }
+        }
+    ) {
+        Scaffold(
+            containerColor = BgDark,
+            topBar = {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SurfaceDark)
+                        .border(0.5.dp, BorderDark)
+                        .statusBarsPadding()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CardDark)
+                            .clickable { scope.launch { drawerState.open() } },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("☰", color = TextPrimary, fontSize = 18.sp)
+                    }
+
+                    Spacer(Modifier.width(8.dp))
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CardDark)
+                            .border(1.dp, if (compareEnabled) AccentTeal else BorderDark, RoundedCornerShape(10.dp))
+                            .clickable { showModelDialog = true }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                if (compareEnabled && compareTargets.size >= 2) {
+                                    "一问多答 · ${compareTargets.size} 模型并发"
+                                } else {
+                                    activeModel
+                                },
+                                color = TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text("▾", color = AccentCyan, fontSize = 13.sp)
+                        }
+                        Text(
+                            "${activeProvider.name} · ${activeAssistant.name}",
+                            color = TextSecondary,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Spacer(Modifier.width(6.dp))
+                    SmallChipButton("服务商", if (activeProvider.apiKey.isBlank()) AccentAmber else Color(0xFF1E3A5F)) {
+                        showProvidersDialog = true
+                    }
+                    Spacer(Modifier.width(5.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(AccentBlue)
+                            .clickable { createNewSession() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("＋", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            bottomBar = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SurfaceDark)
+                        .border(0.5.dp, BorderDark)
+                        .navigationBarsPadding()
+                        .imePadding()
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    if (pendingAttachments.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(bottom = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            pendingAttachments.forEachIndexed { idx, att ->
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0xFF1E293B))
+                                        .border(1.dp, AccentCyan, RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        (if (att.isImage) "🖼 " else "📎 ") + att.name.take(16),
+                                        color = TextPrimary,
+                                        fontSize = 11.sp
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        "✕",
+                                        color = AccentRose,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.clickable {
+                                            pendingAttachments = pendingAttachments.filterIndexed { i, _ -> i != idx }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(bottom = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        SmallChipButton(
+                            if (appData.settings.thinkingEnabled) "🧠 深度思考:开" else "🧠 深度思考",
+                            if (appData.settings.thinkingEnabled) Color(0xFF7C3AED) else Color(0xFF1E293B)
+                        ) {
+                            persist(
+                                appData.copy(
+                                    settings = appData.settings.copy(thinkingEnabled = !appData.settings.thinkingEnabled)
+                                )
+                            )
+                        }
+                        SmallChipButton(
+                            if (compareEnabled && compareTargets.size >= 2) "⚖ 一问多答(${compareTargets.size})" else "⚖ 一问多答",
+                            if (compareEnabled && compareTargets.size >= 2) AccentTeal else Color(0xFF1E293B)
+                        ) {
+                            showModelDialog = true
+                        }
+                        SmallChipButton("🤖 助手", Color(0xFF1E293B)) { showAssistantDialog = true }
+                        SmallChipButton("🖼 图片", Color(0xFF1E293B)) { imagePicker.launch("image/*") }
+                        SmallChipButton("📎 文件", Color(0xFF1E293B)) { filePicker.launch("*/*") }
+                        SmallChipButton("⚙ 参数", Color(0xFF1E293B)) { showParamsDialog = true }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        OutlinedTextField(
+                            value = inputText,
+                            onValueChange = { inputText = it },
+                            placeholder = {
+                                Text(
+                                    "向 ${activeModel} 提问...（支持代码/图片/文件）",
+                                    fontSize = 13.sp,
+                                    color = TextSecondary
+                                )
+                            },
+                            maxLines = 5,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = darkFieldColors()
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(if (isGenerating) AccentRose else AccentBlue)
+                                .clickable {
+                                    if (isGenerating) stopGeneration() else sendUserMessage()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                if (isGenerating) "■" else "▶",
+                                color = Color.White,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        ) { padding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+            ) {
+                if (currentSession.messages.isEmpty()) {
+                    WelcomeEmptyState(
+                        provider = activeProvider,
+                        model = activeModel,
+                        assistant = activeAssistant,
+                        onOpenProviders = { showProvidersDialog = true },
+                        onQuickPrompt = { prompt -> sendUserMessage(prompt) }
+                    )
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(currentSession.messages, key = { it.id }) { msg ->
+                            ChatMessageCard(
+                                msg = msg,
+                                onCopy = {
+                                    copyToClipboard(ctx, msg.content)
+                                    Toast.makeText(ctx, "已复制内容", Toast.LENGTH_SHORT).show()
+                                },
+                                onRegenerate = {
+                                    val idx = currentSession.messages.indexOfFirst { it.id == msg.id }
+                                    if (idx >= 0) {
+                                        val lastUserIdx = currentSession.messages.take(idx).indexOfLast { it.role == "user" }
+                                        if (lastUserIdx >= 0) {
+                                            val trimmed = currentSession.messages.take(lastUserIdx + 1)
+                                            updateSession(currentSession.id) { it.copy(messages = trimmed) }
+                                            runGeneration(currentSession.id, trimmed)
+                                        }
+                                    }
+                                },
+                                onEditResend = {
+                                    if (msg.role == "user") {
+                                        inputText = msg.content
+                                        val idx = currentSession.messages.indexOfFirst { it.id == msg.id }
+                                        if (idx >= 0) {
+                                            val before = currentSession.messages.take(idx)
+                                            updateSession(currentSession.id) { it.copy(messages = before) }
+                                        }
+                                    }
+                                },
+                                onDelete = {
+                                    updateSession(currentSession.id) { s ->
+                                        s.copy(messages = s.messages.filterNot { it.id == msg.id })
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showProvidersDialog) {
+        ProviderManagerDialog(
+            providers = appData.providers,
+            activeProviderId = activeProvider.id,
+            onDismiss = { showProvidersDialog = false },
+            onSaveProviders = { updatedProviders, selectedPid ->
+                val nextSessions = if (selectedPid != null) {
+                    val chosen = updatedProviders.firstOrNull { it.id == selectedPid }
+                    appData.sessions.map { s ->
+                        if (s.id == currentSession.id && chosen != null) {
+                            s.copy(providerId = chosen.id, modelName = chosen.defaultModel)
+                        } else s
+                    }
+                } else appData.sessions
+                persist(appData.copy(providers = updatedProviders, sessions = nextSessions))
+            }
+        )
+    }
+
+    if (showModelDialog) {
+        ModelPickerDialog(
+            providers = appData.providers,
+            activeProviderId = activeProvider.id,
+            activeModel = activeModel,
+            compareEnabled = compareEnabled,
+            compareTargets = compareTargets,
+            onDismiss = { showModelDialog = false },
+            onSelectSingle = { pid, m ->
+                updateSession(currentSession.id) { it.copy(providerId = pid, modelName = m) }
+            },
+            onUpdateCompare = { en, targets ->
+                compareEnabled = en
+                compareTargets = targets
+            }
+        )
+    }
+
+    if (showAssistantDialog) {
+        AssistantMarketDialog(
+            assistants = appData.assistants,
+            activeAssistantId = activeAssistant.id,
+            onDismiss = { showAssistantDialog = false },
+            onSelect = { ast ->
+                updateSession(currentSession.id) { it.copy(assistantId = ast.id) }
+            },
+            onSaveAssistants = { updated ->
+                persist(appData.copy(assistants = updated))
+            }
+        )
+    }
+
+    if (showParamsDialog) {
+        ParamsTuningDialog(
+            settings = appData.settings,
+            onDismiss = { showParamsDialog = false },
+            onSave = { nextSettings ->
+                persist(appData.copy(settings = nextSettings))
+            }
+        )
+    }
+
+    val renameTarget = renameSessionTarget
+    if (renameTarget != null) {
+        var titleText by remember(renameTarget.id) { mutableStateOf(renameTarget.title) }
+        AlertDialog(
+            onDismissRequest = { renameSessionTarget = null },
+            containerColor = SurfaceDark,
+            title = { Text("重命名对话", color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = titleText,
+                    onValueChange = { titleText = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = darkFieldColors()
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val t = titleText.trim().ifBlank { "新对话" }
+                    updateSession(renameTarget.id) { it.copy(title = t) }
+                    renameSessionTarget = null
+                }, colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameSessionTarget = null }) { Text("取消", color = TextSecondary) }
+            }
+        )
+    }
+}
+
+@Composable
+private fun WelcomeEmptyState(
+    provider: AiProvider,
+    model: String,
+    assistant: AiAssistant,
+    onOpenProviders: () -> Unit,
+    onQuickPrompt: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(68.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(AccentBlue),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("问", color = Color.White, fontSize = 36.sp, fontWeight = FontWeight.ExtraBold)
+        }
+        Spacer(Modifier.height(12.dp))
+        Text("AI软件 · 随身多模型工作台", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "当前：${provider.name} / $model · 助手：${assistant.name}",
+            color = TextSecondary,
+            fontSize = 12.sp
+        )
+
+        if (provider.apiKey.isBlank()) {
+            Spacer(Modifier.height(14.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF2B1D0E))
+                    .border(1.dp, AccentAmber, RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenProviders)
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("尚未配置 ${provider.name} 的 API Key", color = AccentAmber, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("点此填入 DeepSeek / Gemini / OpenAI 等任意密钥即可开始对话", color = Color(0xFFFDE68A), fontSize = 11.sp)
+                }
+                Text("去配置 →", color = AccentAmber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        Spacer(Modifier.height(18.dp))
+        val quickPrompts = listOf(
+            "帮我写一段高效清晰的 Python 脚本来批量整理文件",
+            "对比 DeepSeek、Gemini 和 GPT 各自最擅长的场景",
+            "帮我把这段想法润色成逻辑清晰、有说服力的表达",
+            "用通俗的比喻讲清楚 Transformer 注意力机制"
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            quickPrompts.forEach { q ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(CardDark)
+                        .border(1.dp, BorderDark, RoundedCornerShape(10.dp))
+                        .clickable { onQuickPrompt(q) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Text(q, color = Color(0xFFCBD5E1), fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatMessageCard(
+    msg: ChatMessage,
+    onCopy: () -> Unit,
+    onRegenerate: () -> Unit,
+    onEditResend: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val isUser = msg.role == "user"
+    var expandReasoning by remember(msg.id) { mutableStateOf(true) }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(if (isUser) 0.88f else 1f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (isUser) Color(0xFF1D4ED8) else CardDark)
+                .border(1.dp, if (isUser) Color(0xFF3B82F6) else BorderDark, RoundedCornerShape(14.dp))
+                .padding(12.dp)
+        ) {
+            if (!isUser) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "${msg.providerName.ifBlank { "AI" }} · ${msg.modelName.ifBlank { "model" }}",
+                        color = AccentCyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (msg.speedCps > 0.1f) {
+                        Text(
+                            "${String.format("%.1f", msg.speedCps)} 字/s",
+                            color = TextSecondary,
+                            fontSize = 10.sp
+                        )
+                    }
+                }
+            }
+
+            if (msg.attachments.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    msg.attachments.forEach { att ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color(0x33000000))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                (if (att.isImage) "🖼 " else "📎 ") + att.name,
+                                color = Color.White,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (!isUser && msg.reasoning.isNotBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF0E172A))
+                        .border(1.dp, Color(0xFF312E81), RoundedCornerShape(10.dp))
+                        .padding(9.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { expandReasoning = !expandReasoning },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val secStr = if (msg.thinkingMs > 0) String.format("%.1fs", msg.thinkingMs / 1000.0) else ""
+                        Text(
+                            "🧠 深度思考过程 $secStr",
+                            color = Color(0xFFA78BFA),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            if (expandReasoning) "收起 ▾" else "展开 ▸",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    if (expandReasoning) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            msg.reasoning,
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp
+                        )
+                    }
+                }
+            }
+
+            if (isUser) {
+                Text(msg.content, color = Color.White, fontSize = 14.sp, lineHeight = 21.sp)
+            } else {
+                if (msg.content.isBlank() && msg.reasoning.isBlank()) {
+                    Text("思考中...", color = TextSecondary, fontSize = 13.sp)
+                } else if (msg.content.isNotBlank()) {
+                    AiMarkdownView(text = msg.content, modifier = Modifier.fillMaxWidth())
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "复制",
+                    color = if (isUser) Color(0xFFDBEAFE) else TextSecondary,
+                    fontSize = 11.sp,
+                    modifier = Modifier.clickable(onClick = onCopy).padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+                if (isUser) {
+                    Text(
+                        "编辑重发",
+                        color = Color(0xFFDBEAFE),
+                        fontSize = 11.sp,
+                        modifier = Modifier.clickable(onClick = onEditResend).padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                } else {
+                    Text(
+                        "重新生成",
+                        color = AccentCyan,
+                        fontSize = 11.sp,
+                        modifier = Modifier.clickable(onClick = onRegenerate).padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                Text(
+                    "删除",
+                    color = if (isUser) Color(0xFFFECDD3) else AccentRose,
+                    fontSize = 11.sp,
+                    modifier = Modifier.clickable(onClick = onDelete).padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+private fun copyToClipboard(ctx: Context, text: String) {
+    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+    cm?.setPrimaryClip(ClipData.newPlainText("ai_reply", text))
+}
+
+private fun queryDisplayName(ctx: Context, uri: Uri): String {
+    var name = "attachment"
+    runCatching {
+        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) name = c.getString(idx) ?: name
+            }
+        }
+    }
+    return name
+}
+
+private fun loadImageAttachment(ctx: Context, uri: Uri): ChatAttachment? {
+    return runCatching {
+        val name = queryDisplayName(ctx, uri)
+        val rawBytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+        val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return null
+        val maxSide = 1280
+        val scaled = if (bmp.width > maxSide || bmp.height > maxSide) {
+            val ratio = minOf(maxSide.toFloat() / bmp.width, maxSide.toFloat() / bmp.height)
+            Bitmap.createScaledBitmap(bmp, (bmp.width * ratio).toInt().coerceAtLeast(1), (bmp.height * ratio).toInt().coerceAtLeast(1), true)
+        } else bmp
+        val baos = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+        val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+        ChatAttachment(name = name, mime = "image/jpeg", isImage = true, base64 = b64)
+    }.getOrNull()
+}
+
+private fun loadTextAttachment(ctx: Context, uri: Uri): ChatAttachment? {
+    return runCatching {
+        val name = queryDisplayName(ctx, uri)
+        val mime = ctx.contentResolver.getType(uri) ?: "text/plain"
+        val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+        if (bytes.isEmpty()) return null
+        val sampleLen = minOf(bytes.size, 512)
+        var nonText = 0
+        for (i in 0 until sampleLen) {
+            val b = bytes[i].toInt() and 0xFF
+            if (b == 0) nonText++
+        }
+        if (nonText > 4) return null
+        val text = String(bytes, Charsets.UTF_8).take(24000)
+        ChatAttachment(name = name, mime = mime, isImage = false, textContent = text)
+    }.getOrNull()
+}

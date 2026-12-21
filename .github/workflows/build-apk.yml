@@ -29,7 +29,7 @@ jobs:
       - name: Build All APKs (RemoteControl + PocketHub + MonitorApp + DirectPrint)
         run: |
           set -o pipefail
-          if ! gradle :remoteapp:assembleDebug :updaterapp:assembleDebug :app:assembleDebug :camapp:assembleDebug :printapp:assembleDebug --no-daemon 2>&1 | tee gradle_build.log; then
+          if ! gradle :remoteapp:assembleDebug :updaterapp:assembleDebug :aichat:assembleDebug :app:assembleDebug :camapp:assembleDebug :printapp:assembleDebug --no-daemon 2>&1 | tee gradle_build.log; then
             echo "### Gradle 编译报错详情" >> "$GITHUB_STEP_SUMMARY"
             echo '```text' >> "$GITHUB_STEP_SUMMARY"
             grep -E "e: file:|FAILURE:|> Task .* FAILED|What went wrong|Cannot |Unresolved |Exception:" gradle_build.log | tail -n 45 >> "$GITHUB_STEP_SUMMARY" || tail -n 45 gradle_build.log >> "$GITHUB_STEP_SUMMARY"
@@ -55,6 +55,8 @@ jobs:
           CAM_NAME=$(grep -E 'versionName\s*=' camapp/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           PRINT_CODE=$(grep -E 'versionCode\s*=' printapp/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
           PRINT_NAME=$(grep -E 'versionName\s*=' printapp/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          AI_CODE=$(grep -E 'versionCode\s*=' aichat/build.gradle.kts | head -n 1 | grep -oE '[0-9]+')
+          AI_NAME=$(grep -E 'versionName\s*=' aichat/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           PC_CODE=$(grep -E 'CURRENT_VERSION_CODE\s*=' pc-input/PocketHubInput.cs | head -n 1 | grep -oE '[0-9]+' || echo 1)
           PC_NAME=$(grep -E 'CURRENT_VERSION_NAME\s*=' pc-input/PocketHubInput.cs | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || echo "1.0.0")
           cp remoteapp/build/outputs/apk/debug/remoteapp-debug.apk RemoteControl.apk
@@ -70,7 +72,11 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk PocketHub.apk
           cp camapp/build/outputs/apk/debug/camapp-debug.apk MonitorApp.apk
           cp printapp/build/outputs/apk/debug/printapp-debug.apk DirectPrint.apk
-          ls -lh RemoteControl.apk UpdaterManager.apk PocketHub.apk MonitorApp.apk DirectPrint.apk
+          cp aichat/build/outputs/apk/debug/aichat-debug.apk AiChat.apk
+          if [ -n "$APKSIGNER" ] && [ -f "app/pockethub.jks" ]; then
+            "$APKSIGNER" sign --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled false --v4-signing-enabled false --ks app/pockethub.jks --ks-key-alias focusflow --ks-pass pass:focusflow2026 --key-pass pass:focusflow2026 AiChat.apk
+          fi
+          ls -lh RemoteControl.apk UpdaterManager.apk AiChat.apk PocketHub.apk MonitorApp.apk DirectPrint.apk
           cat <<EOF > version.json
           {
             "versionCode": ${APP_CODE},
@@ -85,6 +91,9 @@ jobs:
             "printVersionCode": ${PRINT_CODE},
             "printVersionName": "${PRINT_NAME}",
             "printApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/DirectPrint.apk",
+            "aiVersionCode": ${AI_CODE},
+            "aiVersionName": "${AI_NAME}",
+            "aiApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/AiChat.apk",
             "pcInputVersionCode": ${PC_CODE},
             "pcInputVersionName": "${PC_NAME}",
             "pcInputExeUrl": "https://github.com/${{ github.repository }}/releases/latest/download/PocketHubInput.exe",
@@ -100,6 +109,7 @@ jobs:
           path: |
             RemoteControl.apk
             UpdaterManager.apk
+            AiChat.apk
             PocketHub.apk
             MonitorApp.apk
             DirectPrint.apk
@@ -121,6 +131,7 @@ jobs:
           files: |
             RemoteControl.apk
             UpdaterManager.apk
+            AiChat.apk
             PocketHub.apk
             MonitorApp.apk
             DirectPrint.apk
