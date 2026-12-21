@@ -194,6 +194,9 @@ namespace PocketHubInput
         private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
         [DllImport("user32.dll")]
+        private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        [DllImport("user32.dll")]
         private static extern uint MapVirtualKey(uint uCode, uint uMapType);
 
         [DllImport("user32.dll")]
@@ -900,7 +903,10 @@ namespace PocketHubInput
 
         private static bool IsExtendedKey(ushort vk)
         {
-            return vk == VK_DELETE || vk == VK_LWIN || vk == VK_SNAPSHOT || vk == VK_RMENU || vk == VK_RCONTROL;
+            return vk == VK_DELETE || vk == VK_LWIN || vk == VK_SNAPSHOT || vk == VK_RMENU || vk == VK_RCONTROL
+                || vk == VK_LEFT || vk == VK_RIGHT
+                || vk == VK_VOLUME_MUTE || vk == VK_VOLUME_DOWN || vk == VK_VOLUME_UP
+                || vk == VK_MEDIA_NEXT_TRACK || vk == VK_MEDIA_PREV_TRACK || vk == VK_MEDIA_PLAY_PAUSE;
         }
 
         private static INPUT MakeVk(ushort vk, bool keyUp)
@@ -1192,60 +1198,127 @@ namespace PocketHubInput
             int GetScalar(out float level);
             int S7(); int S8(); int S9(); int S10();
             int SetMuted([MarshalAs(UnmanagedType.Bool)] bool muted, ref Guid ctx);
+            int GetMuted([MarshalAs(UnmanagedType.Bool)] out bool muted);
         }
 
-        public static void StepMasterVolumeByOne(int delta)
+        private static void SendKeybdEventTap(ushort vk, int holdMs)
         {
-            object rawEnum = null;
-            IAudioDev dev = null;
-            object rawVol = null;
-            try
+            byte scan = (byte)MapVirtualKey(vk, 0);
+            uint ext = IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0u;
+            keybd_event((byte)vk, scan, ext, UIntPtr.Zero);
+            Thread.Sleep(holdMs < 20 ? 20 : holdMs);
+            keybd_event((byte)vk, scan, ext | KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+
+        private static void SendSingleVkHold(ushort vk, int holdMs)
+        {
+            SendKeyEvent(vk, false);
+            Thread.Sleep(holdMs < 20 ? 20 : holdMs);
+            SendKeyEvent(vk, true);
+        }
+
+        public static int StepMasterVolumeByOne(int delta)
+        {
+            int[] roles = new int[] { 0, 1 };
+            for (int r = 0; r < roles.Length; r++)
             {
-                Type t = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
-                rawEnum = Activator.CreateInstance(t);
-                IAudioDevEnum en = rawEnum as IAudioDevEnum;
-                if (en != null && en.GetDefault(0, 1, out dev) == 0 && dev != null)
+                object rawEnum = null;
+                IAudioDev dev = null;
+                object rawVol = null;
+                try
                 {
-                    Guid volIid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
-                    if (dev.OpenEndpoint(ref volIid, 23, IntPtr.Zero, out rawVol) == 0 && rawVol != null)
+                    Type t = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
+                    rawEnum = Activator.CreateInstance(t);
+                    IAudioDevEnum en = rawEnum as IAudioDevEnum;
+                    if (en != null && en.GetDefault(0, roles[r], out dev) == 0 && dev != null)
                     {
-                        IAudioVolCtrl vc = rawVol as IAudioVolCtrl;
-                        if (vc != null)
+                        Guid volIid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
+                        if (dev.OpenEndpoint(ref volIid, 23, IntPtr.Zero, out rawVol) == 0 && rawVol != null)
                         {
-                            float cur = 0f;
-                            if (vc.GetScalar(out cur) == 0)
+                            IAudioVolCtrl vc = rawVol as IAudioVolCtrl;
+                            if (vc != null)
                             {
-                                int pct = (int)Math.Round(cur * 100.0f);
-                                int nextPct = pct + delta;
-                                if (nextPct < 0) nextPct = 0;
-                                if (nextPct > 100) nextPct = 100;
-                                Guid ctx = Guid.Empty;
-                                if (delta > 0) vc.SetMuted(false, ref ctx);
-                                vc.SetScalar(nextPct / 100.0f, ref ctx);
-                                return;
+                                float cur = 0f;
+                                if (vc.GetScalar(out cur) == 0)
+                                {
+                                    int pct = (int)Math.Round(cur * 100.0f);
+                                    int nextPct = pct + delta;
+                                    if (nextPct < 0) nextPct = 0;
+                                    if (nextPct > 100) nextPct = 100;
+                                    Guid ctx = Guid.Empty;
+                                    if (delta > 0) vc.SetMuted(false, ref ctx);
+                                    vc.SetScalar(nextPct / 100.0f, ref ctx);
+                                    return nextPct;
+                                }
                             }
                         }
                     }
                 }
+                catch { }
+                finally
+                {
+                    try { if (rawVol != null) Marshal.ReleaseComObject(rawVol); } catch { }
+                    try { if (dev != null) Marshal.ReleaseComObject(dev); } catch { }
+                    try { if (rawEnum != null) Marshal.ReleaseComObject(rawEnum); } catch { }
+                }
             }
-            catch { }
-            finally
-            {
-                try { if (rawVol != null) Marshal.ReleaseComObject(rawVol); } catch { }
-                try { if (dev != null) Marshal.ReleaseComObject(dev); } catch { }
-                try { if (rawEnum != null) Marshal.ReleaseComObject(rawEnum); } catch { }
-            }
-            SendSingleVk(delta > 0 ? VK_VOLUME_UP : VK_VOLUME_DOWN);
+            SendKeybdEventTap(delta > 0 ? VK_VOLUME_UP : VK_VOLUME_DOWN, 30);
+            return -1;
         }
 
-        public static void SendSpecialKey(string code)
+        public static int ToggleMasterMute()
         {
-            if (string.IsNullOrEmpty(code)) return;
+            int[] roles = new int[] { 0, 1 };
+            for (int r = 0; r < roles.Length; r++)
+            {
+                object rawEnum = null;
+                IAudioDev dev = null;
+                object rawVol = null;
+                try
+                {
+                    Type t = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
+                    rawEnum = Activator.CreateInstance(t);
+                    IAudioDevEnum en = rawEnum as IAudioDevEnum;
+                    if (en != null && en.GetDefault(0, roles[r], out dev) == 0 && dev != null)
+                    {
+                        Guid volIid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
+                        if (dev.OpenEndpoint(ref volIid, 23, IntPtr.Zero, out rawVol) == 0 && rawVol != null)
+                        {
+                            IAudioVolCtrl vc = rawVol as IAudioVolCtrl;
+                            if (vc != null)
+                            {
+                                bool curMute = false;
+                                if (vc.GetMuted(out curMute) == 0)
+                                {
+                                    bool nextMute = !curMute;
+                                    Guid ctx = Guid.Empty;
+                                    vc.SetMuted(nextMute, ref ctx);
+                                    return nextMute ? 1 : 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    try { if (rawVol != null) Marshal.ReleaseComObject(rawVol); } catch { }
+                    try { if (dev != null) Marshal.ReleaseComObject(dev); } catch { }
+                    try { if (rawEnum != null) Marshal.ReleaseComObject(rawEnum); } catch { }
+                }
+            }
+            SendKeybdEventTap(VK_VOLUME_MUTE, 35);
+            return -1;
+        }
+
+        public static string SendSpecialKeyWithReport(string code)
+        {
+            if (string.IsNullOrEmpty(code)) return "";
             string upper = code.ToUpperInvariant();
             if (upper == "ENTER") SendSingleVk(VK_RETURN);
             else if (upper == "BACKSPACE") SendSingleVk(VK_BACK);
             else if (upper == "TAB") SendSingleVk(VK_TAB);
-            else if (upper == "ESC") SendSingleVk(VK_ESCAPE);
+            else if (upper == "ESC") { SendSingleVkHold(VK_ESCAPE, 35); return "已发退出/ESC"; }
             else if (upper == "DELETE") SendSingleVk(VK_DELETE);
             else if (upper == "REFRESH") SendSingleVk(VK_F5);
             else if (upper == "SELECT_ALL") SendCombo(new ushort[] { VK_CONTROL }, VK_A);
@@ -1265,21 +1338,51 @@ namespace PocketHubInput
             else if (upper == "SAVE") SendCombo(new ushort[] { VK_CONTROL }, VK_S);
             else if (upper == "SHOW_DESKTOP") SendCombo(new ushort[] { VK_LWIN }, VK_D);
             else if (upper == "SNIP_TOOL") SendCombo(new ushort[] { VK_LWIN, VK_SHIFT }, VK_S);
-            else if (upper == "MEDIA_PLAY_PAUSE") SendSingleVk(VK_MEDIA_PLAY_PAUSE);
-            else if (upper == "MEDIA_NEXT") SendSingleVk(VK_MEDIA_NEXT_TRACK);
-            else if (upper == "MEDIA_PREV") SendSingleVk(VK_MEDIA_PREV_TRACK);
-            else if (upper == "VOL_UP") SendSingleVk(VK_VOLUME_UP);
-            else if (upper == "VOL_DOWN") SendSingleVk(VK_VOLUME_DOWN);
-            else if (upper == "VOL_MUTE") SendSingleVk(VK_VOLUME_MUTE);
-            else if (upper == "VOL_UP_1") StepMasterVolumeByOne(1);
-            else if (upper == "VOL_DOWN_1") StepMasterVolumeByOne(-1);
-            else if (upper == "SPACE") SendSingleVk(VK_SPACE);
-            else if (upper == "KEY_F") SendSingleVk(VK_F);
-            else if (upper == "VIDEO_REWIND_10") { SendSingleVk(VK_LEFT); Thread.Sleep(35); SendSingleVk(VK_LEFT); }
-            else if (upper == "VIDEO_FORWARD_10") { SendSingleVk(VK_RIGHT); Thread.Sleep(35); SendSingleVk(VK_RIGHT); }
-            else if (upper == "VIDEO_REWIND_5") SendSingleVk(VK_LEFT);
-            else if (upper == "VIDEO_FORWARD_5") SendSingleVk(VK_RIGHT);
-            else if (upper == "BOSS_KEY") { SendSingleVk(VK_VOLUME_MUTE); SendCombo(new ushort[] { VK_LWIN }, VK_D); }
+            else if (upper == "MEDIA_PLAY_PAUSE") { SendKeybdEventTap(VK_MEDIA_PLAY_PAUSE, 35); return "已发播放/暂停"; }
+            else if (upper == "MEDIA_NEXT") { SendKeybdEventTap(VK_MEDIA_NEXT_TRACK, 35); return "下一曲"; }
+            else if (upper == "MEDIA_PREV") { SendKeybdEventTap(VK_MEDIA_PREV_TRACK, 35); return "上一曲"; }
+            else if (upper == "VOL_UP") { SendKeybdEventTap(VK_VOLUME_UP, 30); return "系统音量+"; }
+            else if (upper == "VOL_DOWN") { SendKeybdEventTap(VK_VOLUME_DOWN, 30); return "系统音量-"; }
+            else if (upper == "VOL_MUTE")
+            {
+                int m = ToggleMasterMute();
+                return m == 1 ? "已静音" : (m == 0 ? "已取消静音" : "已切换静音");
+            }
+            else if (upper == "VOL_UP_1")
+            {
+                int v = StepMasterVolumeByOne(1);
+                return v >= 0 ? ("音量 -> " + v + "%") : "音量 +1";
+            }
+            else if (upper == "VOL_DOWN_1")
+            {
+                int v = StepMasterVolumeByOne(-1);
+                return v >= 0 ? ("音量 -> " + v + "%") : "音量 -1";
+            }
+            else if (upper == "SPACE") { SendSingleVkHold(VK_SPACE, 35); return "已发空格暂停/播放"; }
+            else if (upper == "KEY_F") { SendSingleVkHold(VK_F, 35); return "已发全屏切换 (F)"; }
+            else if (upper == "VIDEO_REWIND_10")
+            {
+                SendKeybdEventTap(VK_LEFT, 35);
+                Thread.Sleep(45);
+                SendKeybdEventTap(VK_LEFT, 35);
+                return "已倒退10秒 (←×2)";
+            }
+            else if (upper == "VIDEO_FORWARD_10")
+            {
+                SendKeybdEventTap(VK_RIGHT, 35);
+                Thread.Sleep(45);
+                SendKeybdEventTap(VK_RIGHT, 35);
+                return "已快进10秒 (→×2)";
+            }
+            else if (upper == "VIDEO_REWIND_5") { SendKeybdEventTap(VK_LEFT, 35); return "已倒退5秒 (←)"; }
+            else if (upper == "VIDEO_FORWARD_5") { SendKeybdEventTap(VK_RIGHT, 35); return "已快进5秒 (→)"; }
+            else if (upper == "BOSS_KEY") { ToggleMasterMute(); SendCombo(new ushort[] { VK_LWIN }, VK_D); return "老板键"; }
+            return "";
+        }
+
+        public static void SendSpecialKey(string code)
+        {
+            SendSpecialKeyWithReport(code);
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -1838,7 +1941,7 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 59;
+        private const int CURRENT_VERSION_CODE = 60;
         private const string CURRENT_VERSION_NAME = "1.9.32";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
@@ -4276,14 +4379,27 @@ namespace PocketHubInput
                         }
                         else
                         {
+                            bool isMediaKey = upper.StartsWith("VIDEO_") || upper.StartsWith("MEDIA_") || upper.StartsWith("VOL_") || upper == "KEY_F" || upper == "SPACE" || upper == "ESC";
+                            string mediaReport = "";
                             lock (win32InputLock)
                             {
                                 IntPtr fgNow = Win32Input.GetForegroundWindow();
-                                if (fgNow == IntPtr.Zero || fgNow == selfHwnd)
+                                if (isMediaKey)
+                                {
+                                    if (!upper.StartsWith("VOL_") && !upper.StartsWith("MEDIA_") && (fgNow == IntPtr.Zero || fgNow == selfHwnd))
+                                    {
+                                        Win32Input.ActivateWindowUnderCursor(selfHwnd);
+                                    }
+                                }
+                                else if (fgNow == IntPtr.Zero || fgNow == selfHwnd)
                                 {
                                     EnsureLockedFocusBeforeTyping();
                                 }
-                                Win32Input.SendSpecialKey(code);
+                                mediaReport = Win32Input.SendSpecialKeyWithReport(code);
+                            }
+                            if (isMediaKey && !string.IsNullOrEmpty(mediaReport))
+                            {
+                                AppendPreview("[影音] " + mediaReport + "\r\n");
                             }
                         }
                     }

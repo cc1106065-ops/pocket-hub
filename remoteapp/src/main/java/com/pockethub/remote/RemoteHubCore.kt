@@ -425,6 +425,8 @@ internal object RemoteControlServer {
         }.toString())
     }
 
+    fun hasConnectedClients(): Boolean = clients.isNotEmpty()
+
     fun sendKey(keyCode: String) {
         if (clients.isEmpty()) return
         broadcastLine(JSONObject().apply {

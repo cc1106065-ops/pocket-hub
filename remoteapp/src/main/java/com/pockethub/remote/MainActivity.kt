@@ -88,12 +88,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             val palette = remember { RemotePalette() }
             val scope = rememberCoroutineScope()
 
-            // 0 = 极速滑板直输系统, 1 = 向日葵同款远程控屏系统, 2 = 小米平板 Root 光标模式
+            // 0 = 极速滑板直输系统, 1 = 向日葵控屏, 2 = 平板光标, 3 = 全屏触摸板, 4 = 影音遥控
             var activeSystem by remember { mutableIntStateOf(prefs.getInt("active_system", 0).coerceIn(0, 1)) }
+            var lastShakeBackSystem by remember { mutableIntStateOf(0) }
             var lanIp by remember { mutableStateOf(RemoteNetUtils.getLocalIpAddress()) }
             var updateTip by remember { mutableStateOf("") }
 
             fun switchSystem(target: Int) {
+                if (activeSystem != 3 && target == 3) {
+                    lastShakeBackSystem = if (activeSystem == 1) 1 else 0
+                }
                 activeSystem = target
                 isTabletModeActive = (target == 2)
                 if (target == 0 || target == 1) {
@@ -101,18 +105,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 }
             }
 
-            // 实体摇晃双向切换：平板模式下退出回主界面；普通模式下在「全屏触摸板 ↔ 向日葵控屏」间双向切换
+            // 实体摇晃切换：影音/远控/向日葵 -> 全屏触摸板；全屏触摸板 -> 回到远控（或向日葵）
             onShakeTriggered = {
                 if (activeSystem == 2) {
                     vibrateMaxSwitch(false)
                     switchSystem(0)
                     Toast.makeText(this@MainActivity, "📳 已甩动退出：平板光标模式", Toast.LENGTH_SHORT).show()
                 } else if (prefs.getBoolean("shake_switch_enabled", true)) {
-                    val next = if (activeSystem == 3) 1 else 3
-                    vibrateMaxSwitch(next == 1)
-                    switchSystem(next)
-                    val tip = if (next == 1) "📳 已摇晃切至：向日葵控屏" else "📳 已摇晃切至：全屏触摸板"
-                    Toast.makeText(this@MainActivity, tip, Toast.LENGTH_SHORT).show()
+                    if (activeSystem == 3) {
+                        val back = if (lastShakeBackSystem == 1) 1 else 0
+                        vibrateMaxSwitch(back == 1)
+                        switchSystem(back)
+                        val tip = if (back == 1) "📳 已甩动回到：向日葵控屏" else "📳 已甩动回到：主远控"
+                        Toast.makeText(this@MainActivity, tip, Toast.LENGTH_SHORT).show()
+                    } else {
+                        vibrateMaxSwitch(false)
+                        switchSystem(3)
+                        Toast.makeText(this@MainActivity, "📳 已甩动切至：全屏触摸板", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
 
