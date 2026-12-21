@@ -12,8 +12,8 @@ android {
         applicationId = "com.pockethub.remote"
         minSdk = 24
         targetSdk = 34
-        versionCode = 55
-        versionName = "2.0.24"
+        versionCode = 56
+        versionName = "2.0.25"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")

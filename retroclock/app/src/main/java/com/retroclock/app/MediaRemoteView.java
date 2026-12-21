@@ -39,6 +39,8 @@ public final class MediaRemoteView extends LinearLayout {
     private static final String[] STEP_NAMES = { "5秒", "10秒 (默认)", "15秒" };
     private static final int[] HZ_VALS = { 1, 2, 3, 4, 5 };
     private static final String[] HZ_NAMES = { "每秒 1 次", "每秒 2 次", "每秒 3 次 (默认)", "每秒 4 次", "每秒 5 次" };
+    private static final int[] SHAKE_SEC_VALS = { 5, 10, 15, 30 };
+    private static final String[] SHAKE_SEC_NAMES = { "5秒", "10秒 (默认)", "15秒", "30秒" };
 
     private final Context ctx;
     private final PcRemoteHub hub;
@@ -46,7 +48,7 @@ public final class MediaRemoteView extends LinearLayout {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final TextView batteryTimeText;
     private final Button modeToggleBtn;
-    private final TextView flashBanner;
+    private final FlashBannerView flashBanner;
     private final LinearLayout buttonModeContainer;
     private final MediaGesturePadView gesturePadView;
     private final Button rewindBtn;
@@ -57,7 +59,12 @@ public final class MediaRemoteView extends LinearLayout {
     private int vibeMs = 16;
     private int repeatHz = 3;
     private int btnRepeatHz = 3;
+    private int shakeReturnSec = 10;
+    private String lastBatteryText = null;
+    private int lastBatteryColor = 0;
     private VolumeSlideBarView volumeSlideBar;
+
+    public int getShakeReturnSec() { return shakeReturnSec; }
     private int batStartPct = -1;
     private long batStartMs = 0L;
 
@@ -65,23 +72,56 @@ public final class MediaRemoteView extends LinearLayout {
     private long lastTapAtMs = 0L;
     private int tapCount = 0;
 
+    private static final int MAX_REPEAT_STEPS = 25;
     private String repeatCode = null;
     private String repeatTip = null;
+    private int repeatSteps = 0;
     private final Runnable repeatRunnable = new Runnable() {
         @Override
         public void run() {
-            if (repeatCode != null) {
+            if (repeatCode != null && repeatSteps < MAX_REPEAT_STEPS) {
+                repeatSteps++;
                 fireKey(repeatCode, repeatTip);
-                handler.postDelayed(this, 125L);
+                long interval = 1000L / Math.max(1, Math.min(5, btnRepeatHz));
+                if (interval < 180L) interval = 180L;
+                handler.postDelayed(this, interval);
+            } else {
+                repeatCode = null;
+                repeatSteps = 0;
             }
         }
     };
 
+    public void stopAllRepeats() {
+        repeatCode = null;
+        repeatSteps = 0;
+        handler.removeCallbacks(repeatRunnable);
+        if (gesturePadView != null) gesturePadView.stopHold();
+        if (volumeSlideBar != null) volumeSlideBar.stopHold();
+    }
+
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (visibility != VISIBLE) stopAllRepeats();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        if (!hasWindowFocus) stopAllRepeats();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        stopAllRepeats();
+        super.onDetachedFromWindow();
+    }
+
     private final Runnable hideFlashRunnable = new Runnable() {
         @Override
         public void run() {
-            flashBanner.setText("");
-            flashBanner.setBackgroundColor(0x00000000);
+            flashBanner.setBanner("", 0x00000000);
         }
     };
 
@@ -100,6 +140,8 @@ public final class MediaRemoteView extends LinearLayout {
         if (this.repeatHz < 1 || this.repeatHz > 5) this.repeatHz = 3;
         this.btnRepeatHz = prefs.getInt("media_btn_repeat_hz", 3);
         if (this.btnRepeatHz < 1 || this.btnRepeatHz > 5) this.btnRepeatHz = 3;
+        this.shakeReturnSec = prefs.getInt("media_shake_return_sec", 10);
+        if (this.shakeReturnSec < 3 || this.shakeReturnSec > 60) this.shakeReturnSec = 10;
 
         setOrientation(VERTICAL);
         setBackgroundColor(0xFF090E1A);
@@ -133,6 +175,7 @@ public final class MediaRemoteView extends LinearLayout {
         modeToggleBtn.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
+                stopAllRepeats();
                 gestureMode = !gestureMode;
                 savePrefBoolAsync("media_gesture_mode", gestureMode);
                 vibrateNow(vibeMs);
@@ -163,17 +206,30 @@ public final class MediaRemoteView extends LinearLayout {
         topBar.addView(setBtn, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
         addView(topBar, new LayoutParams(LayoutParams.FILL_PARENT, LayoutParams.WRAP_CONTENT));
 
-        // 0.5s dynamic tap-counter flash banner
-        flashBanner = new TextView(context);
-        flashBanner.setText("");
-        flashBanner.setTextColor(0xFFF8FAFC);
-        flashBanner.setTextSize(13.5f);
-        flashBanner.setTypeface(Typeface.DEFAULT_BOLD);
-        flashBanner.setGravity(Gravity.CENTER);
-        flashBanner.setBackgroundColor(0x00000000);
-        LayoutParams flp = new LayoutParams(LayoutParams.FILL_PARENT, 26);
-        flp.setMargins(24, 2, 24, 6);
-        addView(flashBanner, flp);
+        // Top-left quick track/episode buttons (⏮ 上一首 / ⏭ 下一首) + dynamic flash banner
+        LinearLayout quickRow = new LinearLayout(context);
+        quickRow.setOrientation(HORIZONTAL);
+        quickRow.setGravity(Gravity.CENTER_VERTICAL);
+        LayoutParams qRowLp = new LayoutParams(LayoutParams.FILL_PARENT, LayoutParams.WRAP_CONTENT);
+        qRowLp.setMargins(2, 2, 2, 5);
+
+        Button quickPrevBtn = makeInstantDownBtn("⏮ 上一首", 0xFF1E293B, "MEDIA_PREV", "上一首/上集");
+        quickPrevBtn.setTextSize(11.5f);
+        quickPrevBtn.setPadding(8, 5, 8, 5);
+        LayoutParams qpLp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        qpLp.rightMargin = 4;
+        quickRow.addView(quickPrevBtn, qpLp);
+
+        Button quickNextBtn = makeInstantDownBtn("⏭ 下一首", 0xFF1E293B, "MEDIA_NEXT", "下一首/下集");
+        quickNextBtn.setTextSize(11.5f);
+        quickNextBtn.setPadding(8, 5, 8, 5);
+        LayoutParams qnLp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        qnLp.rightMargin = 6;
+        quickRow.addView(quickNextBtn, qnLp);
+
+        flashBanner = new FlashBannerView(context);
+        quickRow.addView(flashBanner, new LayoutParams(0, 26, 1f));
+        addView(quickRow, qRowLp);
 
         // Main content frame holding Button Mode & Gesture Pad Mode
         FrameLayout modeHost = new FrameLayout(context);
@@ -263,7 +319,8 @@ public final class MediaRemoteView extends LinearLayout {
         String[] items = new String[] {
             "震动强度 (当前: " + vibeLabel(vibeMs) + ")",
             "快进/倒退步长 (当前: " + seekStepSec + "秒)",
-            speedRow
+            speedRow,
+            "影音再摇进触摸板时限 (当前: " + shakeReturnSec + "秒)"
         };
         AlertDialog.Builder b = new AlertDialog.Builder(ctx);
         b.setTitle(isGesture ? "手势板设置" : "按键模式设置");
@@ -320,6 +377,19 @@ public final class MediaRemoteView extends LinearLayout {
                         }
                     });
                     hb.show();
+                } else if (which == 3) {
+                    AlertDialog.Builder shb = new AlertDialog.Builder(ctx);
+                    shb.setTitle("影音界面再摇进触摸板时限");
+                    shb.setItems(SHAKE_SEC_NAMES, new DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(DialogInterface d2, int idx) {
+                            shakeReturnSec = SHAKE_SEC_VALS[idx];
+                            savePrefIntAsync("media_shake_return_sec", shakeReturnSec);
+                            vibrateNow(vibeMs);
+                            showFlash("SHAKE_" + shakeReturnSec, "摇晃时限: " + shakeReturnSec + "秒");
+                        }
+                    });
+                    shb.show();
                 }
             }
         });
@@ -348,8 +418,15 @@ public final class MediaRemoteView extends LinearLayout {
         });
     }
 
+    private volatile boolean vibeBusy = false;
+    private volatile long lastVibeAtMs = 0L;
+
     private void vibrateNow(final int ms) {
         if (ms <= 0) return;
+        long now = SystemClock.uptimeMillis();
+        if (vibeBusy || (now - lastVibeAtMs) < 140L) return;
+        vibeBusy = true;
+        lastVibeAtMs = now;
         bgExec.execute(new Runnable() {
             @Override
             public void run() {
@@ -358,15 +435,24 @@ public final class MediaRemoteView extends LinearLayout {
                         cachedVibrator = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
                     }
                     if (cachedVibrator != null) cachedVibrator.vibrate((long) ms);
-                } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {
+                } finally {
+                    vibeBusy = false;
+                }
             }
         });
     }
 
     public void updateLivePower(LiveBatteryPower.Snapshot snap) {
         if (snap != null && batteryTimeText != null) {
-            batteryTimeText.setText(snap.mediaText);
-            batteryTimeText.setTextColor(snap.color);
+            if (!snap.mediaText.equals(lastBatteryText)) {
+                lastBatteryText = snap.mediaText;
+                batteryTimeText.setText(snap.mediaText);
+            }
+            if (snap.color != lastBatteryColor) {
+                lastBatteryColor = snap.color;
+                batteryTimeText.setTextColor(snap.color);
+            }
         }
     }
 
@@ -460,11 +546,13 @@ public final class MediaRemoteView extends LinearLayout {
                     fireKey(code, tip);
                     repeatCode = code;
                     repeatTip = tip;
+                    repeatSteps = 0;
                     handler.removeCallbacks(repeatRunnable);
                     handler.postDelayed(repeatRunnable, 340L);
                     return true;
-                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL || act == MotionEvent.ACTION_OUTSIDE) {
                     repeatCode = null;
+                    repeatSteps = 0;
                     handler.removeCallbacks(repeatRunnable);
                     return true;
                 }
@@ -483,8 +571,7 @@ public final class MediaRemoteView extends LinearLayout {
             tapCount = 1;
         }
         lastTapAtMs = now;
-        flashBanner.setText(tapCount > 1 ? (tip + " ×" + tapCount) : tip);
-        flashBanner.setBackgroundColor(0xFF0369A1);
+        flashBanner.setBanner(tapCount > 1 ? (tip + " ×" + tapCount) : tip, 0xFF0369A1);
         handler.removeCallbacks(hideFlashRunnable);
         handler.postDelayed(hideFlashRunnable, 500L);
     }
@@ -530,6 +617,8 @@ public final class MediaRemoteView extends LinearLayout {
                 holdCode = "VOL_DOWN_1";
                 holdTip = "音量 -1";
             }
+            holdSteps = 0;
+            holdStartMs = SystemClock.uptimeMillis();
             fireKey(holdCode, holdTip);
             handler.removeCallbacks(holdRepeatTask);
             handler.postDelayed(holdRepeatTask, 330L);
@@ -538,6 +627,17 @@ public final class MediaRemoteView extends LinearLayout {
         private long lastTapUpMs = 0L;
         private String holdCode = null;
         private String holdTip = null;
+        private int holdSteps = 0;
+        private long holdStartMs = 0L;
+
+        void stopHold() {
+            holdCode = null;
+            holdSteps = 0;
+            lockedDir = 0;
+            moved = false;
+            handler.removeCallbacks(holdRepeatTask);
+            handler.removeCallbacks(pendingSingleTap);
+        }
 
         private final Runnable pendingSingleTap = new Runnable() {
             @Override
@@ -549,10 +649,13 @@ public final class MediaRemoteView extends LinearLayout {
         private final Runnable holdRepeatTask = new Runnable() {
             @Override
             public void run() {
-                if (holdCode != null) {
+                if (holdCode != null && holdSteps < MAX_REPEAT_STEPS && (SystemClock.uptimeMillis() - holdStartMs) < 6000L) {
+                    holdSteps++;
                     fireKey(holdCode, holdTip);
                     long interval = Math.max(180L, 1000L / Math.max(1, repeatHz));
                     handler.postDelayed(this, interval);
+                } else {
+                    stopHold();
                 }
             }
         };
@@ -649,7 +752,7 @@ public final class MediaRemoteView extends LinearLayout {
                     }
                 }
                 return true;
-            } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+            } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL || act == MotionEvent.ACTION_OUTSIDE || (act == MotionEvent.ACTION_POINTER_UP && ev.getPointerCount() <= 1)) {
                 holdCode = null;
                 handler.removeCallbacks(holdRepeatTask);
                 if (act == MotionEvent.ACTION_UP && !moved && lockedDir == 0) {
@@ -714,11 +817,24 @@ public final class MediaRemoteView extends LinearLayout {
         private final Paint titlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint subPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private int activeSide = 0; // 0=idle, -1=left(down), +1=right(up)
+        private int volSteps = 0;
+        private long volStartMs = 0L;
+
+        void stopHold() {
+            activeSide = 0;
+            volSteps = 0;
+            handler.removeCallbacks(volRepeat);
+            invalidate();
+        }
 
         private final Runnable volRepeat = new Runnable() {
             @Override
             public void run() {
-                if (activeSide == 0) return;
+                if (activeSide == 0 || volSteps >= MAX_REPEAT_STEPS || (SystemClock.uptimeMillis() - volStartMs) >= 6000L) {
+                    stopHold();
+                    return;
+                }
+                volSteps++;
                 if (activeSide < 0) fireKey("VOL_DOWN_1", "音量 -1");
                 else fireKey("VOL_UP_1", "音量 +1");
                 long interval = 1000L / Math.max(1, Math.min(5, btnRepeatHz));
@@ -740,6 +856,8 @@ public final class MediaRemoteView extends LinearLayout {
         private void setSide(int side) {
             if (side == activeSide) return;
             activeSide = side;
+            volSteps = 0;
+            volStartMs = SystemClock.uptimeMillis();
             handler.removeCallbacks(volRepeat);
             if (side != 0) {
                 if (side < 0) fireKey("VOL_DOWN_1", "音量 -1");
@@ -756,7 +874,7 @@ public final class MediaRemoteView extends LinearLayout {
                 int target = (event.getX() < getWidth() * 0.5f) ? -1 : 1;
                 setSide(target);
                 return true;
-            } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+            } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL || act == MotionEvent.ACTION_OUTSIDE || (act == MotionEvent.ACTION_POINTER_UP && event.getPointerCount() <= 1)) {
                 setSide(0);
                 return true;
             }
@@ -786,6 +904,47 @@ public final class MediaRemoteView extends LinearLayout {
             canvas.drawText("音量 +1", rx, cy, titlePaint);
             subPaint.setColor(0xFFA7F3D0);
             canvas.drawText("滑动/按住 " + btnRepeatHz + "次/秒", rx, cy + 16f, subPaint);
+        }
+    }
+
+    /**
+     * Lightweight zero-relayout banner view for Android 2.3.5:
+     * updates via invalidate() only so rapid volume/seek ticks NEVER trigger full LinearLayout measure/layout.
+     */
+    private static final class FlashBannerView extends View {
+        private final Paint bgPaint = new Paint();
+        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private String bannerText = "";
+        private int bgColor = 0x00000000;
+
+        FlashBannerView(Context c) {
+            super(c);
+            textPaint.setColor(0xFFF8FAFC);
+            textPaint.setTextSize(12.5f);
+            textPaint.setTypeface(Typeface.DEFAULT_BOLD);
+            textPaint.setTextAlign(Paint.Align.CENTER);
+        }
+
+        void setBanner(String txt, int color) {
+            String safe = (txt == null) ? "" : txt;
+            if (safe.equals(bannerText) && color == bgColor) return;
+            bannerText = safe;
+            bgColor = color;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            if (bgColor != 0x00000000) {
+                bgPaint.setColor(bgColor);
+                canvas.drawRect(0, 0, w, h, bgPaint);
+            }
+            if (bannerText.length() > 0) {
+                canvas.drawText(bannerText, w * 0.5f, h * 0.5f + 4.5f, textPaint);
+            }
         }
     }
 }

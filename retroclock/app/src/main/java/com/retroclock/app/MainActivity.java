@@ -21,6 +21,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -78,6 +79,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
     private Button btnMenuOta;
 
     private int activeTab = TAB_TOUCHPAD;
+    private long mediaEnteredAtMs = 0L;
     private float currentBrightness = ACTIVE_BRIGHTNESS;
     private boolean screenDimmed = false;
 
@@ -132,7 +134,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
                 if (remoteView != null) remoteView.updateLivePower(snap);
                 if (mediaView != null) mediaView.updateLivePower(snap);
             }
-            uiHandler.postDelayed(this, 1000L);
+            uiHandler.postDelayed(this, 5000L);
         }
     };
 
@@ -298,16 +300,24 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
                 if (forceState) {
                     setFullTouchpadActive(toggleOrOpen);
                 } else {
-                    // 实体摇晃三界面循环：远控 -> 影音 -> 全屏触摸板 -> 远控
+                    // 实体摇晃智能切换：远控 -> 影音；影音10秒内再摇 -> 全屏触摸板，超10秒再摇 -> 直接回主远控
                     if (fullTouchpadActive) {
                         setFullTouchpadActive(false);
                         switchTab(TAB_TOUCHPAD);
-                        Toast.makeText(MainActivity.this, "已甩动切至：远控", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this, "已甩动切至：主远控", Toast.LENGTH_SHORT).show();
                     } else if (activeTab == TAB_TOUCHPAD) {
                         switchTab(TAB_MEDIA);
-                        Toast.makeText(MainActivity.this, "已甩动切至：影音", Toast.LENGTH_SHORT).show();
+                        int sec = (mediaView != null) ? mediaView.getShakeReturnSec() : 10;
+                        Toast.makeText(MainActivity.this, "已甩动切至：影音（" + sec + "秒内再摇进触摸板）", Toast.LENGTH_SHORT).show();
                     } else {
-                        setFullTouchpadActive(true);
+                        long elapsed = SystemClock.uptimeMillis() - mediaEnteredAtMs;
+                        long limitMs = ((mediaView != null) ? mediaView.getShakeReturnSec() : 10) * 1000L;
+                        if (elapsed <= limitMs) {
+                            setFullTouchpadActive(true);
+                        } else {
+                            switchTab(TAB_TOUCHPAD);
+                            Toast.makeText(MainActivity.this, "已甩动返回：主远控", Toast.LENGTH_SHORT).show();
+                        }
                     }
                 }
             }
@@ -598,6 +608,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
 
     private void setFullTouchpadActive(boolean active) {
         fullTouchpadActive = active;
+        if (active && mediaView != null) mediaView.stopAllRepeats();
         if (active) {
             setMenuExpanded(false);
             if (fullTouchpadView != null && remoteView != null) {
@@ -659,11 +670,21 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
             setFullTouchpadActive(false);
             return;
         }
+        if (activeTab == TAB_MEDIA) {
+            if (mediaView != null) mediaView.stopAllRepeats();
+            switchTab(TAB_TOUCHPAD);
+            return;
+        }
         super.onBackPressed();
     }
 
     private void switchTab(int tab) {
         activeTab = (tab == TAB_MEDIA) ? TAB_MEDIA : TAB_TOUCHPAD;
+        if (activeTab == TAB_MEDIA) {
+            mediaEnteredAtMs = SystemClock.uptimeMillis();
+        } else if (mediaView != null) {
+            mediaView.stopAllRepeats();
+        }
         if (remoteView != null) remoteView.setVisibility(activeTab == TAB_TOUCHPAD ? View.VISIBLE : View.GONE);
         if (mediaView != null) mediaView.setVisibility(activeTab == TAB_MEDIA ? View.VISIBLE : View.GONE);
         if (voiceMicDot != null) voiceMicDot.setVisibility(View.GONE);

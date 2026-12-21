@@ -1232,13 +1232,29 @@ namespace PocketHubInput
                 using (Process p = Process.GetProcessById((int)pid))
                 {
                     string name = (p.ProcessName ?? "").ToLowerInvariant();
-                    isVid = name.Contains("chrome") || name.Contains("msedge") || name.Contains("firefox")
+                    bool isBrowser = name.Contains("chrome") || name.Contains("msedge") || name.Contains("firefox")
                         || name.Contains("brave") || name.Contains("opera") || name.Contains("360")
-                        || name.Contains("qqbrowser") || name.Contains("potplayer") || name.Contains("vlc")
-                        || name.Contains("mpv") || name.Contains("mpc") || name.Contains("bilibili")
-                        || name.Contains("iqiyi") || name.Contains("qqlive") || name.Contains("youku")
-                        || name.Contains("douyin") || name.Contains("kodi") || name.Contains("wmplayer")
-                        || name.Contains("video.ui") || name.Contains("kmplayer") || name.Contains("qqplayer");
+                        || name.Contains("qqbrowser");
+                    if (isBrowser)
+                    {
+                        StringBuilder sb = new StringBuilder(256);
+                        GetWindowText(fg, sb, sb.Capacity);
+                        string title = sb.ToString().ToLowerInvariant();
+                        isVid = title.Contains("bilibili") || title.Contains("哔哩哔哩") || title.Contains("youtube")
+                            || title.Contains("爱奇艺") || title.Contains("iqiyi") || title.Contains("腾讯视频")
+                            || title.Contains("优酷") || title.Contains("youku") || title.Contains("抖音")
+                            || title.Contains("douyin") || title.Contains("西瓜视频") || title.Contains("芒果tv")
+                            || title.Contains("netflix") || title.Contains("twitch") || title.Contains("plex")
+                            || title.Contains("电影") || title.Contains("电视剧") || title.Contains("直播");
+                    }
+                    else
+                    {
+                        isVid = name.Contains("potplayer") || name.Contains("vlc")
+                            || name.Contains("mpv") || name.Contains("mpc") || name.Contains("bilibili")
+                            || name.Contains("iqiyi") || name.Contains("qqlive") || name.Contains("youku")
+                            || name.Contains("douyin") || name.Contains("kodi") || name.Contains("wmplayer")
+                            || name.Contains("video.ui") || name.Contains("kmplayer") || name.Contains("qqplayer");
+                    }
                 }
                 cachedFgHwnd = fg;
                 cachedFgTick = now;
@@ -1263,8 +1279,8 @@ namespace PocketHubInput
                 SendZeroLatencyTap(VK_SPACE);
                 return "极速播放/暂停 (0ms Space)";
             }
-            SendZeroLatencyTap(VK_MEDIA_PLAY_PAUSE);
-            return "极速播放/暂停 (0ms Media)";
+            SendSingleVkHold(VK_MEDIA_PLAY_PAUSE, 30);
+            return "媒体播放/暂停 (全局Media)";
         }
 
         private static void SendSingleVkHold(ushort vk, int holdMs)
@@ -1396,8 +1412,8 @@ namespace PocketHubInput
             else if (upper == "SHOW_DESKTOP") SendCombo(new ushort[] { VK_LWIN }, VK_D);
             else if (upper == "SNIP_TOOL") SendCombo(new ushort[] { VK_LWIN, VK_SHIFT }, VK_S);
             else if (upper == "MEDIA_PLAY_PAUSE") { return SendInstantPlayPause(); }
-            else if (upper == "MEDIA_NEXT") { SendKeybdEventTap(VK_MEDIA_NEXT_TRACK, 35); return "下一曲"; }
-            else if (upper == "MEDIA_PREV") { SendKeybdEventTap(VK_MEDIA_PREV_TRACK, 35); return "上一曲"; }
+            else if (upper == "MEDIA_NEXT") { SendSingleVkHold(VK_MEDIA_NEXT_TRACK, 30); return "下一首/下集"; }
+            else if (upper == "MEDIA_PREV") { SendSingleVkHold(VK_MEDIA_PREV_TRACK, 30); return "上一首/上集"; }
             else if (upper == "VOL_UP") { SendKeybdEventTap(VK_VOLUME_UP, 30); return "系统音量+"; }
             else if (upper == "VOL_DOWN") { SendKeybdEventTap(VK_VOLUME_DOWN, 30); return "系统音量-"; }
             else if (upper == "VOL_MUTE")
@@ -2012,8 +2028,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 65;
-        private const string CURRENT_VERSION_NAME = "1.9.38";
+        private const int CURRENT_VERSION_CODE = 66;
+        private const string CURRENT_VERSION_NAME = "1.9.39";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;

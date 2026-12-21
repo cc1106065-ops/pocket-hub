@@ -107,6 +107,9 @@ internal fun MediaRemoteView(
     var btnRepeatHz by remember {
         mutableIntStateOf(prefs.getInt("media_btn_repeat_hz", 3).coerceIn(1, 5))
     }
+    var shakeReturnSec by remember {
+        mutableIntStateOf(prefs.getInt("media_shake_return_sec", 10).coerceIn(3, 60))
+    }
     var showSettings by remember { mutableStateOf(false) }
 
     var flashText by remember { mutableStateOf("") }
@@ -258,22 +261,51 @@ internal fun MediaRemoteView(
             }
         }
 
-        // 0.5 秒点击闪现条
-        Box(
+        // 左上角快捷上一首/下一首（音乐切歌/视频切集）+ 0.5 秒点击闪现条
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(30.dp)
-                .padding(horizontal = 20.dp, vertical = 2.dp)
-                .background(if (flashText.isNotEmpty()) Color(0xFF0369A1) else Color.Transparent),
-            contentAlignment = Alignment.Center
+                .height(34.dp)
+                .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            if (flashText.isNotEmpty()) {
-                Text(
-                    text = flashText,
-                    color = Color(0xFFF8FAFC),
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold
-                )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xFF1E293B))
+                    .clickable { fireKey("MEDIA_PREV", "上一首/上集") }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("⏮ 上一首", color = Color(0xFFF8FAFC), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xFF1E293B))
+                    .clickable { fireKey("MEDIA_NEXT", "下一首/下集") }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("⏭ 下一首", color = Color(0xFFF8FAFC), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (flashText.isNotEmpty()) Color(0xFF0369A1) else Color.Transparent),
+                contentAlignment = Alignment.Center
+            ) {
+                if (flashText.isNotEmpty()) {
+                    Text(
+                        text = flashText,
+                        color = Color(0xFFF8FAFC),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
 
@@ -291,6 +323,7 @@ internal fun MediaRemoteView(
                         var lastTapUpMs = 0L
                         var pendingSingleJob: Job? = null
                         var repeatJob: Job? = null
+                        try {
                         awaitPointerEventScope {
                             var downPos = Offset.Zero
                             var anchorX = 0f
@@ -311,7 +344,7 @@ internal fun MediaRemoteView(
                                 repeatJob?.cancel()
                                 repeatJob = scope.launch {
                                     delay(330L)
-                                    while (true) {
+                                    repeat(25) {
                                         val interval = (1000L / latestRepeatHz.coerceIn(1, 5)).coerceAtLeast(180L)
                                         latestFireKey(code, label)
                                         delay(interval)
@@ -408,9 +441,19 @@ internal fun MediaRemoteView(
                                         }
                                         event.changes.forEach { it.consume() }
                                     }
-                                    else -> {}
+                                    else -> {
+                                        if (active.isEmpty()) {
+                                            repeatJob?.cancel()
+                                            lockedDir = 0
+                                            moved = false
+                                        }
+                                    }
                                 }
                             }
+                        }
+                        } finally {
+                            repeatJob?.cancel()
+                            pendingSingleJob?.cancel()
                         }
                     }
             ) {
@@ -629,6 +672,33 @@ internal fun MediaRemoteView(
                             }
                         }
                     }
+
+                    Text(
+                        text = "影音界面再摇进触摸板时限（超时回主远控）",
+                        fontSize = 13.sp,
+                        color = Color(0xFF94A3B8),
+                        fontWeight = FontWeight.Bold
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(5, 10, 15, 30).forEach { sec ->
+                            val sel = shakeReturnSec == sec
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (sel) Color(0xFF0284C7) else Color(0xFF1E293B))
+                                    .clickable {
+                                        shakeReturnSec = sec
+                                        prefs.edit().putInt("media_shake_return_sec", sec).apply()
+                                        vibeNow()
+                                    }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("${sec}秒", fontSize = 12.sp, color = Color(0xFFF8FAFC), fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
@@ -767,28 +837,35 @@ private fun FlatVolumeSlideBar(
                     if (side < 0) latestDown() else latestUp()
                     repeatJob = scope.launch {
                         delay(280L)
-                        while (curSide == side) {
+                        repeat(25) {
+                            if (curSide != side) return@launch
                             val interval = (1000L / latestHz.coerceIn(1, 5)).coerceAtLeast(180L)
                             if (side < 0) latestDown() else latestUp()
                             delay(interval)
                         }
+                        curSide = 0
+                        activeSide = 0
                     }
                 }
 
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val active = event.changes.filter { it.pressed }
-                        if (active.isEmpty()) {
-                            activateSide(0)
-                        } else {
-                            val x = active[0].position.x
-                            val halfW = size.width / 2f
-                            val targetSide = if (x < halfW) -1 else 1
-                            activateSide(targetSide)
+                try {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val active = event.changes.filter { it.pressed }
+                            if (active.isEmpty()) {
+                                activateSide(0)
+                            } else {
+                                val x = active[0].position.x
+                                val halfW = size.width / 2f
+                                val targetSide = if (x < halfW) -1 else 1
+                                activateSide(targetSide)
+                            }
+                            event.changes.forEach { it.consume() }
                         }
-                        event.changes.forEach { it.consume() }
                     }
+                } finally {
+                    activateSide(0)
                 }
             }
     ) {

@@ -7,6 +7,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -39,6 +40,7 @@ import java.util.Locale
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -113,6 +115,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             // 0 = 极速滑板直输系统, 1 = 向日葵控屏, 2 = 平板光标, 3 = 全屏触摸板, 4 = 影音遥控
             var activeSystem by remember { mutableIntStateOf(prefs.getInt("active_system", 0).coerceIn(0, 1)) }
             var lastShakeBackSystem by remember { mutableIntStateOf(0) }
+            var mediaEnteredAtMs by remember { mutableLongStateOf(0L) }
             var lanIp by remember { mutableStateOf(RemoteNetUtils.getLocalIpAddress()) }
             var updateTip by remember { mutableStateOf("") }
             var dlActive by remember { mutableStateOf(false) }
@@ -124,6 +127,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             fun switchSystem(target: Int) {
                 if (activeSystem != 3 && target == 3) {
                     lastShakeBackSystem = if (activeSystem == 1) 1 else 0
+                }
+                if (target == 4) {
+                    mediaEnteredAtMs = SystemClock.uptimeMillis()
                 }
                 activeSystem = target
                 isTabletModeActive = (target == 2)
@@ -139,9 +145,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     switchSystem(0)
                     Toast.makeText(this@MainActivity, "📳 已甩动退出：平板光标模式", Toast.LENGTH_SHORT).show()
                 } else if (prefs.getBoolean("shake_switch_enabled", true)) {
+                    val shakeSec = prefs.getInt("media_shake_return_sec", 10).coerceIn(3, 60)
                     val (next, tip) = when (activeSystem) {
-                        0 -> 4 to "📳 已甩动切至：影音遥控"
-                        4 -> 3 to "📳 已甩动切至：全屏触摸板"
+                        0 -> 4 to "📳 已甩动切至：影音遥控（${shakeSec}秒内再摇进触摸板）"
+                        4 -> {
+                            if (SystemClock.uptimeMillis() - mediaEnteredAtMs <= shakeSec * 1000L) {
+                                3 to "📳 已甩动切至：全屏触摸板"
+                            } else {
+                                0 to "📳 已甩动返回：主远控"
+                            }
+                        }
                         else -> 0 to "📳 已甩动切至：主远控"
                     }
                     vibrateMaxSwitch(next == 3)
