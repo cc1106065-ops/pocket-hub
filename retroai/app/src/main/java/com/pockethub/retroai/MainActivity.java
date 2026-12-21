@@ -121,7 +121,7 @@ public class MainActivity extends Activity {
         initCompatSsl();
         autoLoadLocalKeyIfEmpty();
         buildUi();
-        addSystemTip("极简AI v4.0.3 已就绪（监听 8766 端口）\n可直接由电脑推送密钥/中转地址，自动保存并写入剪贴板。");
+        addSystemTip("极简AI v4.0.4 已就绪（监听 8766 端口）\n可直接由电脑推送密钥/中转地址，自动保存并写入剪贴板。");
         startLanConfigServer();
     }
 
@@ -189,6 +189,15 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams lpTitle = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         topBar.addView(tvTitle, lpTitle);
 
+        Button btnClip = makeTopBtn("剪贴板", "#0F766E");
+        btnClip.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showClipboardDialog();
+            }
+        });
+        topBar.addView(btnClip);
+
         Button btnNew = makeTopBtn("新对话", "#263247");
         btnNew.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -198,7 +207,9 @@ public class MainActivity extends Activity {
                 addSystemTip("已开启新对话");
             }
         });
-        topBar.addView(btnNew);
+        LinearLayout.LayoutParams lpNew = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpNew.leftMargin = dp(4);
+        topBar.addView(btnNew, lpNew);
 
         Button btnSet = makeTopBtn("设置", "#1A73E8");
         btnSet.setOnClickListener(new View.OnClickListener() {
@@ -834,13 +845,34 @@ public class MainActivity extends Activity {
                     String body = new String(bodyBytes, 0, got, "UTF-8").trim();
                     String respText = "OK";
 
-                    if (path.startsWith("/clip")) {
-                        copyToClipboard(body);
-                        mainHandler.post(new Runnable() {
-                            @Override public void run() {
-                                Toast.makeText(MainActivity.this, "已收到推送并自动复制到剪贴板！", Toast.LENGTH_LONG).show();
-                            }
-                        });
+                    if (lines.length > 0 && lines[0].startsWith("GET ") && (path.equals("/") || path.startsWith("/index"))) {
+                        String html = buildWebClipboardHtml();
+                        byte[] hb = html.getBytes("UTF-8");
+                        String outHdr = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + hb.length + "\r\nConnection: close\r\n\r\n";
+                        s.getOutputStream().write(outHdr.getBytes("ASCII"));
+                        s.getOutputStream().write(hb);
+                        s.getOutputStream().flush();
+                        return;
+                    } else if (path.startsWith("/clip_del")) {
+                        String idStr = body;
+                        int qi = path.indexOf("id=");
+                        if (qi >= 0) idStr = path.substring(qi + 3).trim();
+                        deleteClipItemById(idStr);
+                        respText = "DELETED";
+                    } else if (path.startsWith("/clip")) {
+                        String clipVal = body;
+                        if (clipVal.startsWith("text=")) {
+                            try { clipVal = URLDecoder.decode(clipVal.substring(5), "UTF-8").trim(); } catch (Throwable ignored) {}
+                        }
+                        if (clipVal.length() > 0) {
+                            addClipRecord(clipVal);
+                            copyToClipboard(clipVal);
+                            mainHandler.post(new Runnable() {
+                                @Override public void run() {
+                                    Toast.makeText(MainActivity.this, "已保存到跨设备剪贴板（24h有效）并自动复制！", Toast.LENGTH_LONG).show();
+                                }
+                            });
+                        }
                         respText = "CLIP_SAVED";
                     } else if (path.startsWith("/config")) {
                         SharedPreferences.Editor ed = prefs.edit();
@@ -880,6 +912,238 @@ public class MainActivity extends Activity {
                 }
             }
         }).start();
+    }
+
+
+    private static final long CLIP_TTL_MS = 24L * 60L * 60L * 1000L;
+
+    private synchronized JSONArray loadValidClipRecords() {
+        JSONArray out = new JSONArray();
+        long now = System.currentTimeMillis();
+        boolean changed = false;
+        try {
+            String raw = prefs.getString("clip_history_json", "[]");
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                long ts = o.optLong("ts", 0L);
+                String txt = o.optString("text", "").trim();
+                if (txt.length() == 0 || (ts > 0 && now - ts > CLIP_TTL_MS)) {
+                    changed = true;
+                    continue;
+                }
+                out.put(o);
+            }
+            if (changed) {
+                prefs.edit().putString("clip_history_json", out.toString()).commit();
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private synchronized void addClipRecord(String text) {
+        if (text == null || text.trim().length() == 0) return;
+        String clean = text.trim();
+        JSONArray cur = loadValidClipRecords();
+        JSONArray next = new JSONArray();
+        try {
+            JSONObject item = new JSONObject();
+            item.put("id", String.valueOf(System.currentTimeMillis()));
+            item.put("text", clean);
+            item.put("ts", System.currentTimeMillis());
+            next.put(item);
+            for (int i = 0; i < cur.length() && next.length() < 40; i++) {
+                JSONObject o = cur.optJSONObject(i);
+                if (o != null && !clean.equals(o.optString("text", ""))) {
+                    next.put(o);
+                }
+            }
+            prefs.edit().putString("clip_history_json", next.toString()).commit();
+        } catch (Throwable ignored) {}
+    }
+
+    private synchronized void deleteClipItemById(String id) {
+        if (id == null || id.length() == 0) return;
+        JSONArray cur = loadValidClipRecords();
+        JSONArray next = new JSONArray();
+        for (int i = 0; i < cur.length(); i++) {
+            JSONObject o = cur.optJSONObject(i);
+            if (o != null && !id.equals(o.optString("id", ""))) {
+                next.put(o);
+            }
+        }
+        prefs.edit().putString("clip_history_json", next.toString()).commit();
+    }
+
+    private String buildWebClipboardHtml() {
+        JSONArray arr = loadValidClipRecords();
+        StringBuilder sb = new StringBuilder();
+        sb.append("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>极简AI 跨设备剪贴板</title>");
+        sb.append("<style>body{background:#0f172a;color:#e2e8f0;font-family:sans-serif;max-width:640px;margin:20px auto;padding:0 14px;}textarea{width:100%;height:96px;background:#1e293b;color:#fff;border:1px solid #334155;border-radius:8px;padding:10px;box-sizing:border-box;}button{background:#0d9488;color:#fff;border:none;border-radius:8px;padding:10px 16px;font-weight:bold;cursor:pointer;margin-top:8px;}.card{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px;margin-top:10px;word-break:break-all;}</style></head><body>");
+        sb.append("<h3>极简AI 跨设备剪贴板（24小时自动清理）</h3>");
+        sb.append("<textarea id=\"t\" placeholder=\"在这里粘贴密钥、链接或任意文字...\"></textarea>");
+        sb.append("<button onclick=\"send()\">发送到小破手机</button>");
+        sb.append("<script>function send(){var v=document.getElementById('t').value.trim();if(!v)return;fetch('/clip',{method:'POST',body:v}).then(function(){location.reload();});}function del(id){fetch('/clip_del?id='+id,{method:'POST'}).then(function(){location.reload();});}</script>");
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            String id = o.optString("id", "");
+            String txt = o.optString("text", "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+            sb.append("<div class=\"card\"><div>").append(txt).append("</div><button style=\"background:#dc2626;padding:4px 10px;font-size:12px\" onclick=\"del('").append(id).append("')\">删除</button></div>");
+        }
+        sb.append("</body></html>");
+        return sb.toString();
+    }
+
+    private void syncClipFromRelayAsync(final Runnable onDone) {
+        final String relay = prefs.getString("relay_url", "").trim();
+        if (relay.length() == 0) {
+            if (onDone != null) mainHandler.post(onDone);
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String u = relay.replaceAll("/+$", "") + "/clip";
+                    HttpURLConnection c = openConn(u);
+                    c.setConnectTimeout(3000);
+                    c.setReadTimeout(4000);
+                    if (c.getResponseCode() == 200) {
+                        String body = readStream(c.getInputStream());
+                        JSONArray arr = new JSONArray(body);
+                        for (int i = arr.length() - 1; i >= 0; i--) {
+                            JSONObject o = arr.optJSONObject(i);
+                            if (o != null) addClipRecord(o.optString("text", ""));
+                        }
+                    }
+                    c.disconnect();
+                } catch (Throwable ignored) {}
+                if (onDone != null) mainHandler.post(onDone);
+            }
+        }, "Clip-Sync").start();
+    }
+
+    private void pushClipToRelayAsync(final String text) {
+        final String relay = prefs.getString("relay_url", "").trim();
+        if (relay.length() == 0 || text == null || text.trim().length() == 0) return;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    HttpURLConnection c = openConn(relay.replaceAll("/+$", "") + "/clip");
+                    c.setRequestMethod("POST");
+                    c.setDoOutput(true);
+                    c.setConnectTimeout(3000);
+                    c.setReadTimeout(4000);
+                    byte[] b = text.trim().getBytes("UTF-8");
+                    c.setRequestProperty("Content-Type", "text/plain; charset=utf-8");
+                    c.getOutputStream().write(b);
+                    c.getOutputStream().flush();
+                    c.getResponseCode();
+                    c.disconnect();
+                } catch (Throwable ignored) {}
+            }
+        }, "Clip-Push").start();
+    }
+
+    private void showClipboardDialog() {
+        syncClipFromRelayAsync(new Runnable() {
+            @Override public void run() {
+                renderClipboardDialog();
+            }
+        });
+    }
+
+    private void renderClipboardDialog() {
+        final JSONArray arr = loadValidClipRecords();
+        final String[] labels = new String[arr.length() + 1];
+        labels[0] = "+ 新建一条记录（同时同步到网络剪贴板）";
+        java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("HH:mm", java.util.Locale.US);
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            String txt = o.optString("text", "");
+            long ts = o.optLong("ts", System.currentTimeMillis());
+            String preview = txt.length() > 36 ? (txt.substring(0, 36) + "...") : txt;
+            labels[i + 1] = "[" + sdf.format(new java.util.Date(ts)) + "] " + preview;
+        }
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        b.setTitle("跨设备剪贴板（" + arr.length() + "条 · 24h自动删）");
+        b.setItems(labels, new DialogInterface.OnClickListener() {
+            @Override public void onClick(DialogInterface d, int which) {
+                if (which == 0) {
+                    showCreateClipDialog();
+                } else {
+                    JSONObject item = arr.optJSONObject(which - 1);
+                    if (item != null) showClipItemActionsDialog(item);
+                }
+            }
+        });
+        b.setNeutralButton("清空全部", new DialogInterface.OnClickListener() {
+            @Override public void onClick(DialogInterface d, int w) {
+                prefs.edit().putString("clip_history_json", "[]").commit();
+                Toast.makeText(MainActivity.this, "已清空剪贴板记录", Toast.LENGTH_SHORT).show();
+            }
+        });
+        b.setNegativeButton("关闭", null);
+        b.show();
+    }
+
+    private void showCreateClipDialog() {
+        final EditText ed = new EditText(this);
+        ed.setHint("输入或粘贴内容，保存24小时...");
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        b.setTitle("新建剪贴板记录");
+        b.setView(ed);
+        b.setPositiveButton("保存并复制", new DialogInterface.OnClickListener() {
+            @Override public void onClick(DialogInterface d, int w) {
+                String v = ed.getText().toString().trim();
+                if (v.length() > 0) {
+                    addClipRecord(v);
+                    copyToClipboard(v);
+                    pushClipToRelayAsync(v);
+                    Toast.makeText(MainActivity.this, "已保存并复制到剪贴板", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+        b.setNegativeButton("取消", null);
+        b.show();
+    }
+
+    private void showClipItemActionsDialog(final JSONObject item) {
+        final String id = item.optString("id", "");
+        final String txt = item.optString("text", "");
+        String[] acts = new String[] {
+                "复制到系统剪贴板",
+                "填入下方对话框",
+                "一键设为 OpenMinds API Key",
+                "一键设为 语音识别 Key",
+                "删除此条记录"
+        };
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        b.setTitle(txt.length() > 28 ? (txt.substring(0, 28) + "...") : txt);
+        b.setItems(acts, new DialogInterface.OnClickListener() {
+            @Override public void onClick(DialogInterface d, int which) {
+                if (which == 0) {
+                    copyToClipboard(txt);
+                    Toast.makeText(MainActivity.this, "已复制！", Toast.LENGTH_SHORT).show();
+                } else if (which == 1) {
+                    etInput.setText(txt);
+                    etInput.setSelection(txt.length());
+                } else if (which == 2) {
+                    prefs.edit().putString("api_key", txt).commit();
+                    Toast.makeText(MainActivity.this, "已设为 OpenMinds API Key", Toast.LENGTH_SHORT).show();
+                } else if (which == 3) {
+                    prefs.edit().putString("voice_key", txt).commit();
+                    Toast.makeText(MainActivity.this, "已设为语音识别 Key", Toast.LENGTH_SHORT).show();
+                } else if (which == 4) {
+                    deleteClipItemById(id);
+                    Toast.makeText(MainActivity.this, "已删除", Toast.LENGTH_SHORT).show();
+                    renderClipboardDialog();
+                }
+            }
+        });
+        b.setNegativeButton("返回", null);
+        b.show();
     }
 
     @Override
