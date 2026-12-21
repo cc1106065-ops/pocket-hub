@@ -167,7 +167,7 @@ internal fun AiMarkdownView(
                             )
                             Text(
                                 text = "复制代码",
-                                color = Color(0xFF38BDF8),
+                                color = AccentCyan,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.clickable {
@@ -185,7 +185,7 @@ internal fun AiMarkdownView(
                         ) {
                             Text(
                                 text = block.text,
-                                color = Color(0xFFE2E8F0),
+                                color = TextPrimary,
                                 fontSize = 12.sp,
                                 lineHeight = 18.sp,
                                 fontFamily = FontFamily.Monospace
@@ -194,7 +194,7 @@ internal fun AiMarkdownView(
                     }
                 } else {
                     Text(
-                        text = parseInlineMd(block.text, Color(0xFF38BDF8)),
+                        text = parseInlineMd(block.text, AccentCyan),
                         color = Color(0xFFF1F5F9),
                         fontSize = 14.5.sp,
                         lineHeight = 22.sp

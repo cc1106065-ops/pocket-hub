@@ -2,6 +2,7 @@ package com.pockethub.updater;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
@@ -98,12 +99,16 @@ public final class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final AtomicBoolean downloading = new AtomicBoolean(false);
     private final AtomicBoolean cancelFlag = new AtomicBoolean(false);
+    private final AtomicBoolean fetchingVersion = new AtomicBoolean(false);
 
+    private boolean isDarkMode = true;
     private int selectedAppIdx = 0;
     private int selectedMirrorIdx = 0;
 
     private Button[] appBtns;
-    private Button[] mirrorBtns;
+    private TextView tvMirrorCurrent;
+    private Button btnSwitchMirror;
+    private Button btnThemeToggle;
     private TextView tvVersionInfo;
     private TextView tvSpeedBig;
     private TextView tvSizeAndPct;
@@ -112,19 +117,41 @@ public final class MainActivity extends Activity {
     private Button btnStartPause;
     private Button btnInstallReady;
     private Button btnClearCache;
-    private Button btnRefreshVer;
     private Button btnSelfUpdateBanner;
-    private TextView tvLog;
 
-    private final StringBuilder logBuf = new StringBuilder();
+    private final Runnable autoRefreshTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!downloading.get()) {
+                refreshAppSelectionUI();
+            }
+            fetchVersionJson();
+            ui.postDelayed(this, 1000L);
+        }
+    };
+
+    private int colBg() { return isDarkMode ? 0xFF0B1120 : 0xFFF1F5F9; }
+    private int colCard() { return isDarkMode ? 0xFF111827 : 0xFFFFFFFF; }
+    private int colBorder() { return isDarkMode ? 0xFF1F2937 : 0xFFCBD5E1; }
+    private int colTextMain() { return isDarkMode ? 0xFFF8FAFC : 0xFF0F172A; }
+    private int colTextSub() { return isDarkMode ? 0xFF94A3B8 : 0xFF475569; }
+    private int colTextBody() { return isDarkMode ? 0xFFCBD5E1 : 0xFF334155; }
+    private int colPillIdleBg() { return isDarkMode ? 0xFF1E293B : 0xFFE2E8F0; }
+    private int colPillIdleText() { return isDarkMode ? 0xFFCBD5E1 : 0xFF1E293B; }
+    private int colPillIdleBorder() { return isDarkMode ? 0xFF334155 : 0xFFCBD5E1; }
+    private int colSpeed() { return isDarkMode ? 0xFF38BDF8 : 0xFF0284C7; }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
+        SharedPreferences sp = getSharedPreferences("updater_prefs", MODE_PRIVATE);
+        isDarkMode = sp.getBoolean("dark_mode", false);
+        selectedMirrorIdx = sp.getInt("mirror_idx", 0) % MIRROR_NAMES.length;
+
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(0xFF0B1120);
+        scroll.setBackgroundColor(colBg());
         scroll.setFillViewport(true);
 
         LinearLayout root = new LinearLayout(this);
@@ -132,19 +159,36 @@ public final class MainActivity extends Activity {
         root.setPadding(dp(14), dp(16), dp(14), dp(20));
         scroll.addView(root);
 
-        // Header
+        // Header row with Day/Night toggle
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
         TextView tvTitle = new TextView(this);
-        tvTitle.setText("极速下载管理器 v1.1");
-        tvTitle.setTextColor(0xFFF8FAFC);
+        tvTitle.setText("极速下载管理器 v1.2");
+        tvTitle.setTextColor(colTextMain());
         tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
         tvTitle.getPaint().setFakeBoldText(true);
-        root.addView(tvTitle);
+        headerRow.addView(tvTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        btnThemeToggle = makePillBtn(isDarkMode ? "☀ 切白天" : "🌙 切夜间");
+        styleButton(btnThemeToggle, colPillIdleBg(), colTextMain(), colPillIdleBorder());
+        btnThemeToggle.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                getSharedPreferences("updater_prefs", MODE_PRIVATE)
+                        .edit().putBoolean("dark_mode", !isDarkMode).apply();
+                recreate();
+            }
+        });
+        headerRow.addView(btnThemeToggle, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)));
+        root.addView(headerRow);
 
         TextView tvSub = new TextView(this);
-        tvSub.setText("支持断点续传 · 实时网速监控 · 安装包证书完整度校验");
-        tvSub.setTextColor(0xFF94A3B8);
+        tvSub.setText("每秒自动同步云端 · 断点续传 · 安装包证书校验");
+        tvSub.setTextColor(colTextSub());
         tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        tvSub.setPadding(0, dp(2), 0, dp(10));
+        tvSub.setPadding(0, dp(3), 0, dp(10));
         root.addView(tvSub);
 
         btnSelfUpdateBanner = makeActionBtn("发现下载器新版本，点此一键原地升级", 0xFF059669, 0xFFFFFFFF);
@@ -203,45 +247,39 @@ public final class MainActivity extends Activity {
         appCard.addView(appRow2, row2Lp);
 
         tvVersionInfo = new TextView(this);
-        tvVersionInfo.setTextColor(0xFFCBD5E1);
+        tvVersionInfo.setTextColor(colTextBody());
         tvVersionInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         tvVersionInfo.setPadding(0, dp(10), 0, 0);
         appCard.addView(tvVersionInfo);
-
-        btnRefreshVer = makeActionBtn("刷新云端最新版本", 0xFF1E293B, 0xFF38BDF8);
-        btnRefreshVer.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                fetchVersionJson();
-            }
-        });
-        LinearLayout.LayoutParams refLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
-        refLp.topMargin = dp(8);
-        appCard.addView(btnRefreshVer, refLp);
         root.addView(appCard);
 
-        // 2. Mirror selector card
+        // 2. Compact single-row mirror switcher card
         LinearLayout mirrorCard = makeCard();
-        mirrorCard.addView(makeSectionLabel("2. 选择下载线路（卡住可暂停换线续传）"));
-        mirrorBtns = new Button[MIRROR_NAMES.length];
-        for (int i = 0; i < MIRROR_NAMES.length; i++) {
-            final int idx = i;
-            Button b = makePillBtn(MIRROR_NAMES[i]);
-            b.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    selectedMirrorIdx = idx;
-                    refreshMirrorSelectionUI();
-                    appendLog("已切换至 " + MIRROR_NAMES[idx]);
-                }
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
-            if (i > 0) lp.topMargin = dp(6);
-            mirrorCard.addView(b, lp);
-            mirrorBtns[i] = b;
-        }
+        mirrorCard.addView(makeSectionLabel("2. 下载线路（默认线路1）"));
+        LinearLayout mirrorRow = new LinearLayout(this);
+        mirrorRow.setOrientation(LinearLayout.HORIZONTAL);
+        mirrorRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        tvMirrorCurrent = new TextView(this);
+        tvMirrorCurrent.setTextColor(colTextMain());
+        tvMirrorCurrent.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        tvMirrorCurrent.getPaint().setFakeBoldText(true);
+        mirrorRow.addView(tvMirrorCurrent, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        btnSwitchMirror = makePillBtn("切换线路");
+        styleButton(btnSwitchMirror, 0xFF0F766E, 0xFFFFFFFF, 0xFF2DD4BF);
+        btnSwitchMirror.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                selectedMirrorIdx = (selectedMirrorIdx + 1) % MIRROR_NAMES.length;
+                getSharedPreferences("updater_prefs", MODE_PRIVATE)
+                        .edit().putInt("mirror_idx", selectedMirrorIdx).apply();
+                refreshMirrorSelectionUI();
+                toast("已切换至 " + MIRROR_NAMES[selectedMirrorIdx]);
+            }
+        });
+        mirrorRow.addView(btnSwitchMirror, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)));
+        mirrorCard.addView(mirrorRow);
         root.addView(mirrorCard);
 
         // 3. Live progress dashboard card
@@ -250,7 +288,7 @@ public final class MainActivity extends Activity {
 
         tvSpeedBig = new TextView(this);
         tvSpeedBig.setText("0.0 KB/s");
-        tvSpeedBig.setTextColor(0xFF38BDF8);
+        tvSpeedBig.setTextColor(colSpeed());
         tvSpeedBig.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f);
         tvSpeedBig.getPaint().setFakeBoldText(true);
         tvSpeedBig.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -259,7 +297,7 @@ public final class MainActivity extends Activity {
 
         tvSizeAndPct = new TextView(this);
         tvSizeAndPct.setText("等待开始 · 0.00 / -- MB (0%)");
-        tvSizeAndPct.setTextColor(0xFFF1F5F9);
+        tvSizeAndPct.setTextColor(colTextMain());
         tvSizeAndPct.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         tvSizeAndPct.setGravity(Gravity.CENTER_HORIZONTAL);
         dashCard.addView(tvSizeAndPct);
@@ -275,7 +313,7 @@ public final class MainActivity extends Activity {
 
         tvEtaAndStatus = new TextView(this);
         tvEtaAndStatus.setText("状态：就绪");
-        tvEtaAndStatus.setTextColor(0xFF94A3B8);
+        tvEtaAndStatus.setTextColor(colTextSub());
         tvEtaAndStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         tvEtaAndStatus.setGravity(Gravity.CENTER_HORIZONTAL);
         dashCard.addView(tvEtaAndStatus);
@@ -314,7 +352,7 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams insLp = new LinearLayout.LayoutParams(0, dp(42), 1.3f);
         subActRow.addView(btnInstallReady, insLp);
 
-        btnClearCache = makeActionBtn("清空重下", 0xFF334155, 0xFFFCA5A5);
+        btnClearCache = makeActionBtn("清空重下", isDarkMode ? 0xFF334155 : 0xFFFEE2E2, isDarkMode ? 0xFFFCA5A5 : 0xFFDC2626);
         btnClearCache.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -332,21 +370,23 @@ public final class MainActivity extends Activity {
 
         root.addView(dashCard);
 
-        // 4. Mini diagnostic log card
-        LinearLayout logCard = makeCard();
-        logCard.addView(makeSectionLabel("下载与校验日志"));
-        tvLog = new TextView(this);
-        tvLog.setTextColor(0xFF94A3B8);
-        tvLog.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        tvLog.setText("准备就绪...");
-        logCard.addView(tvLog);
-        root.addView(logCard);
-
         setContentView(scroll);
 
         refreshAppSelectionUI();
         refreshMirrorSelectionUI();
-        fetchVersionJson();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        ui.removeCallbacks(autoRefreshTick);
+        ui.post(autoRefreshTick);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        ui.removeCallbacks(autoRefreshTick);
     }
 
     private File getWorkDir() {
@@ -389,10 +429,16 @@ public final class MainActivity extends Activity {
     private void refreshAppSelectionUI() {
         for (int i = 0; i < appBtns.length; i++) {
             boolean sel = (i == selectedAppIdx);
-            styleButton(appBtns[i], sel ? 0xFF0284C7 : 0xFF1E293B, sel ? 0xFFFFFFFF : 0xFFCBD5E1, sel ? 0xFF38BDF8 : 0xFF334155);
+            styleButton(
+                    appBtns[i],
+                    sel ? 0xFF0284C7 : colPillIdleBg(),
+                    sel ? 0xFFFFFFFF : colPillIdleText(),
+                    sel ? 0xFF38BDF8 : colPillIdleBorder()
+            );
         }
         AppItem item = apps[selectedAppIdx];
         String localVer = getInstalledVersion(item.pkgName);
+        int localCode = getInstalledVersionCode(item.pkgName);
         File ready = getReadyFile(item);
         File part = getPartFile(item);
         String cacheHint = "";
@@ -402,17 +448,33 @@ public final class MainActivity extends Activity {
             cacheHint = String.format(Locale.US, "\n检测到断点缓存：已下 %.2f MB（点开始将自动续传）", part.length() / (1024.0 * 1024.0));
         }
         tvVersionInfo.setText("当前本机：" + localVer + "\n云端最新：" + item.latestVer + (item.latestCode > 0 ? " (code " + item.latestCode + ")" : "") + cacheHint);
+
+        if (!downloading.get()) {
+            boolean isLatest = (item.latestCode > 0 && localCode >= item.latestCode);
+            if (isLatest) {
+                btnStartPause.setEnabled(false);
+                btnStartPause.setText(item.title + " 已是最新版本");
+                styleButton(btnStartPause, isDarkMode ? 0xFF1E293B : 0xFFCBD5E1, isDarkMode ? 0xFF64748B : 0xFF64748B, colBorder());
+            } else {
+                btnStartPause.setEnabled(true);
+                if (localCode > 0 && item.latestCode > localCode) {
+                    btnStartPause.setText("下载 " + item.title + " 最新版本");
+                } else {
+                    btnStartPause.setText("开始下载 " + item.title);
+                }
+                styleButton(btnStartPause, 0xFF0284C7, 0xFFFFFFFF, 0xFF38BDF8);
+            }
+        }
     }
 
     private void refreshMirrorSelectionUI() {
-        for (int i = 0; i < mirrorBtns.length; i++) {
-            boolean sel = (i == selectedMirrorIdx);
-            styleButton(mirrorBtns[i], sel ? 0xFF0F766E : 0xFF1E293B, sel ? 0xFFFFFFFF : 0xFFCBD5E1, sel ? 0xFF2DD4BF : 0xFF334155);
+        if (tvMirrorCurrent != null) {
+            tvMirrorCurrent.setText("当前：" + MIRROR_NAMES[selectedMirrorIdx]);
         }
     }
 
     private void fetchVersionJson() {
-        appendLog("正在获取云端 version.json ...");
+        if (!fetchingVersion.compareAndSet(false, true)) return;
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -482,11 +544,14 @@ public final class MainActivity extends Activity {
                         if (conn != null) conn.disconnect();
                     }
                 }
+                fetchingVersion.set(false);
                 if (!ok) {
                     ui.post(new Runnable() {
                         @Override
                         public void run() {
-                            appendLog("获取 version.json 失败，仍可直接按默认地址下载");
+                            if (!downloading.get() && tvEtaAndStatus != null) {
+                                tvEtaAndStatus.setText("状态：自动同步重试中（也可直接下载）");
+                            }
                         }
                     });
                 }
@@ -833,12 +898,7 @@ public final class MainActivity extends Activity {
     }
 
     private void appendLog(String msg) {
-        if (logBuf.length() > 1200) {
-            logBuf.delete(0, 600);
-        }
-        if (logBuf.length() > 0) logBuf.append("\n");
-        logBuf.append("• ").append(msg);
-        if (tvLog != null) tvLog.setText(logBuf.toString());
+        // Log card removed per user request; status is shown directly in progress card
     }
 
     private void toast(String msg) {
@@ -850,9 +910,9 @@ public final class MainActivity extends Activity {
         ll.setOrientation(LinearLayout.VERTICAL);
         ll.setPadding(dp(12), dp(12), dp(12), dp(12));
         GradientDrawable gd = new GradientDrawable();
-        gd.setColor(0xFF111827);
+        gd.setColor(colCard());
         gd.setCornerRadius(dp(12));
-        gd.setStroke(dp(1), 0xFF1F2937);
+        gd.setStroke(dp(1), colBorder());
         ll.setBackground(gd);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -864,7 +924,7 @@ public final class MainActivity extends Activity {
     private TextView makeSectionLabel(String txt) {
         TextView tv = new TextView(this);
         tv.setText(txt);
-        tv.setTextColor(0xFF94A3B8);
+        tv.setTextColor(colTextSub());
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tv.getPaint().setFakeBoldText(true);
         tv.setPadding(0, 0, 0, dp(8));

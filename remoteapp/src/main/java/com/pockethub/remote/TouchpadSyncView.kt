@@ -288,6 +288,19 @@ internal fun TouchpadSyncView(
     var activeLeftIdx by remember { mutableIntStateOf(-1) }
     var leftSwipeCancelled by remember { mutableStateOf(false) }
 
+    // 左触摸板模式（关闭=经典三键，开启=左触摸板：单击/双击/上滑/下滑 4 个独立指令）
+    var leftTouchpadMode by remember { mutableStateOf(prefs.getBoolean("retro_left_touchpad_mode", false)) }
+    var leftPadSingleCode by remember { mutableStateOf(prefs.getString("retro_lpad_single", "ENTER") ?: "ENTER") }
+    var leftPadDoubleCode by remember { mutableStateOf(prefs.getString("retro_lpad_double", "BACKSPACE") ?: "BACKSPACE") }
+    var leftPadSwipeUpCode by remember { mutableStateOf(prefs.getString("retro_lpad_up", "SELECT_ALL") ?: "SELECT_ALL") }
+    var leftPadSwipeDownCode by remember { mutableStateOf(prefs.getString("retro_lpad_down", "SELECT_ALL") ?: "SELECT_ALL") }
+    var leftPadPendingSingleJob by remember { mutableStateOf<Job?>(null) }
+    var leftPadLastTapUpMs by remember { mutableLongStateOf(0L) }
+
+    // 顶部输入框点击锁定末尾 1 秒（永远从最后一个字开始输入）
+    var lockCursorEnd1s by remember { mutableStateOf(prefs.getBoolean("retro_lock_cursor_end_1s", true)) }
+    var cursorEndLockUntilMs by remember { mutableLongStateOf(0L) }
+
     // 触控板单击 / 双击 / 长按快捷键 & 双击判定时间
     var singleTapCode by remember {
         mutableStateOf(prefs.getString("pad_single_tap", "SMART_COPY_ENTER") ?: "SMART_COPY_ENTER")
@@ -605,10 +618,16 @@ internal fun TouchpadSyncView(
                     Spacer(modifier = Modifier.width(5.dp))
                     BasicTextField(
                         value = textValue,
-                        onValueChange = { newVal ->
+                        onValueChange = { rawVal ->
                             markUserActive()
+                            val nowMs = System.currentTimeMillis()
+                            val newVal = if (lockCursorEnd1s && nowMs <= cursorEndLockUntilMs) {
+                                rawVal.copy(selection = TextRange(rawVal.text.length))
+                            } else {
+                                rawVal
+                            }
                             textValue = newVal
-                            lastInputAtMs = System.currentTimeMillis()
+                            lastInputAtMs = nowMs
                             if (!syncEnabled) {
                                 lastSyncedText = newVal.text
                                 return@BasicTextField
@@ -629,8 +648,21 @@ internal fun TouchpadSyncView(
                         modifier = Modifier
                             .weight(1f)
                             .focusRequester(focusRequester)
+                            .pointerInput(lockCursorEnd1s) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    if (lockCursorEnd1s) {
+                                        cursorEndLockUntilMs = System.currentTimeMillis() + 1000L
+                                        textValue = textValue.copy(selection = TextRange(textValue.text.length))
+                                    }
+                                }
+                            }
                             .onFocusChanged { state ->
                                 imeOpen = state.isFocused
+                                if (state.isFocused && lockCursorEnd1s) {
+                                    cursorEndLockUntilMs = System.currentTimeMillis() + 1000L
+                                    textValue = textValue.copy(selection = TextRange(textValue.text.length))
+                                }
                             },
                         decorationBox = { innerTextField ->
                             Box(
@@ -661,7 +693,100 @@ internal fun TouchpadSyncView(
                 val colWidthPx = with(density) { maxWidth.toPx() }
                 val colHeightPx = with(density) { maxHeight.toPx() }
                 val cancelRightMarginPx = with(density) { 26.dp.toPx() }
+                val curLeftPadSingle by rememberUpdatedState(leftPadSingleCode)
+                val curLeftPadDouble by rememberUpdatedState(leftPadDoubleCode)
+                val curLeftPadUp by rememberUpdatedState(leftPadSwipeUpCode)
+                val curLeftPadDown by rememberUpdatedState(leftPadSwipeDownCode)
+                val curDoubleTapMs by rememberUpdatedState(doubleTapMs)
 
+                if (leftTouchpadMode) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF0E1B2A))
+                            .border(1.8.dp, Color(0xFF38BDF8), RoundedCornerShape(14.dp))
+                            .pointerInput(colWidthPx, colHeightPx) {
+                                val swipeThreshPx = with(density) { 36.dp.toPx() }
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    down.consume()
+                                    markUserActive()
+                                    showQuickMenu = false
+                                    val startY = down.position.y
+                                    var lastY = startY
+                                    var swiped = false
+
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val pressed = ev.changes.filter { it.pressed }
+                                        if (pressed.isEmpty()) break
+                                        val p0 = pressed[0]
+                                        p0.consume()
+                                        lastY = p0.position.y
+                                        val dy = lastY - startY
+                                        if (!swiped && kotlin.math.abs(dy) >= swipeThreshPx) {
+                                            swiped = true
+                                            leftPadPendingSingleJob?.cancel()
+                                            leftPadPendingSingleJob = null
+                                            leftPadLastTapUpMs = 0L
+                                            if (dy < 0f) {
+                                                fireShortcutCode(curLeftPadUp, skipVibe = false)
+                                            } else {
+                                                fireShortcutCode(curLeftPadDown, skipVibe = false)
+                                            }
+                                        }
+                                    }
+
+                                    if (!swiped) {
+                                        val now = System.currentTimeMillis()
+                                        if (now - leftPadLastTapUpMs <= curDoubleTapMs) {
+                                            leftPadPendingSingleJob?.cancel()
+                                            leftPadPendingSingleJob = null
+                                            leftPadLastTapUpMs = 0L
+                                            fireShortcutCode(curLeftPadDouble, skipVibe = false)
+                                        } else {
+                                            leftPadLastTapUpMs = now
+                                            leftPadPendingSingleJob?.cancel()
+                                            leftPadPendingSingleJob = scope.launch {
+                                                kotlinx.coroutines.delay(curDoubleTapMs.toLong())
+                                                leftPadLastTapUpMs = 0L
+                                                fireShortcutCode(curLeftPadSingle, skipVibe = false)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(8.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.SpaceBetween,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "左触摸板",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF38BDF8)
+                            )
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text("单击: ${shortcutByCode(leftPadSingleCode).shortLabel}", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF4ADE80))
+                                Text("双击: ${shortcutByCode(leftPadDoubleCode).shortLabel}", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFF87171))
+                                Text("上滑: ${shortcutByCode(leftPadSwipeUpCode).shortLabel}", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF60A5FA))
+                                Text("下滑: ${shortcutByCode(leftPadSwipeDownCode).shortLabel}", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFFBBF24))
+                            }
+                            Text(
+                                text = "菜单可改手势",
+                                fontSize = 10.sp,
+                                color = Color(0xFF94A3B8)
+                            )
+                        }
+                    }
+                } else {
                 Column(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -783,6 +908,7 @@ internal fun TouchpadSyncView(
                             }
                         }
                 )
+                }
             }
 
             }
@@ -1330,6 +1456,27 @@ internal fun TouchpadSyncView(
                         }
                     }
 
+                    // 5.5 左触摸板设置（单击 / 双击 / 往上滑 / 往下滑 各自独立设置）
+                    SettingSectionTitle("左触摸板模式与手势", p.cyan)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("开启左触摸板模式", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.textMain)
+                            Text("开启后左侧三键区合并为触摸板，支持单双击和上下滑", fontSize = 10.sp, color = p.textSub)
+                        }
+                        Switch(
+                            checked = leftTouchpadMode,
+                            onCheckedChange = { on ->
+                                leftTouchpadMode = on
+                                prefs.edit().putBoolean("retro_left_touchpad_mode", on).apply()
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = p.onAccent, checkedTrackColor = p.cyan)
+                        )
+                    }
+                    SettingPickerRow("左板 · 单击", shortcutByCode(leftPadSingleCode).shortLabel, p.green, p) { pickerMode = "LPAD_SINGLE" }
+                    SettingPickerRow("左板 · 双击", shortcutByCode(leftPadDoubleCode).shortLabel, Color(0xFFF87171), p) { pickerMode = "LPAD_DOUBLE" }
+                    SettingPickerRow("左板 · 往上滑", shortcutByCode(leftPadSwipeUpCode).shortLabel, p.cyan, p) { pickerMode = "LPAD_UP" }
+                    SettingPickerRow("左板 · 往下滑", shortcutByCode(leftPadSwipeDownCode).shortLabel, p.amber, p) { pickerMode = "LPAD_DOWN" }
+
                     // 6. 右侧触控板手势指令
                     SettingSectionTitle("右侧触控板手势指令", p.cyan)
                     SettingPickerRow("单击指令", shortcutByCode(singleTapCode).shortLabel, p.cyan, p) { pickerMode = "SINGLE" }
@@ -1427,6 +1574,20 @@ internal fun TouchpadSyncView(
                             onCheckedChange = { on ->
                                 autoPopIme = on
                                 prefs.edit().putBoolean("retro_auto_pop_ime", on).apply()
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = p.onAccent, checkedTrackColor = p.cyan)
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("输入框点击锁定末尾 1 秒", fontSize = 12.sp, color = p.textMain)
+                            Text("点输入框永远从最后一个字开始输入，1秒后再自由选字", fontSize = 10.sp, color = p.textSub)
+                        }
+                        Switch(
+                            checked = lockCursorEnd1s,
+                            onCheckedChange = { on ->
+                                lockCursorEnd1s = on
+                                prefs.edit().putBoolean("retro_lock_cursor_end_1s", on).apply()
                             },
                             colors = SwitchDefaults.colors(checkedThumbColor = p.onAccent, checkedTrackColor = p.cyan)
                         )
@@ -1567,6 +1728,10 @@ internal fun TouchpadSyncView(
             "LEFT0" -> leftBtn0Code
             "LEFT1" -> leftBtn1Code
             "LEFT2" -> leftBtn2Code
+            "LPAD_SINGLE" -> leftPadSingleCode
+            "LPAD_DOUBLE" -> leftPadDoubleCode
+            "LPAD_UP" -> leftPadSwipeUpCode
+            "LPAD_DOWN" -> leftPadSwipeDownCode
             else -> ""
         }
         val titleText = when (activePicker) {
@@ -1577,6 +1742,10 @@ internal fun TouchpadSyncView(
             "LEFT0" -> "更换左侧第 1 键（绿）功能"
             "LEFT1" -> "更换左侧第 2 键（红）功能"
             "LEFT2" -> "更换左侧第 3 键（蓝）功能"
+            "LPAD_SINGLE" -> "左触摸板 · 单击指令"
+            "LPAD_DOUBLE" -> "左触摸板 · 双击指令"
+            "LPAD_UP" -> "左触摸板 · 往上滑指令"
+            "LPAD_DOWN" -> "左触摸板 · 往下滑指令"
             else -> "选择指令"
         }
         AlertDialog(
@@ -1639,6 +1808,22 @@ internal fun TouchpadSyncView(
                                                 "LEFT2" -> {
                                                     leftBtn2Code = opt.code
                                                     prefs.edit().putString("retro_left_btn_2", opt.code).apply()
+                                                }
+                                                "LPAD_SINGLE" -> {
+                                                    leftPadSingleCode = opt.code
+                                                    prefs.edit().putString("retro_lpad_single", opt.code).apply()
+                                                }
+                                                "LPAD_DOUBLE" -> {
+                                                    leftPadDoubleCode = opt.code
+                                                    prefs.edit().putString("retro_lpad_double", opt.code).apply()
+                                                }
+                                                "LPAD_UP" -> {
+                                                    leftPadSwipeUpCode = opt.code
+                                                    prefs.edit().putString("retro_lpad_up", opt.code).apply()
+                                                }
+                                                "LPAD_DOWN" -> {
+                                                    leftPadSwipeDownCode = opt.code
+                                                    prefs.edit().putString("retro_lpad_down", opt.code).apply()
                                                 }
                                             }
                                             pickerMode = null

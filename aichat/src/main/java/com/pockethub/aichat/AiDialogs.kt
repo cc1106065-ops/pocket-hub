@@ -27,17 +27,23 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.launch
 import java.util.UUID
 
-internal val BgDark = Color(0xFF0B1120)
-internal val SurfaceDark = Color(0xFF111A2E)
-internal val CardDark = Color(0xFF162038)
-internal val BorderDark = Color(0xFF24324F)
-internal val AccentCyan = Color(0xFF38BDF8)
+internal var aiIsDarkTheme by mutableStateOf(false)
+internal val BgDark: Color get() = if (aiIsDarkTheme) Color(0xFF0B1120) else Color(0xFFF8FAFC)
+internal val SurfaceDark: Color get() = if (aiIsDarkTheme) Color(0xFF111A2E) else Color(0xFFFFFFFF)
+internal val CardDark: Color get() = if (aiIsDarkTheme) Color(0xFF162038) else Color(0xFFF1F5F9)
+internal val BorderDark: Color get() = if (aiIsDarkTheme) Color(0xFF24324F) else Color(0xFFCBD5E1)
+internal val AccentCyan: Color get() = if (aiIsDarkTheme) Color(0xFF38BDF8) else Color(0xFF0284C7)
 internal val AccentBlue = Color(0xFF2563EB)
-internal val AccentTeal = Color(0xFF14B8A6)
-internal val AccentAmber = Color(0xFFF59E0B)
-internal val AccentRose = Color(0xFFF43F5E)
-internal val TextPrimary = Color(0xFFF8FAFC)
-internal val TextSecondary = Color(0xFF94A3B8)
+internal val AccentTeal = Color(0xFF0D9488)
+internal val AccentAmber = Color(0xFFD97706)
+internal val AccentRose = Color(0xFFE11D48)
+internal val TextPrimary: Color get() = if (aiIsDarkTheme) Color(0xFFF8FAFC) else Color(0xFF0F172A)
+internal val TextSecondary: Color get() = if (aiIsDarkTheme) Color(0xFF94A3B8) else Color(0xFF475569)
+internal val ChipIdleBg: Color get() = if (aiIsDarkTheme) Color(0xFF1E293B) else Color(0xFF334155)
+internal val ActiveCardBg: Color get() = if (aiIsDarkTheme) Color(0xFF172542) else Color(0xFFE0F2FE)
+internal val ReasoningBg: Color get() = if (aiIsDarkTheme) Color(0xFF0E172A) else Color(0xFFF5F3FF)
+internal val ReasoningBorder: Color get() = if (aiIsDarkTheme) Color(0xFF312E81) else Color(0xFFC4B5FD)
+internal val ReasoningTitle: Color get() = if (aiIsDarkTheme) Color(0xFFA78BFA) else Color(0xFF6D28D9)
 
 @Composable
 internal fun ProviderManagerDialog(
@@ -110,7 +116,7 @@ internal fun ProviderManagerDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(if (isActive) Color(0xFF172542) else CardDark)
+                                .background(if (isActive) ActiveCardBg else CardDark)
                                 .border(1.dp, if (isActive) AccentCyan else BorderDark, RoundedCornerShape(12.dp))
                                 .padding(12.dp)
                         ) {
@@ -153,7 +159,7 @@ internal fun ProviderManagerDialog(
 
                             Spacer(Modifier.height(4.dp))
                             Text(p.baseUrl, color = TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("默认模型：${p.defaultModel} · 共 ${p.models.size} 个模型", color = Color(0xFFCBD5E1), fontSize = 11.sp)
+                            Text("默认模型：${p.defaultModel} · 共 ${p.models.size} 个模型", color = TextSecondary, fontSize = 11.sp)
 
                             if (!st.isNullOrBlank()) {
                                 Spacer(Modifier.height(4.dp))
@@ -449,7 +455,7 @@ internal fun ModelPickerDialog(
                                             .fillMaxWidth()
                                             .padding(vertical = 3.dp)
                                             .clip(RoundedCornerShape(8.dp))
-                                            .background(if (selected) Color(0xFF1D4ED8) else Color(0xFF0F172A))
+                                            .background(if (selected) AccentBlue else BgDark)
                                             .clickable {
                                                 if (multiMode) {
                                                     picked = if (pair in picked) {
@@ -469,7 +475,7 @@ internal fun ModelPickerDialog(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(m, color = TextPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(m, color = if (selected) Color.White else TextPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         if (selected) {
                                             Text("✓", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                         }
@@ -558,7 +564,7 @@ internal fun AssistantMarketDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(if (active) Color(0xFF172542) else CardDark)
+                                .background(if (active) ActiveCardBg else CardDark)
                                 .border(1.dp, if (active) AccentCyan else BorderDark, RoundedCornerShape(12.dp))
                                 .clickable {
                                     onSelect(a)
@@ -672,16 +678,28 @@ internal fun ParamsTuningDialog(
     var maxTokens by remember { mutableStateOf(settings.maxTokens.toFloat()) }
     var stream by remember { mutableStateOf(settings.streamEnabled) }
     var thinking by remember { mutableStateOf(settings.thinkingEnabled) }
+    var dark by remember { mutableStateOf(settings.darkMode) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = SurfaceDark,
-        title = { Text("模型参数调节", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+        title = { Text("外观主题与模型参数", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("深色夜间模式", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text("关闭为清爽白天浅色模式，开启为深色护眼模式", color = TextSecondary, fontSize = 10.sp)
+                    }
+                    Switch(checked = dark, onCheckedChange = { dark = it })
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -725,7 +743,8 @@ internal fun ParamsTuningDialog(
                             contextTurns = ctxTurns.toInt(),
                             maxTokens = maxTokens.toInt(),
                             streamEnabled = stream,
-                            thinkingEnabled = thinking
+                            thinkingEnabled = thinking,
+                            darkMode = dark
                         )
                     )
                     onDismiss()

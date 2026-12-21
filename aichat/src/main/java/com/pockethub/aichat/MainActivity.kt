@@ -51,14 +51,25 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = AccentBlue,
-                    secondary = AccentCyan,
-                    background = BgDark,
-                    surface = SurfaceDark,
-                    onBackground = TextPrimary,
-                    onSurface = TextPrimary
-                )
+                colorScheme = if (aiIsDarkTheme) {
+                    darkColorScheme(
+                        primary = AccentBlue,
+                        secondary = AccentCyan,
+                        background = BgDark,
+                        surface = SurfaceDark,
+                        onBackground = TextPrimary,
+                        onSurface = TextPrimary
+                    )
+                } else {
+                    lightColorScheme(
+                        primary = AccentBlue,
+                        secondary = AccentCyan,
+                        background = BgDark,
+                        surface = SurfaceDark,
+                        onBackground = TextPrimary,
+                        onSurface = TextPrimary
+                    )
+                }
             ) {
                 AiChatRootScreen()
             }
@@ -72,6 +83,9 @@ internal fun AiChatRootScreen() {
     val scope = rememberCoroutineScope()
 
     var appData by remember { mutableStateOf(AiStore.load(ctx)) }
+    SideEffect {
+        aiIsDarkTheme = appData.settings.darkMode
+    }
     var activeSessionId by remember {
         mutableStateOf(appData.sessions.firstOrNull()?.id.orEmpty())
     }
@@ -401,7 +415,7 @@ internal fun AiChatRootScreen() {
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(if (selected) Color(0xFF1A2B4C) else CardDark)
+                                    .background(if (selected) ActiveCardBg else CardDark)
                                     .border(1.dp, if (selected) AccentCyan else BorderDark, RoundedCornerShape(10.dp))
                                     .clickable {
                                         activeSessionId = s.id
@@ -567,6 +581,12 @@ internal fun AiChatRootScreen() {
                     }
 
                     Spacer(Modifier.width(6.dp))
+                    SmallChipButton(if (appData.settings.darkMode) "☀" else "🌙", ChipIdleBg) {
+                        val nextDark = !appData.settings.darkMode
+                        aiIsDarkTheme = nextDark
+                        persist(appData.copy(settings = appData.settings.copy(darkMode = nextDark)))
+                    }
+                    Spacer(Modifier.width(5.dp))
                     SmallChipButton("服务商", if (activeProvider.apiKey.isBlank()) AccentAmber else Color(0xFF1E3A5F)) {
                         showProvidersDialog = true
                     }
@@ -890,7 +910,7 @@ private fun WelcomeEmptyState(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF2B1D0E))
+                    .background(if (aiIsDarkTheme) Color(0xFF2B1D0E) else Color(0xFFFEF3C7))
                     .border(1.dp, AccentAmber, RoundedCornerShape(12.dp))
                     .clickable(onClick = onOpenProviders)
                     .padding(12.dp),
@@ -899,7 +919,7 @@ private fun WelcomeEmptyState(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("尚未配置 ${provider.name} 的 API Key", color = AccentAmber, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                    Text("点此填入 DeepSeek / Gemini / OpenAI 等任意密钥即可开始对话", color = Color(0xFFFDE68A), fontSize = 11.sp)
+                    Text("点此填入 DeepSeek / Gemini / OpenAI 等任意密钥即可开始对话", color = if (aiIsDarkTheme) Color(0xFFFDE68A) else Color(0xFF92400E), fontSize = 11.sp)
                 }
                 Text("去配置 →", color = AccentAmber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
@@ -923,7 +943,7 @@ private fun WelcomeEmptyState(
                         .clickable { onQuickPrompt(q) }
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
-                    Text(q, color = Color(0xFFCBD5E1), fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(q, color = TextPrimary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -1009,8 +1029,8 @@ private fun ChatMessageCard(
                         .fillMaxWidth()
                         .padding(bottom = 8.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xFF0E172A))
-                        .border(1.dp, Color(0xFF312E81), RoundedCornerShape(10.dp))
+                        .background(ReasoningBg)
+                        .border(1.dp, ReasoningBorder, RoundedCornerShape(10.dp))
                         .padding(9.dp)
                 ) {
                     Row(
@@ -1023,7 +1043,7 @@ private fun ChatMessageCard(
                         val secStr = if (msg.thinkingMs > 0) String.format("%.1fs", msg.thinkingMs / 1000.0) else ""
                         Text(
                             "🧠 深度思考过程 $secStr",
-                            color = Color(0xFFA78BFA),
+                            color = ReasoningTitle,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -1037,7 +1057,7 @@ private fun ChatMessageCard(
                         Spacer(Modifier.height(6.dp))
                         Text(
                             msg.reasoning,
-                            color = Color(0xFF94A3B8),
+                            color = TextSecondary,
                             fontSize = 12.sp,
                             lineHeight = 18.sp
                         )

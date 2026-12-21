@@ -76,7 +76,8 @@ internal data class AiGlobalSettings(
     val temperature: Float = 0.7f,
     val topP: Float = 0.95f,
     val contextTurns: Int = 12,
-    val maxTokens: Int = 4096
+    val maxTokens: Int = 4096,
+    val darkMode: Boolean = false
 )
 
 internal data class AiAppStateData(
@@ -390,6 +391,7 @@ internal object AiStore {
                 put("topP", data.settings.topP.toDouble())
                 put("contextTurns", data.settings.contextTurns)
                 put("maxTokens", data.settings.maxTokens)
+                put("darkMode", data.settings.darkMode)
             })
 
             val tmp = File(context.filesDir, "$FILE_NAME.tmp")
