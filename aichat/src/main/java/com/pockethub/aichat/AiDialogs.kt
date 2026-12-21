@@ -472,42 +472,50 @@ internal fun ModelPickerDialog(
     providers: List<AiProvider>,
     activeProviderId: String,
     activeModel: String,
+    thinkingEnabled: Boolean,
+    reasoningEffort: String,
     compareEnabled: Boolean,
     compareTargets: List<Pair<String, String>>,
     onDismiss: () -> Unit,
     onSelectSingle: (providerId: String, model: String) -> Unit,
+    onSelectReasoning: (enabled: Boolean, effort: String) -> Unit,
     onUpdateCompare: (enabled: Boolean, targets: List<Pair<String, String>>) -> Unit
 ) {
-    var search by remember { mutableStateOf("") }
     var multiMode by remember { mutableStateOf(compareEnabled) }
     var picked by remember { mutableStateOf(compareTargets) }
+    var curThinking by remember { mutableStateOf(thinkingEnabled) }
+    var curEffort by remember { mutableStateOf(reasoningEffort) }
+
+    val enabledProviders = remember(providers, activeProviderId) {
+        providers.filter { it.enabled }.sortedByDescending { it.id == activeProviderId }
+    }
+    var selectedProviderId by remember(activeProviderId) {
+        mutableStateOf(
+            enabledProviders.firstOrNull { it.id == activeProviderId }?.id
+                ?: enabledProviders.firstOrNull()?.id.orEmpty()
+        )
+    }
+    val shownProvider = enabledProviders.firstOrNull { it.id == selectedProviderId } ?: enabledProviders.firstOrNull()
 
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
-            modifier = Modifier.fillMaxWidth(0.94f).fillMaxHeight(0.84f),
-            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(0.92f).heightIn(max = 580.dp),
+            shape = RoundedCornerShape(22.dp),
             color = SurfaceDark
         ) {
-            Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
+            Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
-                        Text("切换模型 / 一问多答对比", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                        Text(
-                            if (multiMode) "已选 ${picked.size}/3 个模型并发回答" else "点击任意模型立即切换",
-                            color = AccentCyan,
-                            fontSize = 11.sp
-                        )
-                    }
+                    Text("选择模型与思考等级", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("一问多答", color = TextPrimary, fontSize = 12.sp)
-                        Spacer(Modifier.width(6.dp))
+                        Text("多答", color = TextSecondary, fontSize = 12.sp)
+                        Spacer(Modifier.width(4.dp))
                         Switch(checked = multiMode, onCheckedChange = {
                             multiMode = it
                             if (it && picked.isEmpty()) {
@@ -518,86 +526,144 @@ internal fun ModelPickerDialog(
                 }
 
                 Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = search,
-                    onValueChange = { search = it },
-                    placeholder = { Text("搜索模型名称，如 deepseek / gemini / gpt...", fontSize = 12.sp, color = TextSecondary) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = darkFieldColors()
-                )
-                Spacer(Modifier.height(8.dp))
 
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val enabledProviders = providers.filter { it.enabled }
-                    items(enabledProviders, key = { it.id }) { p ->
-                        val filteredModels = p.models.filter {
-                            search.isBlank() || it.contains(search, ignoreCase = true) || p.name.contains(search, ignoreCase = true)
+                // 1. 服务商切换栏（横向标签）
+                if (enabledProviders.size > 1) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        enabledProviders.forEach { p ->
+                            val isSel = p.id == shownProvider?.id
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(if (isSel) AccentBlue else CardDark)
+                                    .border(1.dp, if (isSel) AccentBlue else BorderDark, RoundedCornerShape(16.dp))
+                                    .clickable { selectedProviderId = p.id }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    p.name,
+                                    color = if (isSel) Color.White else TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
                         }
-                        if (filteredModels.isNotEmpty()) {
-                            Column(
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
+
+                // 2. 当前服务商的模型选择列表
+                if (shownProvider != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(shownProvider.name, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            if (shownProvider.apiKey.isNotBlank()) "● 已配置Key" else "○ 未填Key",
+                            color = if (shownProvider.apiKey.isNotBlank()) Color(0xFF10B981) else AccentAmber,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 260.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(shownProvider.models) { m ->
+                            val pair = shownProvider.id to m
+                            val selected = if (multiMode) pair in picked else (shownProvider.id == activeProviderId && m == activeModel)
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(12.dp))
-                                    .background(CardDark)
-                                    .border(1.dp, BorderDark, RoundedCornerShape(12.dp))
-                                    .padding(10.dp)
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(p.name, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        if (p.apiKey.isNotBlank()) "已配置Key" else "未填Key",
-                                        color = if (p.apiKey.isNotBlank()) Color(0xFF4ADE80) else AccentAmber,
-                                        fontSize = 10.sp
-                                    )
-                                }
-                                Spacer(Modifier.height(6.dp))
-                                filteredModels.forEach { m ->
-                                    val pair = p.id to m
-                                    val selected = if (multiMode) pair in picked else (p.id == activeProviderId && m == activeModel)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 3.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(if (selected) AccentBlue else BgDark)
-                                            .clickable {
-                                                if (multiMode) {
-                                                    picked = if (pair in picked) {
-                                                        picked - pair
-                                                    } else if (picked.size < 3) {
-                                                        picked + pair
-                                                    } else {
-                                                        picked
-                                                    }
-                                                } else {
-                                                    onUpdateCompare(false, emptyList())
-                                                    onSelectSingle(p.id, m)
-                                                    onDismiss()
-                                                }
+                                    .background(if (selected) AccentBlue else CardDark)
+                                    .clickable {
+                                        if (multiMode) {
+                                            picked = if (pair in picked) {
+                                                picked - pair
+                                            } else if (picked.size < 3) {
+                                                picked + pair
+                                            } else {
+                                                picked
                                             }
-                                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(m, color = if (selected) Color.White else TextPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        if (selected) {
-                                            Text("✓", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        } else {
+                                            onUpdateCompare(false, emptyList())
+                                            onSelectSingle(shownProvider.id, m)
+                                            onDismiss()
                                         }
                                     }
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    m,
+                                    color = if (selected) Color.White else TextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (selected) {
+                                    Text("✓", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                 }
                             }
                         }
                     }
                 }
 
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider(color = BorderDark)
+                Spacer(Modifier.height(10.dp))
+
+                // 3. 思考等级（5档直选）
+                Text("思考等级（5档直选）", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
+                val effKey = if (curThinking) curEffort else "none"
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    REASONING_EFFORT_OPTIONS.chunked(3).forEach { rowItems ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            rowItems.forEach { (key, label) ->
+                                val active = effKey == key
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (active) Color(0xFF7C3AED) else CardDark)
+                                        .border(1.dp, if (active) Color(0xFF7C3AED) else BorderDark, RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            curThinking = key != "none"
+                                            curEffort = key
+                                            onSelectReasoning(curThinking, curEffort)
+                                        }
+                                        .padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        label,
+                                        color = if (active) Color.White else TextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = onDismiss) { Text("取消", color = TextSecondary) }
+                    TextButton(onClick = onDismiss) { Text("完成", color = TextSecondary, fontSize = 13.sp) }
                     if (multiMode) {
                         Spacer(Modifier.width(8.dp))
                         Button(
@@ -797,6 +863,8 @@ internal fun ParamsTuningDialog(
     var fontPct by remember { mutableIntStateOf(settings.fontScalePct.coerceIn(50, 150)) }
     var bodyWeight by remember { mutableIntStateOf(settings.bodyFontWeight.coerceIn(300, 800)) }
     var boldWeight by remember { mutableIntStateOf(settings.boldFontWeight.coerceIn(600, 900)) }
+    var showReasoning by remember { mutableStateOf(settings.showReasoningDetails) }
+    var camPrewarmMs by remember { mutableIntStateOf(settings.cameraPrewarmMs) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -944,6 +1012,40 @@ internal fun ParamsTuningDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        Text("显示思考过程详情", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text("关闭后隐藏「已思考」思考过程，只显示最终回复", color = TextSecondary, fontSize = 10.sp)
+                    }
+                    Switch(checked = showReasoning, onCheckedChange = { showReasoning = it })
+                }
+                Text(
+                    "后置相机提前预热（秒开连拍）：" + when (camPrewarmMs) {
+                        0 -> "关闭"
+                        500 -> "提前 0.5 秒"
+                        1000 -> "提前 1 秒"
+                        2000 -> "提前 2 秒"
+                        else -> "${camPrewarmMs}ms"
+                    },
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(0 to "关闭", 500 to "提前0.5秒", 1000 to "提前1秒", 2000 to "提前2秒").forEach { (ms, lbl) ->
+                        SmallChipButton(
+                            text = lbl,
+                            bg = if (camPrewarmMs == ms) AccentTeal else Color(0xFF334155)
+                        ) { camPrewarmMs = ms }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("深度思考模式 (Responses / R1)", color = TextPrimary, fontSize = 13.sp)
                         Text("开启后发送下方思考档位，DeepSeek 自动切 reasoner", color = TextSecondary, fontSize = 10.sp)
                     }
@@ -1009,7 +1111,9 @@ internal fun ParamsTuningDialog(
                             darkMode = dark,
                             fontScalePct = fontPct,
                             bodyFontWeight = bodyWeight,
-                            boldFontWeight = boldWeight
+                            boldFontWeight = boldWeight,
+                            showReasoningDetails = showReasoning,
+                            cameraPrewarmMs = camPrewarmMs
                         )
                     )
                     onDismiss()

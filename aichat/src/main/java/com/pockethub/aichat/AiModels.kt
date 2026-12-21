@@ -95,7 +95,9 @@ internal data class AiGlobalSettings(
     val darkMode: Boolean = false,
     val fontScalePct: Int = 100,
     val bodyFontWeight: Int = 500,
-    val boldFontWeight: Int = 900
+    val boldFontWeight: Int = 900,
+    val showReasoningDetails: Boolean = true,
+    val cameraPrewarmMs: Int = 500
 )
 
 internal data class AiAppStateData(
@@ -360,7 +362,9 @@ internal object AiStore {
                 darkMode = so.optBoolean("darkMode", false),
                 fontScalePct = so.optInt("fontScalePct", 100).coerceIn(50, 150),
                 bodyFontWeight = so.optInt("bodyFontWeight", 500).coerceIn(300, 800),
-                boldFontWeight = so.optInt("boldFontWeight", 900).coerceIn(600, 900)
+                boldFontWeight = so.optInt("boldFontWeight", 900).coerceIn(600, 900),
+                showReasoningDetails = so.optBoolean("showReasoningDetails", true),
+                cameraPrewarmMs = so.optInt("cameraPrewarmMs", 500)
             )
             AiAppStateData(providers, assistants, sessions, settings)
         }.getOrElse {
@@ -456,6 +460,8 @@ internal object AiStore {
                 put("fontScalePct", data.settings.fontScalePct)
                 put("bodyFontWeight", data.settings.bodyFontWeight)
                 put("boldFontWeight", data.settings.boldFontWeight)
+                put("showReasoningDetails", data.settings.showReasoningDetails)
+                put("cameraPrewarmMs", data.settings.cameraPrewarmMs)
             })
 
             val tmp = File(context.filesDir, "$FILE_NAME.tmp")

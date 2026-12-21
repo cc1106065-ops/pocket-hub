@@ -19,8 +19,18 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import android.content.pm.PackageManager
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -87,6 +97,11 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onPause() {
+        super.onPause()
+        FastCameraPool.releaseWarm()
+    }
 }
 
 @Composable
@@ -101,6 +116,23 @@ internal fun AiChatRootScreen() {
         aiBoldFontWeight = appData.settings.boldFontWeight
     }
     var showAttachMenu by remember { mutableStateOf(false) }
+    var showCameraOverlay by remember { mutableStateOf(false) }
+    val cameraPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            showCameraOverlay = true
+        } else {
+            Toast.makeText(ctx, "请授予相机权限后使用极速连拍", Toast.LENGTH_SHORT).show()
+        }
+    }
+    LaunchedEffect(appData.settings.cameraPrewarmMs) {
+        if (appData.settings.cameraPrewarmMs > 0) {
+            FastCameraPool.schedulePrewarm(ctx, appData.settings.cameraPrewarmMs.toLong())
+        } else {
+            FastCameraPool.releaseWarm()
+        }
+    }
     var activeSessionId by remember {
         mutableStateOf(appData.sessions.firstOrNull()?.id.orEmpty())
     }
@@ -431,7 +463,7 @@ internal fun AiChatRootScreen() {
                             Spacer(Modifier.width(8.dp))
                             Column {
                                 Text("AI软件", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                Text("v1.4 · 多模型工作台", color = TextSecondary, fontSize = 10.sp)
+                                Text("v1.5 · 多模型工作台", color = TextSecondary, fontSize = 10.sp)
                             }
                         }
                         SmallChipButton("＋ 新对话", AccentBlue) {
@@ -715,6 +747,14 @@ internal fun AiChatRootScreen() {
                                 .padding(bottom = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            SmallChipButton("📷 拍照连拍", AccentTeal) {
+                                showAttachMenu = false
+                                if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                                    showCameraOverlay = true
+                                } else {
+                                    cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                                }
+                            }
                             SmallChipButton("🖼 图片", Color(0xFF334155)) {
                                 showAttachMenu = false
                                 imagePicker.launch("image/*")
@@ -784,7 +824,12 @@ internal fun AiChatRootScreen() {
                             modifier = Modifier
                                 .size(36.dp)
                                 .clip(CircleShape)
-                                .clickable { showAttachMenu = !showAttachMenu },
+                                .clickable {
+                                showAttachMenu = !showAttachMenu
+                                if (showAttachMenu) {
+                                    FastCameraPool.schedulePrewarm(ctx, 0L)
+                                }
+                            },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -880,6 +925,7 @@ internal fun AiChatRootScreen() {
                         items(currentSession.messages, key = { it.id }) { msg ->
                             ChatMessageCard(
                                 msg = msg,
+                                showReasoningDetails = appData.settings.showReasoningDetails,
                                 onCopy = {
                                     copyToClipboard(ctx, msg.content)
                                     Toast.makeText(ctx, "已复制内容", Toast.LENGTH_SHORT).show()
@@ -942,11 +988,23 @@ internal fun AiChatRootScreen() {
             providers = appData.providers,
             activeProviderId = activeProvider.id,
             activeModel = activeModel,
+            thinkingEnabled = appData.settings.thinkingEnabled,
+            reasoningEffort = appData.settings.reasoningEffort,
             compareEnabled = compareEnabled,
             compareTargets = compareTargets,
             onDismiss = { showModelDialog = false },
             onSelectSingle = { pid, m ->
                 updateSession(currentSession.id) { it.copy(providerId = pid, modelName = m) }
+            },
+            onSelectReasoning = { enabled, eff ->
+                persist(
+                    appData.copy(
+                        settings = appData.settings.copy(
+                            thinkingEnabled = enabled,
+                            reasoningEffort = eff
+                        )
+                    )
+                )
             },
             onUpdateCompare = { en, targets ->
                 compareEnabled = en
@@ -1013,6 +1071,17 @@ internal fun AiChatRootScreen() {
             },
             dismissButton = {
                 TextButton(onClick = { renameSessionTarget = null }) { Text("取消", color = TextSecondary) }
+            }
+        )
+    }
+
+    if (showCameraOverlay) {
+        FastMultiCameraOverlay(
+            onCancel = { showCameraOverlay = false },
+            onConfirm = { newPhotos ->
+                pendingAttachments = pendingAttachments + newPhotos
+                showCameraOverlay = false
+                Toast.makeText(ctx, "已添加 ${newPhotos.size} 张照片", Toast.LENGTH_SHORT).show()
             }
         )
     }
@@ -1117,6 +1186,7 @@ private fun WelcomeEmptyState(
 @Composable
 private fun ChatMessageCard(
     msg: ChatMessage,
+    showReasoningDetails: Boolean,
     onCopy: () -> Unit,
     onRegenerate: () -> Unit,
     onEditResend: () -> Unit,
@@ -1210,7 +1280,7 @@ private fun ChatMessageCard(
                 .fillMaxWidth()
                 .padding(horizontal = 4.dp, vertical = 6.dp)
         ) {
-            if (msg.reasoning.isNotBlank()) {
+            if (showReasoningDetails && msg.reasoning.isNotBlank()) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1253,17 +1323,12 @@ private fun ChatMessageCard(
                 ) {
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(CardDark)
-                            .clickable(onClick = onCopy)
-                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onCopy),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            "❐ 全部复制",
-                            color = TextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
-                        )
+                        GeminiCopyIcon(color = TextPrimary)
                     }
 
                     Box(
@@ -1297,6 +1362,34 @@ private fun ChatMessageCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun GeminiCopyIcon(color: Color, modifier: Modifier = Modifier.size(19.dp)) {
+    Canvas(modifier = modifier) {
+        val strokePx = size.minDimension * 0.105f
+        val stroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val r = size.minDimension * 0.19f
+        // 前方圆角矩形
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(size.width * 0.30f, size.height * 0.10f),
+            size = Size(size.width * 0.56f, size.height * 0.66f),
+            cornerRadius = CornerRadius(r, r),
+            style = stroke
+        )
+        // 后方左/下 L 形圆角轮廓（与截图完全一致的双重叠复制图标）
+        val p = Path().apply {
+            moveTo(size.width * 0.16f, size.height * 0.32f)
+            lineTo(size.width * 0.16f, size.height * 0.78f)
+            quadraticTo(
+                size.width * 0.16f, size.height * 0.90f,
+                size.width * 0.30f, size.height * 0.90f
+            )
+            lineTo(size.width * 0.62f, size.height * 0.90f)
+        }
+        drawPath(path = p, color = color, style = stroke)
     }
 }
 
