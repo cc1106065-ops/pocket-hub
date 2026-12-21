@@ -33,9 +33,9 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 
 internal var aiIsDarkTheme by mutableStateOf(false)
-internal val BgDark: Color get() = if (aiIsDarkTheme) Color(0xFF0B1120) else Color(0xFFF8FAFC)
-internal val SurfaceDark: Color get() = if (aiIsDarkTheme) Color(0xFF111A2E) else Color(0xFFFFFFFF)
-internal val CardDark: Color get() = if (aiIsDarkTheme) Color(0xFF162038) else Color(0xFFF1F5F9)
+internal val BgDark: Color get() = if (aiIsDarkTheme) Color(0xFF212121) else Color(0xFFFFFFFF)
+internal val SurfaceDark: Color get() = if (aiIsDarkTheme) Color(0xFF171717) else Color(0xFFFFFFFF)
+internal val CardDark: Color get() = if (aiIsDarkTheme) Color(0xFF2F2F2F) else Color(0xFFF4F4F4)
 internal val BorderDark: Color get() = if (aiIsDarkTheme) Color(0xFF24324F) else Color(0xFFCBD5E1)
 internal val AccentCyan: Color get() = if (aiIsDarkTheme) Color(0xFF38BDF8) else Color(0xFF0284C7)
 internal val AccentBlue = Color(0xFF2563EB)
@@ -737,6 +737,7 @@ internal fun ParamsTuningDialog(
     onOpenProviders: () -> Unit,
     onNewSession: () -> Unit,
     onRequestAllPermissions: () -> Unit,
+    onLiveFontScale: (Int) -> Unit,
     onSave: (AiGlobalSettings) -> Unit
 ) {
     var temp by remember { mutableStateOf(settings.temperature) }
@@ -747,6 +748,7 @@ internal fun ParamsTuningDialog(
     var thinking by remember { mutableStateOf(settings.thinkingEnabled) }
     var effort by remember { mutableStateOf(settings.reasoningEffort) }
     var dark by remember { mutableStateOf(settings.darkMode) }
+    var fontPct by remember { mutableIntStateOf(settings.fontScalePct.coerceIn(50, 150)) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -771,6 +773,34 @@ internal fun ParamsTuningDialog(
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
                     ) { Text("＋ 新对话", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                }
+                HorizontalDivider(color = BorderDark)
+                Text("全局字体缩放：${fontPct}%（1% 精细加减，实时生效）", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SmallChipButton("-5%", Color(0xFF334155)) {
+                        fontPct = (fontPct - 5).coerceIn(50, 150)
+                        onLiveFontScale(fontPct)
+                    }
+                    SmallChipButton("-1%", AccentBlue) {
+                        fontPct = (fontPct - 1).coerceIn(50, 150)
+                        onLiveFontScale(fontPct)
+                    }
+                    SmallChipButton("重置", Color(0xFF475569)) {
+                        fontPct = 100
+                        onLiveFontScale(fontPct)
+                    }
+                    SmallChipButton("+1%", AccentBlue) {
+                        fontPct = (fontPct + 1).coerceIn(50, 150)
+                        onLiveFontScale(fontPct)
+                    }
+                    SmallChipButton("+5%", Color(0xFF334155)) {
+                        fontPct = (fontPct + 5).coerceIn(50, 150)
+                        onLiveFontScale(fontPct)
+                    }
                 }
                 HorizontalDivider(color = BorderDark)
                 Row(
@@ -860,7 +890,8 @@ internal fun ParamsTuningDialog(
                             streamEnabled = stream,
                             thinkingEnabled = thinking,
                             reasoningEffort = if (thinking && effort == "none") "medium" else effort,
-                            darkMode = dark
+                            darkMode = dark,
+                            fontScalePct = fontPct
                         )
                     )
                     onDismiss()
