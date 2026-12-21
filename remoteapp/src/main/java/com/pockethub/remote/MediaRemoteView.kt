@@ -77,10 +77,11 @@ private val MEDIA_VIBE_LEVELS = listOf(
 )
 
 private val MEDIA_REPEAT_HZ = listOf(
-    2 to "2次/秒",
-    3 to "3次/秒",
-    4 to "4次/秒",
-    5 to "5次/秒"
+    1 to "1次",
+    2 to "2次",
+    3 to "3次",
+    4 to "4次",
+    5 to "5次"
 )
 
 @Suppress("DEPRECATION")
@@ -101,7 +102,7 @@ internal fun MediaRemoteView(
         mutableIntStateOf(prefs.getInt("media_vibe_ms", 16).coerceIn(0, 60))
     }
     var repeatHz by remember {
-        mutableIntStateOf(prefs.getInt("media_repeat_hz", 3).coerceIn(2, 5))
+        mutableIntStateOf(prefs.getInt("media_repeat_hz", 3).coerceIn(1, 5))
     }
     var showSettings by remember { mutableStateOf(false) }
 
@@ -324,8 +325,32 @@ internal fun MediaRemoteView(
                         var repeatJob: Job? = null
                         awaitPointerEventScope {
                             var downPos = Offset.Zero
+                            var anchorX = 0f
+                            var anchorY = 0f
                             var lockedDir = 0 // 0=none, 1=LEFT, 2=RIGHT, 3=UP, 4=DOWN
                             var moved = false
+
+                            fun startDir(dir: Int) {
+                                lockedDir = dir
+                                val step = latestStep
+                                val (code, label) = when (dir) {
+                                    1 -> "VIDEO_REWIND_$step" to "倒退${step}秒"
+                                    2 -> "VIDEO_FORWARD_$step" to "快进${step}秒"
+                                    3 -> "VOL_UP_1" to "音量 +1"
+                                    else -> "VOL_DOWN_1" to "音量 -1"
+                                }
+                                latestFireKey(code, label)
+                                repeatJob?.cancel()
+                                repeatJob = scope.launch {
+                                    delay(330L)
+                                    while (true) {
+                                        val interval = (1000L / latestRepeatHz.coerceIn(1, 5)).coerceAtLeast(180L)
+                                        latestFireKey(code, label)
+                                        delay(interval)
+                                    }
+                                }
+                            }
+
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val active = event.changes.filter { it.pressed }
@@ -333,6 +358,8 @@ internal fun MediaRemoteView(
                                     PointerEventType.Press -> {
                                         if (active.size == 1) {
                                             downPos = active[0].position
+                                            anchorX = downPos.x
+                                            anchorY = downPos.y
                                             lockedDir = 0
                                             moved = false
                                             repeatJob?.cancel()
@@ -340,35 +367,51 @@ internal fun MediaRemoteView(
                                         event.changes.forEach { it.consume() }
                                     }
                                     PointerEventType.Move -> {
-                                        if (active.size == 1 && lockedDir == 0) {
+                                        if (active.size == 1) {
                                             val p = active[0].position
-                                            val dx = p.x - downPos.x
-                                            val dy = p.y - downPos.y
-                                            if (abs(dx) > 36f || abs(dy) > 36f) {
-                                                moved = true
-                                                pendingSingleJob?.cancel()
-                                                lastTapUpMs = 0L
-                                                lockedDir = if (abs(dx) >= abs(dy)) {
-                                                    if (dx < 0f) 1 else 2
-                                                } else {
-                                                    if (dy < 0f) 3 else 4
-                                                }
-                                                val step = latestStep
-                                                val (code, label) = when (lockedDir) {
-                                                    1 -> "VIDEO_REWIND_$step" to "倒退${step}秒"
-                                                    2 -> "VIDEO_FORWARD_$step" to "快进${step}秒"
-                                                    3 -> "VOL_UP_1" to "音量 +1"
-                                                    else -> "VOL_DOWN_1" to "音量 -1"
-                                                }
-                                                latestFireKey(code, label)
-                                                repeatJob?.cancel()
-                                                repeatJob = scope.launch {
-                                                    delay(350L)
-                                                    while (true) {
-                                                        val interval = (1000L / latestRepeatHz.coerceIn(2, 5)).coerceAtLeast(180L)
-                                                        latestFireKey(code, label)
-                                                        delay(interval)
+                                            if (lockedDir == 0) {
+                                                val dx = p.x - downPos.x
+                                                val dy = p.y - downPos.y
+                                                if (abs(dx) > 34f || abs(dy) > 34f) {
+                                                    moved = true
+                                                    pendingSingleJob?.cancel()
+                                                    lastTapUpMs = 0L
+                                                    anchorX = p.x
+                                                    anchorY = p.y
+                                                    val dir = if (abs(dx) >= abs(dy)) {
+                                                        if (dx < 0f) 1 else 2
+                                                    } else {
+                                                        if (dy < 0f) 3 else 4
                                                     }
+                                                    startDir(dir)
+                                                }
+                                            } else if (lockedDir == 3) {
+                                                // 上滑加音量中：继续上滑更新最高点；手指不松直接往下滑立刻切音量减！
+                                                if (p.y < anchorY) anchorY = p.y
+                                                else if (p.y - anchorY > 30f) {
+                                                    anchorY = p.y
+                                                    startDir(4)
+                                                }
+                                            } else if (lockedDir == 4) {
+                                                // 下滑减音量中：继续下滑更新最低点；手指不松直接往上滑立刻切音量加！
+                                                if (p.y > anchorY) anchorY = p.y
+                                                else if (anchorY - p.y > 30f) {
+                                                    anchorY = p.y
+                                                    startDir(3)
+                                                }
+                                            } else if (lockedDir == 1) {
+                                                // 左滑倒退中：继续左滑更新最左点；手指不松直接往右滑立刻切快进！
+                                                if (p.x < anchorX) anchorX = p.x
+                                                else if (p.x - anchorX > 30f) {
+                                                    anchorX = p.x
+                                                    startDir(2)
+                                                }
+                                            } else if (lockedDir == 2) {
+                                                // 右滑快进中：继续右滑更新最右点；手指不松直接往左滑立刻切倒退！
+                                                if (p.x > anchorX) anchorX = p.x
+                                                else if (anchorX - p.x > 30f) {
+                                                    anchorX = p.x
+                                                    startDir(1)
                                                 }
                                             }
                                         }
@@ -597,7 +640,7 @@ internal fun MediaRemoteView(
                         }
                     }
 
-                    Text("手势板滑停连发速度", fontSize = 13.sp, color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold)
+                    Text("滑停连发速度（每秒几次/震动几次）", fontSize = 13.sp, color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         MEDIA_REPEAT_HZ.forEach { (hz, lbl) ->
                             val sel = repeatHz == hz
