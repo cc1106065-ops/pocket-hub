@@ -2,6 +2,11 @@
 """
 联想 A278t (Android 2.3.5) 极简AI 局域网 HTTPS 中转桥 + 24小时跨设备剪贴板
 用法：在电脑（或华为手机 Termux）直接运行：python3 ai_relay_a278t.py
+支持：
+- GET/POST /clip 跨设备剪贴板
+- GET /v1/models（或 /models）拉取上游模型列表（支持 X-Target-Url 动态目标）
+- POST /v1/responses、/v1/chat/completions、Gemini 等上游对话转发（支持 X-Target-Url）
+- POST /voice 语音转文字（自动按 gsk_ / sk- 分流 Groq / 硅基流动）
 """
 import http.server
 import json
@@ -12,7 +17,7 @@ import urllib.request
 import urllib.error
 
 PORT = 8787
-CHAT_TARGET = "https://openminds.one/v1/responses"
+DEFAULT_BASE = "https://openminds.one/v1"
 VOICE_TARGET_SF = "https://api.siliconflow.cn/v1/audio/transcriptions"
 VOICE_TARGET_GROQ = "https://api.groq.com/openai/v1/audio/transcriptions"
 CLIP_TTL = 24 * 3600
@@ -35,7 +40,55 @@ def get_lan_ip():
         return "127.0.0.1"
 
 
+def resolve_upstream_url(req_path, target_hdr):
+    if target_hdr and (target_hdr.startswith("http://") or target_hdr.startswith("https://")):
+        return target_hdr.strip()
+    base = DEFAULT_BASE.rstrip("/")
+    if req_path.startswith("/v1/"):
+        return base[:-3] + req_path if base.endswith("/v1") else (base + req_path)
+    if req_path == "/models" or req_path.startswith("/models?"):
+        return base + req_path
+    if req_path.startswith("/chat/completions") or req_path.startswith("/responses"):
+        return base + req_path
+    return base + "/responses"
+
+
 class RelayHandler(http.server.BaseHTTPRequestHandler):
+    def _proxy(self, method, target, body=None):
+        auth_hdr = self.headers.get("Authorization", "")
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+            "Accept": self.headers.get("Accept", "application/json"),
+        }
+        if auth_hdr:
+            headers["Authorization"] = auth_hdr
+        if method == "POST":
+            headers["Content-Type"] = self.headers.get("Content-Type", "application/json")
+        req = urllib.request.Request(target, data=body, headers=headers, method=method)
+        ctx = ssl.create_default_context()
+        try:
+            with urllib.request.urlopen(req, context=ctx, timeout=120) as resp:
+                data = resp.read()
+                self.send_response(resp.status)
+                self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        except urllib.error.HTTPError as e:
+            err_body = e.read()
+            self.send_response(e.code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(err_body)))
+            self.end_headers()
+            self.wfile.write(err_body)
+        except Exception as e:
+            msg = str(e).encode("utf-8")
+            self.send_response(502)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(msg)))
+            self.end_headers()
+            self.wfile.write(msg)
+
     def do_GET(self):
         prune_clips()
         if self.path.startswith("/clip"):
@@ -45,6 +98,10 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+            return
+        if self.path.startswith("/v1/models") or self.path.startswith("/models") or self.headers.get("X-Target-Url"):
+            target = resolve_upstream_url(self.path, self.headers.get("X-Target-Url", ""))
+            self._proxy("GET", target, None)
             return
         html = (
             "<!doctype html><html><head><meta charset=\"utf-8\"><title>极简AI 跨设备剪贴板</title>"
@@ -84,42 +141,14 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/voice"):
             target = VOICE_TARGET_GROQ if "gsk_" in auth_hdr else VOICE_TARGET_SF
         else:
-            target = CHAT_TARGET
-        headers = {
-            "Authorization": auth_hdr,
-            "Content-Type": self.headers.get("Content-Type", "application/json"),
-            "User-Agent": "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
-        }
-        req = urllib.request.Request(target, data=body, headers=headers, method="POST")
-        ctx = ssl.create_default_context()
-        try:
-            with urllib.request.urlopen(req, context=ctx, timeout=120) as resp:
-                data = resp.read()
-                self.send_response(resp.status)
-                self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-        except urllib.error.HTTPError as e:
-            err_body = e.read()
-            self.send_response(e.code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(err_body)))
-            self.end_headers()
-            self.wfile.write(err_body)
-        except Exception as e:
-            msg = str(e).encode("utf-8")
-            self.send_response(502)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(msg)))
-            self.end_headers()
-            self.wfile.write(msg)
+            target = resolve_upstream_url(self.path, self.headers.get("X-Target-Url", ""))
+        self._proxy("POST", target, body)
 
 
 if __name__ == "__main__":
     ip = get_lan_ip()
     print("==============================================")
-    print(" 极简AI (A278t) 中转 + 24h跨设备剪贴板已启动！")
+    print(" 极简AI (A278t) 中转 + 模型拉取 + 24h剪贴板已启动！")
     print(f" 网页剪贴板 / 中转地址：http://{ip}:{PORT}")
     print("==============================================")
     http.server.ThreadingHTTPServer(("0.0.0.0", PORT), RelayHandler).serve_forever()

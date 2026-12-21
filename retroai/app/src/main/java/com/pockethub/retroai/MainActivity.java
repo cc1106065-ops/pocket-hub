@@ -15,12 +15,18 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.ClipboardManager;
 import android.text.InputType;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -42,12 +48,17 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URL;
 import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -62,6 +73,43 @@ public class MainActivity extends Activity {
     private static final String DEFAULT_BASE_URL = "https://openminds.one/v1";
     private static final String DEFAULT_MODEL = "gpt-6.1-sol";
     private static final String DEFAULT_EFFORT = "low";
+    private static final String DEFAULT_PROTOCOL = "OPENAI_RESPONSES";
+
+    private static final String[] PRESET_MODELS = new String[] {
+            "gpt-6.1-sol", "gpt-5.2", "gpt-5", "o3", "o4-mini",
+            "gpt-4o", "gpt-4o-mini", "deepseek-chat", "deepseek-reasoner",
+            "gemini-2.5-flash", "gemini-2.5-pro"
+    };
+
+    private static final String[][] EFFORT_OPTIONS = new String[][] {
+            {"none", "关闭"},
+            {"minimal", "极低"},
+            {"low", "低"},
+            {"medium", "中"},
+            {"high", "高"},
+            {"xhigh", "极高"}
+    };
+
+    private static final String[][] PROTOCOL_OPTIONS = new String[][] {
+            {"OPENAI_RESPONSES", "Responses"},
+            {"OPENAI", "OpenAI兼容"},
+            {"GEMINI", "Gemini原生"}
+    };
+
+    private static final String[][] FONT_WEIGHT_OPTIONS = new String[][] {
+            {"0", "常规"},
+            {"1", "偏粗"},
+            {"2", "超粗"}
+    };
+
+    private static final String[][] ASSISTANT_PRESETS = new String[][] {
+            {"通用", "你是一位博学、清晰、高效的中文 AI 助手。回答直接给重点，结构清晰，不废话。"},
+            {"代码", "你是资深全栈与移动端架构师。给出可直接运行的完整代码，注重边界条件、性能和零语法错误。"},
+            {"分析", "请像顶级研究员一样拆解问题：先列出核心假设与关键变量，再逐步推导，最后给出可执行结论。"},
+            {"翻译", "你是专业中英双语译者。自动识别输入语言：中文翻成地道英文，外文翻成自然流畅中文，仅输出译文。"},
+            {"简答", "极简模式：所有回答尽量控制在 3 句话以内，直接给答案，不要铺垫和客套。"},
+            {"清空", ""}
+    };
 
     private SharedPreferences prefs;
     private Handler mainHandler;
@@ -79,11 +127,17 @@ public class MainActivity extends Activity {
     private volatile boolean serverRunning = true;
     private ServerSocket configServer;
 
-    // 录音状态
+    // 录音状态（支持多采样率 AudioRecord + Android 2.3 原生 MediaRecorder 兜底）
     private final AtomicBoolean isRecording = new AtomicBoolean(false);
+    private final Object recLock = new Object();
     private ByteArrayOutputStream pcmBuf;
     private Thread recThread;
     private long recStartMs = 0L;
+    private volatile int recSampleRate = 16000;
+    private volatile boolean recUsedMediaRecorder = false;
+    private volatile String recDiagMsg = "";
+    private MediaRecorder fallbackMediaRecorder = null;
+    private File fallbackAudioFile = null;
 
     // 思考进度动画
     private TextView activeThinkingView = null;
@@ -121,7 +175,7 @@ public class MainActivity extends Activity {
         initCompatSsl();
         autoLoadLocalKeyIfEmpty();
         buildUi();
-        addSystemTip("极简AI v4.0.4 已就绪（监听 8766 端口）\n可直接由电脑推送密钥/中转地址，自动保存并写入剪贴板。");
+        addSystemTip("极简AI v4.0.5 已就绪（监听 8766 端口）\n可在「设置」里拉取/选择模型、调思考等级(低/中/高)、AI参数与字体加粗；已修复旧机录音兼容。");
         startLanConfigServer();
     }
 
@@ -175,7 +229,7 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#111318"));
 
-        // 顶部栏
+        // 顶部栏（保持原有界面不变）
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setBackgroundColor(Color.parseColor("#1B1F2A"));
@@ -232,7 +286,7 @@ public class MainActivity extends Activity {
         scrollChat.addView(chatContainer, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scrollChat, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // 底部输入栏
+        // 底部输入栏（保持原有界面不变）
         LinearLayout bottomBar = new LinearLayout(this);
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
         bottomBar.setBackgroundColor(Color.parseColor("#1B1F2A"));
@@ -299,8 +353,90 @@ public class MainActivity extends Activity {
         return b;
     }
 
+    private Button makeSmallBtn(String text, String hexBg) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextColor(Color.WHITE);
+        b.setBackgroundColor(Color.parseColor(hexBg));
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        b.setPadding(dp(8), dp(4), dp(8), dp(4));
+        return b;
+    }
+
     private String getModel() {
         return prefs.getString("model", DEFAULT_MODEL);
+    }
+
+    private int getFontScalePct() {
+        int v = prefs.getInt("font_scale_pct", 100);
+        if (v < 60) v = 60;
+        if (v > 150) v = 150;
+        return v;
+    }
+
+    private int getFontWeightMode() {
+        int m = prefs.getInt("font_weight_mode", 0);
+        if (m < 0) m = 0;
+        if (m > 2) m = 2;
+        return m;
+    }
+
+    private void applyBubbleFontStyle(TextView tv) {
+        float sp = 15.0f * (getFontScalePct() / 100.0f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        int wm = getFontWeightMode();
+        if (wm == 2) {
+            tv.setTypeface(Typeface.DEFAULT_BOLD);
+            tv.getPaint().setFakeBoldText(true);
+        } else if (wm == 1) {
+            tv.setTypeface(Typeface.DEFAULT);
+            tv.getPaint().setFakeBoldText(true);
+        } else {
+            tv.setTypeface(Typeface.DEFAULT);
+            tv.getPaint().setFakeBoldText(false);
+        }
+        tv.invalidate();
+    }
+
+    private void refreshAllBubbleStyles() {
+        if (chatContainer == null) return;
+        for (int i = 0; i < chatContainer.getChildCount(); i++) {
+            View child = chatContainer.getChildAt(i);
+            if (child instanceof TextView && "bubble".equals(child.getTag())) {
+                applyBubbleFontStyle((TextView) child);
+            }
+        }
+    }
+
+    private CharSequence formatRichText(String raw) {
+        if (raw == null || raw.indexOf("**") < 0) return raw;
+        SpannableStringBuilder ssb = new SpannableStringBuilder();
+        int idx = 0;
+        int len = raw.length();
+        while (idx < len) {
+            int start = raw.indexOf("**", idx);
+            if (start < 0) {
+                ssb.append(raw.substring(idx));
+                break;
+            }
+            int end = raw.indexOf("**", start + 2);
+            if (end < 0) {
+                ssb.append(raw.substring(idx));
+                break;
+            }
+            if (start > idx) {
+                ssb.append(raw.substring(idx, start));
+            }
+            int spanStart = ssb.length();
+            ssb.append(raw.substring(start + 2, end));
+            int spanEnd = ssb.length();
+            if (spanEnd > spanStart) {
+                ssb.setSpan(new StyleSpan(Typeface.BOLD), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ssb.setSpan(new ForegroundColorSpan(Color.WHITE), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            idx = end + 2;
+        }
+        return ssb;
     }
 
     private void refreshTitle() {
@@ -331,8 +467,9 @@ public class MainActivity extends Activity {
 
     private TextView addBubble(final String text, boolean isUser) {
         TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        tv.setTag("bubble");
+        tv.setText(isUser ? text : formatRichText(text));
+        applyBubbleFontStyle(tv);
         tv.setTextColor(isUser ? Color.WHITE : Color.parseColor("#F1F5F9"));
         tv.setBackgroundColor(isUser ? Color.parseColor("#1E3A5F") : Color.parseColor("#1D222D"));
         tv.setPadding(dp(10), dp(8), dp(10), dp(8));
@@ -377,31 +514,18 @@ public class MainActivity extends Activity {
     private void startVoiceRecord() {
         final String voiceKey = prefs.getString("voice_key", BuildSecrets.DEFAULT_VOICE_KEY).trim();
         if (voiceKey.length() == 0) {
-            Toast.makeText(this, "请先点右上角「设置」填入硅基流动语音 Key", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "请先点右上角「设置」填入语音识别 Key", Toast.LENGTH_LONG).show();
             showSettingsDialog();
             return;
         }
-        final int rate = 16000;
-        int minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        if (minBuf <= 0) minBuf = 4096;
-        final int bufSize = minBuf * 2;
-        AudioRecord ar = null;
-        try {
-            ar = new AudioRecord(MediaRecorder.AudioSource.MIC, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize);
-            if (ar.getState() != AudioRecord.STATE_INITIALIZED) {
-                ar.release();
-                ar = null;
-            }
-        } catch (Throwable t) {
-            ar = null;
-        }
-        if (ar == null) {
-            Toast.makeText(this, "无法打开麦克风", Toast.LENGTH_SHORT).show();
-            return;
-        }
 
-        final AudioRecord recorder = ar;
-        pcmBuf = new ByteArrayOutputStream(32768);
+        synchronized (recLock) {
+            pcmBuf = new ByteArrayOutputStream(32768);
+        }
+        recUsedMediaRecorder = false;
+        recDiagMsg = "";
+        fallbackMediaRecorder = null;
+        fallbackAudioFile = null;
         isRecording.set(true);
         recStartMs = System.currentTimeMillis();
         btnVoice.setBackgroundColor(Color.parseColor("#E11D48"));
@@ -411,18 +535,126 @@ public class MainActivity extends Activity {
         recThread = new Thread(new Runnable() {
             @Override
             public void run() {
-                byte[] chunk = new byte[bufSize];
-                int maxBytes = rate * 2 * 60; // 最长60秒，保护小破机内存
-                try {
-                    recorder.startRecording();
-                    while (isRecording.get() && pcmBuf.size() < maxBytes) {
-                        int n = recorder.read(chunk, 0, chunk.length);
-                        if (n > 0) pcmBuf.write(chunk, 0, n);
+                // 优先多采样率 / 多音源探测 AudioRecord，并验证能否真正读出 PCM 字节
+                int[][] candidates = new int[][] {
+                        {16000, MediaRecorder.AudioSource.MIC},
+                        {8000, MediaRecorder.AudioSource.MIC},
+                        {44100, MediaRecorder.AudioSource.MIC},
+                        {8000, MediaRecorder.AudioSource.DEFAULT},
+                        {16000, MediaRecorder.AudioSource.DEFAULT},
+                        {11025, MediaRecorder.AudioSource.MIC}
+                };
+                AudioRecord activeAr = null;
+                int activeRate = 16000;
+                int activeBuf = 4096;
+                StringBuilder diag = new StringBuilder();
+
+                for (int i = 0; i < candidates.length && isRecording.get(); i++) {
+                    int rate = candidates[i][0];
+                    int src = candidates[i][1];
+                    int minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                    if (minBuf <= 0) minBuf = 4096;
+                    int bufSize = Math.max(minBuf * 2, 4096);
+                    AudioRecord ar = null;
+                    try {
+                        ar = new AudioRecord(src, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize);
+                        if (ar.getState() != AudioRecord.STATE_INITIALIZED) {
+                            diag.append(rate).append("/").append(src).append(":uninit;");
+                            ar.release();
+                            continue;
+                        }
+                        ar.startRecording();
+                        byte[] probe = new byte[Math.min(bufSize, 2048)];
+                        int gotProbe = 0;
+                        int lastRead = 0;
+                        for (int p = 0; p < 4 && isRecording.get(); p++) {
+                            lastRead = ar.read(probe, 0, probe.length);
+                            if (lastRead > 0) {
+                                synchronized (recLock) {
+                                    if (pcmBuf != null) pcmBuf.write(probe, 0, lastRead);
+                                }
+                                gotProbe += lastRead;
+                                break;
+                            }
+                            try { Thread.sleep(40L); } catch (Throwable ignored) {}
+                        }
+                        if (gotProbe > 0) {
+                            activeAr = ar;
+                            activeRate = rate;
+                            activeBuf = bufSize;
+                            break;
+                        } else {
+                            diag.append(rate).append("/").append(src).append(":r=").append(lastRead).append(";");
+                            try { ar.stop(); } catch (Throwable ignored) {}
+                            try { ar.release(); } catch (Throwable ignored) {}
+                        }
+                    } catch (Throwable t) {
+                        diag.append(rate).append("/").append(src).append(":ex;");
+                        if (ar != null) {
+                            try { ar.release(); } catch (Throwable ignored) {}
+                        }
                     }
-                } catch (Throwable ignored) {
+                }
+
+                if (activeAr != null) {
+                    recSampleRate = activeRate;
+                    byte[] chunk = new byte[activeBuf];
+                    int maxBytes = activeRate * 2 * 60;
+                    try {
+                        while (isRecording.get()) {
+                            int curSize;
+                            synchronized (recLock) {
+                                curSize = pcmBuf != null ? pcmBuf.size() : maxBytes;
+                            }
+                            if (curSize >= maxBytes) break;
+                            int n = activeAr.read(chunk, 0, chunk.length);
+                            if (n > 0) {
+                                synchronized (recLock) {
+                                    if (pcmBuf != null) pcmBuf.write(chunk, 0, n);
+                                }
+                            } else {
+                                try { Thread.sleep(20L); } catch (Throwable ignored) {}
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        try { activeAr.stop(); } catch (Throwable ignored) {}
+                        try { activeAr.release(); } catch (Throwable ignored) {}
+                    }
+                    return;
+                }
+
+                // 若所有 AudioRecord 采样率均无法读出字节（安卓2.3旧机常见），自动降级使用原生 MediaRecorder (AMR-NB 写入内部缓存)
+                recDiagMsg = diag.toString();
+                if (!isRecording.get()) return;
+                try {
+                    File outF = new File(getCacheDir(), "retro_voice.3gp");
+                    if (outF.exists()) outF.delete();
+                    MediaRecorder mr = new MediaRecorder();
+                    mr.setAudioSource(MediaRecorder.AudioSource.MIC);
+                    mr.setOutputFormat(MediaRecorder.OutputFormat.THREE_GPP);
+                    mr.setAudioEncoder(MediaRecorder.AudioEncoder.AMR_NB);
+                    mr.setOutputFile(outF.getAbsolutePath());
+                    mr.prepare();
+                    mr.start();
+                    synchronized (recLock) {
+                        fallbackMediaRecorder = mr;
+                        fallbackAudioFile = outF;
+                        recUsedMediaRecorder = true;
+                    }
+                    while (isRecording.get()) {
+                        try { Thread.sleep(80L); } catch (Throwable ignored) {}
+                    }
+                } catch (Throwable mrErr) {
+                    recDiagMsg = diag.toString() + "MR:" + mrErr.getMessage();
                 } finally {
-                    try { recorder.stop(); } catch (Throwable ignored) {}
-                    try { recorder.release(); } catch (Throwable ignored) {}
+                    synchronized (recLock) {
+                        if (fallbackMediaRecorder != null) {
+                            try { fallbackMediaRecorder.stop(); } catch (Throwable ignored) {}
+                            try { fallbackMediaRecorder.release(); } catch (Throwable ignored) {}
+                            fallbackMediaRecorder = null;
+                        }
+                    }
                 }
             }
         }, "RetroAi-Rec");
@@ -430,6 +662,7 @@ public class MainActivity extends Activity {
     }
 
     private void stopVoiceAndTranscribe() {
+        final long elapsedMs = System.currentTimeMillis() - recStartMs;
         isRecording.set(false);
         mainHandler.removeCallbacks(recTicker);
         btnVoice.setBackgroundColor(Color.parseColor("#0D9488"));
@@ -437,29 +670,58 @@ public class MainActivity extends Activity {
         isBusy = true;
 
         final Thread t = recThread;
-        final ByteArrayOutputStream captured = pcmBuf;
         recThread = null;
-        pcmBuf = null;
 
         new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    if (t != null) t.join(800L);
+                    if (t != null) t.join(1800L);
                 } catch (Throwable ignored) {}
-                final byte[] pcm = captured != null ? captured.toByteArray() : new byte[0];
-                if (pcm.length < 3200) {
+
+                byte[] audioPayload = new byte[0];
+                String fileName = "voice.wav";
+                String mimeType = "audio/wav";
+
+                if (recUsedMediaRecorder && fallbackAudioFile != null && fallbackAudioFile.exists()) {
+                    try {
+                        FileInputStream fis = new FileInputStream(fallbackAudioFile);
+                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                        byte[] buf = new byte[4096];
+                        int n;
+                        while ((n = fis.read(buf)) > 0) bos.write(buf, 0, n);
+                        fis.close();
+                        audioPayload = bos.toByteArray();
+                        fileName = "voice.3gp";
+                        mimeType = "audio/3gpp";
+                    } catch (Throwable ignored) {}
+                } else {
+                    byte[] pcm;
+                    synchronized (recLock) {
+                        pcm = pcmBuf != null ? pcmBuf.toByteArray() : new byte[0];
+                        pcmBuf = null;
+                    }
+                    if (pcm.length >= 1200) {
+                        audioPayload = pcmToWav(pcm, recSampleRate);
+                    }
+                }
+
+                if (audioPayload.length < 400) {
+                    final String tipMsg = elapsedMs < 600
+                            ? "录音太短，请多说一会儿再点停止"
+                            : ("录音未采集到音频数据（已录" + (elapsedMs / 1000.0f) + "秒），请检查麦克风是否被其他软件占用。" + (recDiagMsg.length() > 0 ? (" [" + recDiagMsg + "]") : ""));
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
                             isBusy = false;
                             btnVoice.setText("语音");
-                            Toast.makeText(MainActivity.this, "录音太短，请再说一次", Toast.LENGTH_SHORT).show();
+                            Toast.makeText(MainActivity.this, elapsedMs < 600 ? "录音太短，请再说一次" : "未采到麦克风数据", Toast.LENGTH_LONG).show();
+                            if (elapsedMs >= 600) addSystemTip(tipMsg);
                         }
                     });
                     return;
                 }
-                final byte[] wav = pcmToWav(pcm, 16000);
+
                 final String voiceKey = prefs.getString("voice_key", BuildSecrets.DEFAULT_VOICE_KEY).trim();
                 final String relay = prefs.getString("relay_url", "").trim();
                 final boolean isGroqKey = voiceKey.startsWith("gsk_");
@@ -470,7 +732,7 @@ public class MainActivity extends Activity {
                             : "https://api.siliconflow.cn/v1/audio/transcriptions");
 
                 try {
-                    final String text = uploadWav(endpoint, voiceKey, wav);
+                    final String text = uploadAudio(endpoint, voiceKey, audioPayload, fileName, mimeType);
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
@@ -497,7 +759,7 @@ public class MainActivity extends Activity {
         }, "RetroAi-Asr").start();
     }
 
-    private String uploadWav(String endpoint, String voiceKey, byte[] wav) throws Exception {
+    private String uploadAudio(String endpoint, String voiceKey, byte[] audioBytes, String fileName, String mimeType) throws Exception {
         String boundary = "----RetroAi" + System.currentTimeMillis();
         HttpURLConnection conn = openConn(endpoint);
         conn.setRequestMethod("POST");
@@ -513,9 +775,9 @@ public class MainActivity extends Activity {
         String vModel = voiceKey.startsWith("gsk_") ? "whisper-large-v3-turbo" : "FunAudioLLM/SenseVoiceSmall";
         dos.write(vModel.getBytes("UTF-8"));
         dos.writeBytes("\r\n--" + boundary + "\r\n");
-        dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\n");
-        dos.writeBytes("Content-Type: audio/wav\r\n\r\n");
-        dos.write(wav);
+        dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"" + fileName + "\"\r\n");
+        dos.writeBytes("Content-Type: " + mimeType + "\r\n\r\n");
+        dos.write(audioBytes);
         dos.writeBytes("\r\n--" + boundary + "--\r\n");
         dos.flush();
         dos.close();
@@ -545,8 +807,8 @@ public class MainActivity extends Activity {
         btnSend.setText("...");
         addBubble(userText, true);
         history.add(new String[]{"user", userText});
-        if (history.size() > 12) {
-            history.remove(0);
+        int maxMsgs = Math.max(2, prefs.getInt("context_turns", 12) * 2 + 1);
+        while (history.size() > maxMsgs) {
             history.remove(0);
         }
 
@@ -559,14 +821,15 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 try {
-                    final String reply = callResponsesApi(apiKey);
+                    final String reply = callAiApi(apiKey);
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
                             thinkingActive = false;
                             mainHandler.removeCallbacks(thinkTicker);
                             if (activeThinkingView != null) {
-                                activeThinkingView.setText(reply);
+                                activeThinkingView.setText(formatRichText(reply));
+                                applyBubbleFontStyle(activeThinkingView);
                                 activeThinkingView = null;
                             }
                             history.add(new String[]{"assistant", reply});
@@ -595,38 +858,128 @@ public class MainActivity extends Activity {
         }, "RetroAi-Chat").start();
     }
 
-    private String callResponsesApi(String apiKey) throws Exception {
-        String relay = prefs.getString("relay_url", "").trim();
-        String baseUrl = relay.length() > 0 ? relay : prefs.getString("base_url", DEFAULT_BASE_URL).trim();
+    private String buildOpenAiUrl(String baseUrl, String suffix) {
+        String clean = baseUrl == null ? "" : baseUrl.trim().replaceAll("/+$", "");
+        if (clean.length() == 0) clean = DEFAULT_BASE_URL;
+        if (clean.endsWith(suffix)) return clean;
+        if (clean.endsWith("/chat/completions")) return clean.substring(0, clean.length() - 17) + suffix;
+        if (clean.endsWith("/responses")) return clean.substring(0, clean.length() - 10) + suffix;
+        if (clean.endsWith("/models")) return clean.substring(0, clean.length() - 7) + suffix;
+        if (clean.endsWith("/v1")) return clean + suffix;
+        return clean + "/v1" + suffix;
+    }
+
+    private String callAiApi(String apiKey) throws Exception {
+        String protocol = prefs.getString("api_protocol", DEFAULT_PROTOCOL);
+        String relay = prefs.getString("relay_url", "").trim().replaceAll("/+$", "");
+        String baseUrl = prefs.getString("base_url", DEFAULT_BASE_URL).trim();
         if (baseUrl.length() == 0) baseUrl = DEFAULT_BASE_URL;
-        baseUrl = baseUrl.replaceAll("/+$", "");
-        String endpoint = baseUrl.endsWith("/v1") ? (baseUrl + "/responses") : (baseUrl + "/v1/responses");
 
-        JSONObject req = new JSONObject();
-        req.put("model", getModel());
-        JSONArray inputArr = new JSONArray();
-        for (int i = 0; i < history.size(); i++) {
-            String[] pair = history.get(i);
-            JSONObject item = new JSONObject();
-            item.put("role", pair[0]);
-            item.put("content", pair[1]);
-            inputArr.put(item);
-        }
-        req.put("input", inputArr);
-
+        String model = getModel();
+        boolean thinkingEnabled = prefs.getBoolean("thinking_enabled", true);
+        boolean showReasoning = prefs.getBoolean("show_reasoning", true);
         String effort = prefs.getString("effort", DEFAULT_EFFORT).trim();
-        if (effort.length() > 0 && !"none".equalsIgnoreCase(effort)) {
-            JSONObject r = new JSONObject();
-            r.put("effort", effort);
-            req.put("reasoning", r);
+        String systemPrompt = prefs.getString("system_prompt", "").trim();
+        float temperature = prefs.getFloat("temperature", 0.7f);
+        float topP = prefs.getFloat("top_p", 0.95f);
+        int maxTokens = prefs.getInt("max_tokens", 4096);
+
+        String upstreamUrl;
+        String relayPath;
+        JSONObject req = new JSONObject();
+
+        if ("GEMINI".equals(protocol)) {
+            String cleanBase = baseUrl.replaceAll("/+$", "");
+            upstreamUrl = cleanBase + "/v1beta/models/" + URLEncoder.encode(model, "UTF-8")
+                    + ":generateContent?key=" + URLEncoder.encode(apiKey, "UTF-8");
+            relayPath = "/v1/responses";
+            if (systemPrompt.length() > 0) {
+                JSONObject sp = new JSONObject();
+                JSONArray parts = new JSONArray();
+                parts.put(new JSONObject().put("text", systemPrompt));
+                sp.put("parts", parts);
+                req.put("systemInstruction", sp);
+            }
+            JSONArray contents = new JSONArray();
+            for (int i = 0; i < history.size(); i++) {
+                String[] pair = history.get(i);
+                JSONObject item = new JSONObject();
+                item.put("role", "assistant".equals(pair[0]) ? "model" : "user");
+                JSONArray parts = new JSONArray();
+                parts.put(new JSONObject().put("text", pair[1]));
+                item.put("parts", parts);
+                contents.put(item);
+            }
+            req.put("contents", contents);
+            JSONObject gen = new JSONObject();
+            gen.put("temperature", (double) temperature);
+            gen.put("topP", (double) topP);
+            if (maxTokens > 0) gen.put("maxOutputTokens", maxTokens);
+            req.put("generationConfig", gen);
+        } else if ("OPENAI".equals(protocol)) {
+            String targetModel = model;
+            if (thinkingEnabled && "deepseek-chat".equalsIgnoreCase(targetModel)) {
+                targetModel = "deepseek-reasoner";
+            }
+            upstreamUrl = buildOpenAiUrl(baseUrl, "/chat/completions");
+            relayPath = "/v1/chat/completions";
+            req.put("model", targetModel);
+            JSONArray msgs = new JSONArray();
+            if (systemPrompt.length() > 0) {
+                msgs.put(new JSONObject().put("role", "system").put("content", systemPrompt));
+            }
+            for (int i = 0; i < history.size(); i++) {
+                String[] pair = history.get(i);
+                msgs.put(new JSONObject().put("role", pair[0]).put("content", pair[1]));
+            }
+            req.put("messages", msgs);
+            String lowM = targetModel.toLowerCase(Locale.US);
+            if (!lowM.contains("reasoner") && !lowM.startsWith("o1") && !lowM.startsWith("o3")) {
+                req.put("temperature", (double) temperature);
+                req.put("top_p", (double) topP);
+            }
+            if (maxTokens > 0) req.put("max_tokens", maxTokens);
+            if (thinkingEnabled && effort.length() > 0 && !"none".equalsIgnoreCase(effort) && !lowM.contains("deepseek")) {
+                req.put("reasoning_effort", effort);
+            }
+        } else {
+            // OPENAI_RESPONSES
+            upstreamUrl = buildOpenAiUrl(baseUrl, "/responses");
+            relayPath = "/v1/responses";
+            req.put("model", model);
+            if (systemPrompt.length() > 0) {
+                req.put("instructions", systemPrompt);
+            }
+            JSONArray inputArr = new JSONArray();
+            for (int i = 0; i < history.size(); i++) {
+                String[] pair = history.get(i);
+                JSONObject item = new JSONObject();
+                item.put("role", pair[0]);
+                item.put("content", pair[1]);
+                inputArr.put(item);
+            }
+            req.put("input", inputArr);
+            if (maxTokens > 0) req.put("max_output_tokens", maxTokens);
+            if (thinkingEnabled && effort.length() > 0 && !"none".equalsIgnoreCase(effort)) {
+                JSONObject r = new JSONObject();
+                r.put("effort", effort);
+                r.put("summary", "auto");
+                req.put("reasoning", r);
+            }
         }
 
+        String endpoint = relay.length() > 0 ? (relay + relayPath) : upstreamUrl;
         HttpURLConnection conn = openConn(endpoint);
         conn.setRequestMethod("POST");
         conn.setConnectTimeout(20000);
-        conn.setReadTimeout(90000);
+        conn.setReadTimeout(120000);
         conn.setDoOutput(true);
-        conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+        if (!"GEMINI".equals(protocol)) {
+            conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+        }
+        if (relay.length() > 0) {
+            conn.setRequestProperty("X-Target-Url", upstreamUrl);
+        }
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
 
         byte[] outBytes = req.toString().getBytes("UTF-8");
@@ -640,40 +993,248 @@ public class MainActivity extends Activity {
         conn.disconnect();
 
         if (code < 200 || code >= 300) {
-            throw new Exception("HTTP " + code + ": " + body.substring(0, Math.min(body.length(), 140)));
+            throw new Exception("HTTP " + code + ": " + body.substring(0, Math.min(body.length(), 160)));
         }
-        return parseResponsesText(body);
+        return parseAiReplyText(body, showReasoning);
     }
 
-    private String parseResponsesText(String body) {
+    private String parseAiReplyText(String body, boolean showReasoning) {
         try {
             JSONObject root = new JSONObject(body);
-            String direct = root.optString("output_text", "").trim();
-            if (direct.length() > 0) return direct;
-            StringBuilder sb = new StringBuilder();
+            // 1. Gemini 原生响应
+            JSONArray cands = root.optJSONArray("candidates");
+            if (cands != null && cands.length() > 0) {
+                JSONObject contentObj = cands.getJSONObject(0).optJSONObject("content");
+                if (contentObj != null) {
+                    JSONArray parts = contentObj.optJSONArray("parts");
+                    if (parts != null) {
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < parts.length(); i++) {
+                            String t = parts.getJSONObject(i).optString("text", "");
+                            if (t.length() > 0) sb.append(t);
+                        }
+                        if (sb.length() > 0) return sb.toString().trim();
+                    }
+                }
+            }
+
+            // 2. OpenAI Responses API
+            StringBuilder reasonSb = new StringBuilder();
+            StringBuilder textSb = new StringBuilder();
             JSONArray out = root.optJSONArray("output");
             if (out != null) {
                 for (int i = 0; i < out.length(); i++) {
                     JSONObject item = out.optJSONObject(i);
                     if (item == null) continue;
-                    JSONArray content = item.optJSONArray("content");
-                    if (content == null) continue;
-                    for (int j = 0; j < content.length(); j++) {
-                        JSONObject c = content.optJSONObject(j);
-                        if (c == null) continue;
-                        String t = c.optString("text", "");
-                        if (t.length() > 0) sb.append(t);
+                    String itType = item.optString("type", "");
+                    if ("reasoning".equals(itType)) {
+                        JSONArray sumArr = item.optJSONArray("summary");
+                        if (sumArr != null) {
+                            for (int j = 0; j < sumArr.length(); j++) {
+                                JSONObject sObj = sumArr.optJSONObject(j);
+                                if (sObj != null) {
+                                    String rt = sObj.optString("text", "");
+                                    if (rt.length() > 0) reasonSb.append(rt);
+                                }
+                            }
+                        }
+                    } else {
+                        JSONArray content = item.optJSONArray("content");
+                        if (content != null) {
+                            for (int j = 0; j < content.length(); j++) {
+                                JSONObject c = content.optJSONObject(j);
+                                if (c == null) continue;
+                                String t = c.optString("text", "");
+                                if (t.length() > 0) textSb.append(t);
+                            }
+                        }
                     }
                 }
             }
-            if (sb.length() > 0) return sb.toString().trim();
+            String direct = root.optString("output_text", "").trim();
+            String finalText = textSb.length() > 0 ? textSb.toString().trim() : direct;
+            if (finalText.length() > 0) {
+                if (showReasoning && reasonSb.length() > 0) {
+                    return "【思考过程】\n" + reasonSb.toString().trim() + "\n\n" + finalText;
+                }
+                return finalText;
+            }
+
+            // 3. OpenAI Chat Completions
             JSONArray choices = root.optJSONArray("choices");
             if (choices != null && choices.length() > 0) {
                 JSONObject msg = choices.getJSONObject(0).optJSONObject("message");
-                if (msg != null) return msg.optString("content", "").trim();
+                if (msg != null) {
+                    String c = msg.optString("content", "").trim();
+                    String r = msg.optString("reasoning_content", "").trim();
+                    if (showReasoning && r.length() > 0) {
+                        return "【思考过程】\n" + r + "\n\n" + c;
+                    }
+                    return c;
+                }
             }
         } catch (Throwable ignored) {}
         return body;
+    }
+
+    private List<String> loadSavedModels() {
+        Set<String> set = new LinkedHashSet<String>();
+        String cur = getModel();
+        if (cur != null && cur.trim().length() > 0) set.add(cur.trim());
+        try {
+            JSONArray arr = new JSONArray(prefs.getString("saved_models_json", "[]"));
+            for (int i = 0; i < arr.length(); i++) {
+                String m = arr.optString(i, "").trim();
+                if (m.length() > 0) set.add(m);
+            }
+        } catch (Throwable ignored) {}
+        for (int i = 0; i < PRESET_MODELS.length; i++) {
+            set.add(PRESET_MODELS[i]);
+        }
+        return new ArrayList<String>(set);
+    }
+
+    private void saveFetchedModels(List<String> fetched) {
+        Set<String> merged = new LinkedHashSet<String>();
+        for (int i = 0; i < fetched.size(); i++) {
+            String m = fetched.get(i);
+            if (m != null && m.trim().length() > 0) merged.add(m.trim());
+        }
+        List<String> old = loadSavedModels();
+        for (int i = 0; i < old.size(); i++) {
+            merged.add(old.get(i));
+        }
+        JSONArray arr = new JSONArray();
+        for (String m : merged) arr.put(m);
+        prefs.edit().putString("saved_models_json", arr.toString()).commit();
+    }
+
+    private void fetchModelsFromServer(
+            final String relayRaw,
+            final String baseRaw,
+            final String keyRaw,
+            final String protocol,
+            final EditText targetModelEdit,
+            final Button btnPickModel
+    ) {
+        final String key = keyRaw.trim();
+        final String relay = relayRaw.trim().replaceAll("/+$", "");
+        final String base = baseRaw.trim().length() > 0 ? baseRaw.trim() : DEFAULT_BASE_URL;
+        if (key.length() == 0) {
+            Toast.makeText(this, "请先填写 API Key 再拉取模型", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, "正在拉取模型列表...", Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String upstreamUrl;
+                    if ("GEMINI".equals(protocol)) {
+                        upstreamUrl = base.replaceAll("/+$", "") + "/v1beta/models?key=" + URLEncoder.encode(key, "UTF-8");
+                    } else {
+                        upstreamUrl = buildOpenAiUrl(base, "/models");
+                    }
+                    String reqUrl = relay.length() > 0 ? (relay + "/v1/models") : upstreamUrl;
+                    HttpURLConnection conn = openConn(reqUrl);
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(12000);
+                    conn.setReadTimeout(20000);
+                    if (!"GEMINI".equals(protocol)) {
+                        conn.setRequestProperty("Authorization", "Bearer " + key);
+                    }
+                    if (relay.length() > 0) {
+                        conn.setRequestProperty("X-Target-Url", upstreamUrl);
+                    }
+                    conn.setRequestProperty("Accept", "application/json");
+
+                    int code = conn.getResponseCode();
+                    String body = readStream(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
+                    conn.disconnect();
+                    if (code < 200 || code >= 300) {
+                        throw new Exception("HTTP " + code + ": " + body.substring(0, Math.min(body.length(), 120)));
+                    }
+
+                    final List<String> fetched = new ArrayList<String>();
+                    JSONObject obj = new JSONObject(body);
+                    if ("GEMINI".equals(protocol)) {
+                        JSONArray arr = obj.optJSONArray("models");
+                        if (arr != null) {
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONObject m = arr.optJSONObject(i);
+                                if (m == null) continue;
+                                String name = m.optString("name", "");
+                                if (name.startsWith("models/")) name = name.substring(7);
+                                if (name.length() > 0) fetched.add(name);
+                            }
+                        }
+                    } else {
+                        JSONArray arr = obj.optJSONArray("data");
+                        if (arr != null) {
+                            for (int i = 0; i < arr.length(); i++) {
+                                JSONObject m = arr.optJSONObject(i);
+                                if (m == null) continue;
+                                String id = m.optString("id", "").trim();
+                                if (id.length() > 0) fetched.add(id);
+                            }
+                        }
+                    }
+                    Collections.sort(fetched);
+                    if (fetched.size() == 0) {
+                        throw new Exception("接口返回空模型列表");
+                    }
+                    saveFetchedModels(fetched);
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            List<String> all = loadSavedModels();
+                            if (btnPickModel != null) {
+                                btnPickModel.setText("选择模型(" + all.size() + ")");
+                            }
+                            Toast.makeText(MainActivity.this, "成功拉取 " + fetched.size() + " 个模型！", Toast.LENGTH_SHORT).show();
+                            showModelPickerDialog(fetched, targetModelEdit);
+                        }
+                    });
+                } catch (final Throwable e) {
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(MainActivity.this, "拉取模型失败：" + friendlyNetErr(e), Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
+            }
+        }, "RetroAi-FetchModels").start();
+    }
+
+    private void showModelPickerDialog(final List<String> models, final EditText targetModelEdit) {
+        if (models == null || models.size() == 0) {
+            Toast.makeText(this, "暂无可选模型，请先点「获取模型」", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String[] arr = models.toArray(new String[models.size()]);
+        int checked = -1;
+        String cur = targetModelEdit != null ? targetModelEdit.getText().toString().trim() : getModel();
+        for (int i = 0; i < arr.length; i++) {
+            if (arr[i].equals(cur)) {
+                checked = i;
+                break;
+            }
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("选择模型（共 " + arr.length + " 个）")
+            .setSingleChoiceItems(arr, checked, new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    if (targetModelEdit != null) {
+                        targetModelEdit.setText(arr[which]);
+                    }
+                    dialog.dismiss();
+                    Toast.makeText(MainActivity.this, "已选模型：" + arr[which], Toast.LENGTH_SHORT).show();
+                }
+            })
+            .setNegativeButton("取消", null)
+            .show();
     }
 
     private HttpURLConnection openConn(String urlStr) throws Exception {
@@ -699,8 +1260,8 @@ public class MainActivity extends Activity {
 
     private String friendlyNetErr(Throwable e) {
         String m = e.getMessage() != null ? e.getMessage() : e.toString();
-        if (m.toLowerCase().contains("ssl") || m.toLowerCase().contains("handshake") || m.toLowerCase().contains("protocol")) {
-            return "安卓2.3不支持直连HTTPS，请在「设置」填局域网中转地址（如 http://192.168.x.x:8787）";
+        if (m.toLowerCase(Locale.US).contains("ssl") || m.toLowerCase(Locale.US).contains("handshake") || m.toLowerCase(Locale.US).contains("protocol")) {
+            return "安卓2.3不支持直连HTTPS，请在「设置」填局域网中转地址（如 http://192.168.5.22:8787）";
         }
         return m;
     }
@@ -728,40 +1289,368 @@ public class MainActivity extends Activity {
         return out;
     }
 
+    private void addSectionHeader(LinearLayout parent, String title) {
+        TextView tv = new TextView(this);
+        tv.setText("── " + title + " ──");
+        tv.setTextColor(Color.parseColor("#60A5FA"));
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(0, dp(10), 0, dp(4));
+        parent.addView(tv);
+    }
+
+    private String readClipboardText() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null && cm.getText() != null) {
+                return cm.getText().toString().trim();
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
     private void showSettingsDialog() {
         ScrollView sv = new ScrollView(this);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(12), dp(8), dp(12), dp(8));
 
-        final EditText edRelay = addField(box, "局域网中转地址（安卓2.3强烈推荐）", prefs.getString("relay_url", ""), "http://192.168.1.x:8787");
-        final EditText edKey = addField(box, "OpenMinds API Key（填一次永久保存）", prefs.getString("api_key", ""), "sk-...");
-        final EditText edVoice = addField(box, "硅基流动语音 Key（免梯免费）", prefs.getString("voice_key", ""), "sk-...");
-        final EditText edModel = addField(box, "模型名称", getModel(), "gpt-6.1-sol");
-        final EditText edEffort = addField(box, "思考等级 (none/minimal/low/medium/high)", prefs.getString("effort", DEFAULT_EFFORT), "low");
-        final EditText edBase = addField(box, "直连 Base URL（留空走默认）", prefs.getString("base_url", DEFAULT_BASE_URL), DEFAULT_BASE_URL);
+        final String[] selProtocol = new String[] { prefs.getString("api_protocol", DEFAULT_PROTOCOL) };
+        final String[] selEffort = new String[] { prefs.getString("effort", DEFAULT_EFFORT) };
+        final int[] selFontPct = new int[] { getFontScalePct() };
+        final int[] selWeightMode = new int[] { getFontWeightMode() };
+
+        // 1. 连接与协议
+        addSectionHeader(box, "连接与 API 协议");
+        final EditText edRelay = addField(box, "局域网中转地址（安卓2.3推荐）", prefs.getString("relay_url", ""), "http://192.168.5.22:8787");
+        final EditText edBase = addField(box, "API 链接 (Base URL)", prefs.getString("base_url", DEFAULT_BASE_URL), DEFAULT_BASE_URL);
+
+        TextView tvProtoLbl = new TextView(this);
+        tvProtoLbl.setText("API 协议类型");
+        tvProtoLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvProtoLbl.setPadding(0, dp(6), 0, dp(2));
+        box.addView(tvProtoLbl);
+
+        final Button[] protoBtns = new Button[PROTOCOL_OPTIONS.length];
+        LinearLayout protoRow = new LinearLayout(this);
+        protoRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < PROTOCOL_OPTIONS.length; i++) {
+            final int idx = i;
+            Button b = makeSmallBtn(PROTOCOL_OPTIONS[i][1],
+                    PROTOCOL_OPTIONS[i][0].equals(selProtocol[0]) ? "#1A73E8" : "#334155");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    selProtocol[0] = PROTOCOL_OPTIONS[idx][0];
+                    for (int k = 0; k < protoBtns.length; k++) {
+                        protoBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#1A73E8" : "#334155"));
+                    }
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(4);
+            protoRow.addView(b, lp);
+            protoBtns[i] = b;
+        }
+        box.addView(protoRow);
+
+        final EditText edKey = addField(box, "对话 API Key", prefs.getString("api_key", ""), "sk-...");
+        Button btnPasteKey = makeSmallBtn("粘贴对话 Key", "#334155");
+        btnPasteKey.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String c = readClipboardText();
+                if (c.length() > 0) {
+                    edKey.setText(c);
+                    Toast.makeText(MainActivity.this, "已粘贴对话 Key", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(MainActivity.this, "剪贴板为空", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+        box.addView(btnPasteKey);
+
+        final EditText edVoice = addField(box, "语音识别 Key（自动识别 gsk_ / sk-）", prefs.getString("voice_key", ""), "gsk_... 或 sk-...");
+        Button btnPasteVoice = makeSmallBtn("粘贴语音 Key", "#334155");
+        btnPasteVoice.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String c = readClipboardText();
+                if (c.length() > 0) {
+                    edVoice.setText(c);
+                    Toast.makeText(MainActivity.this, "已粘贴语音 Key", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(MainActivity.this, "剪贴板为空", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+        box.addView(btnPasteVoice);
+
+        // 2. 获取与选择模型
+        addSectionHeader(box, "模型获取与选择");
+        final EditText edModel = addField(box, "当前模型名称（可点下方拉取或选择）", getModel(), DEFAULT_MODEL);
+        LinearLayout modelActRow = new LinearLayout(this);
+        modelActRow.setOrientation(LinearLayout.HORIZONTAL);
+        final Button btnPickModel = makeSmallBtn("选择模型(" + loadSavedModels().size() + ")", "#0D9488");
+        Button btnFetchModel = makeSmallBtn("从链接获取模型", "#1A73E8");
+        btnFetchModel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                fetchModelsFromServer(
+                        edRelay.getText().toString(),
+                        edBase.getText().toString(),
+                        edKey.getText().toString(),
+                        selProtocol[0],
+                        edModel,
+                        btnPickModel
+                );
+            }
+        });
+        btnPickModel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showModelPickerDialog(loadSavedModels(), edModel);
+            }
+        });
+        LinearLayout.LayoutParams lpM1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams lpM2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lpM2.leftMargin = dp(6);
+        modelActRow.addView(btnFetchModel, lpM1);
+        modelActRow.addView(btnPickModel, lpM2);
+        box.addView(modelActRow);
+
+        // 3. 思考等级（低 / 中 / 高）
+        addSectionHeader(box, "深度思考与思考等级");
+        final CheckBox cbThinking = new CheckBox(this);
+        cbThinking.setText("开启深度思考模式");
+        cbThinking.setChecked(prefs.getBoolean("thinking_enabled", true));
+        box.addView(cbThinking);
+
+        final CheckBox cbShowReasoning = new CheckBox(this);
+        cbShowReasoning.setText("回复中显示思考过程摘要");
+        cbShowReasoning.setChecked(prefs.getBoolean("show_reasoning", true));
+        box.addView(cbShowReasoning);
+
+        TextView tvEffLbl = new TextView(this);
+        tvEffLbl.setText("思考等级（关闭 / 极低 / 低 / 中 / 高 / 极高）");
+        tvEffLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvEffLbl.setPadding(0, dp(4), 0, dp(2));
+        box.addView(tvEffLbl);
+
+        HorizontalScrollView hsvEff = new HorizontalScrollView(this);
+        LinearLayout effRow = new LinearLayout(this);
+        effRow.setOrientation(LinearLayout.HORIZONTAL);
+        final Button[] effBtns = new Button[EFFORT_OPTIONS.length];
+        for (int i = 0; i < EFFORT_OPTIONS.length; i++) {
+            final int idx = i;
+            boolean active = EFFORT_OPTIONS[i][0].equalsIgnoreCase(selEffort[0]);
+            Button b = makeSmallBtn(EFFORT_OPTIONS[i][1], active ? "#7C3AED" : "#334155");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    selEffort[0] = EFFORT_OPTIONS[idx][0];
+                    if ("none".equals(selEffort[0])) {
+                        cbThinking.setChecked(false);
+                    } else {
+                        cbThinking.setChecked(true);
+                    }
+                    for (int k = 0; k < effBtns.length; k++) {
+                        effBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#7C3AED" : "#334155"));
+                    }
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) lp.leftMargin = dp(4);
+            effRow.addView(b, lp);
+            effBtns[i] = b;
+        }
+        hsvEff.addView(effRow);
+        box.addView(hsvEff);
+
+        // 4. 正常手机 AI 完整参数
+        addSectionHeader(box, "AI 生成参数（同步正常手机）");
+        TextView tvSysLbl = new TextView(this);
+        tvSysLbl.setText("系统提示词 / 助手角色预设");
+        tvSysLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvSysLbl.setPadding(0, dp(4), 0, dp(2));
+        box.addView(tvSysLbl);
+
+        final EditText edSystemPrompt = new EditText(this);
+        edSystemPrompt.setText(prefs.getString("system_prompt", ""));
+        edSystemPrompt.setHint("可留空或点下方角色预设...");
+        edSystemPrompt.setMinLines(2);
+        edSystemPrompt.setMaxLines(4);
+
+        HorizontalScrollView hsvAst = new HorizontalScrollView(this);
+        LinearLayout astRow = new LinearLayout(this);
+        astRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < ASSISTANT_PRESETS.length; i++) {
+            final int idx = i;
+            Button b = makeSmallBtn(ASSISTANT_PRESETS[i][0], "#263247");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    edSystemPrompt.setText(ASSISTANT_PRESETS[idx][1]);
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) lp.leftMargin = dp(4);
+            astRow.addView(b, lp);
+        }
+        hsvAst.addView(astRow);
+        box.addView(hsvAst);
+        box.addView(edSystemPrompt);
+
+        final EditText edTemp = addField(box, "Temperature 温度 (0.0 ~ 2.0)", String.format(Locale.US, "%.2f", prefs.getFloat("temperature", 0.7f)), "0.70");
+        final EditText edTopP = addField(box, "Top-P 核采样 (0.1 ~ 1.0)", String.format(Locale.US, "%.2f", prefs.getFloat("top_p", 0.95f)), "0.95");
+        final EditText edCtxTurns = addField(box, "历史上下文轮数 (1 ~ 30)", String.valueOf(prefs.getInt("context_turns", 12)), "12");
+        final EditText edMaxTokens = addField(box, "单次最大输出 Tokens (512 ~ 16384)", String.valueOf(prefs.getInt("max_tokens", 4096)), "4096");
+
+        // 5. 字体大小与字体加粗
+        addSectionHeader(box, "字体大小与加粗显示");
+        final TextView tvFontPreview = new TextView(this);
+        tvFontPreview.setText(formatRichText("预览：普通正文效果，**加粗重点效果**。"));
+        tvFontPreview.setTextColor(Color.WHITE);
+        tvFontPreview.setBackgroundColor(Color.parseColor("#1D222D"));
+        tvFontPreview.setPadding(dp(8), dp(6), dp(8), dp(6));
+        box.addView(tvFontPreview);
+
+        final TextView tvFontPctLbl = new TextView(this);
+        tvFontPctLbl.setText("字体缩放：" + selFontPct[0] + "%");
+        tvFontPctLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvFontPctLbl.setPadding(0, dp(6), 0, dp(2));
+        box.addView(tvFontPctLbl);
+
+        final Runnable updatePreview = new Runnable() {
+            @Override
+            public void run() {
+                tvFontPctLbl.setText("字体缩放：" + selFontPct[0] + "%");
+                tvFontPreview.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.0f * (selFontPct[0] / 100.0f));
+                if (selWeightMode[0] == 2) {
+                    tvFontPreview.setTypeface(Typeface.DEFAULT_BOLD);
+                    tvFontPreview.getPaint().setFakeBoldText(true);
+                } else if (selWeightMode[0] == 1) {
+                    tvFontPreview.setTypeface(Typeface.DEFAULT);
+                    tvFontPreview.getPaint().setFakeBoldText(true);
+                } else {
+                    tvFontPreview.setTypeface(Typeface.DEFAULT);
+                    tvFontPreview.getPaint().setFakeBoldText(false);
+                }
+                tvFontPreview.invalidate();
+            }
+        };
+        updatePreview.run();
+
+        LinearLayout fontPctRow = new LinearLayout(this);
+        fontPctRow.setOrientation(LinearLayout.HORIZONTAL);
+        final int[] deltas = new int[] {-10, -5, 0, 5, 10};
+        final String[] dLabels = new String[] {"-10%", "-5%", "100%", "+5%", "+10%"};
+        for (int i = 0; i < deltas.length; i++) {
+            final int d = deltas[i];
+            Button b = makeSmallBtn(dLabels[i], d == 0 ? "#475569" : "#1A73E8");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (d == 0) selFontPct[0] = 100;
+                    else selFontPct[0] = Math.max(60, Math.min(150, selFontPct[0] + d));
+                    updatePreview.run();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(4);
+            fontPctRow.addView(b, lp);
+        }
+        box.addView(fontPctRow);
+
+        TextView tvWeightLbl = new TextView(this);
+        tvWeightLbl.setText("正文字体加粗");
+        tvWeightLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvWeightLbl.setPadding(0, dp(6), 0, dp(2));
+        box.addView(tvWeightLbl);
+
+        final Button[] weightBtns = new Button[FONT_WEIGHT_OPTIONS.length];
+        LinearLayout weightRow = new LinearLayout(this);
+        weightRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < FONT_WEIGHT_OPTIONS.length; i++) {
+            final int idx = i;
+            Button b = makeSmallBtn(FONT_WEIGHT_OPTIONS[i][1], selWeightMode[0] == i ? "#7C3AED" : "#334155");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    selWeightMode[0] = idx;
+                    for (int k = 0; k < weightBtns.length; k++) {
+                        weightBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#7C3AED" : "#334155"));
+                    }
+                    updatePreview.run();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(4);
+            weightRow.addView(b, lp);
+            weightBtns[i] = b;
+        }
+        box.addView(weightRow);
 
         sv.addView(box);
         new AlertDialog.Builder(this)
-            .setTitle("极简AI 设置")
+            .setTitle("极简AI 完整设置")
             .setView(sv)
-            .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+            .setPositiveButton("保存并生效", new DialogInterface.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
+                    float tempVal = parseFloatSafe(edTemp.getText().toString(), 0.7f, 0.0f, 2.0f);
+                    float topPVal = parseFloatSafe(edTopP.getText().toString(), 0.95f, 0.1f, 1.0f);
+                    int ctxVal = parseIntSafe(edCtxTurns.getText().toString(), 12, 1, 30);
+                    int maxTokVal = parseIntSafe(edMaxTokens.getText().toString(), 4096, 256, 32768);
+                    String mName = edModel.getText().toString().trim();
+                    if (mName.length() == 0) mName = DEFAULT_MODEL;
                     prefs.edit()
                         .putString("relay_url", edRelay.getText().toString().trim())
+                        .putString("base_url", edBase.getText().toString().trim())
+                        .putString("api_protocol", selProtocol[0])
                         .putString("api_key", edKey.getText().toString().trim())
                         .putString("voice_key", edVoice.getText().toString().trim())
-                        .putString("model", edModel.getText().toString().trim().length() > 0 ? edModel.getText().toString().trim() : DEFAULT_MODEL)
-                        .putString("effort", edEffort.getText().toString().trim())
-                        .putString("base_url", edBase.getText().toString().trim())
+                        .putString("model", mName)
+                        .putBoolean("thinking_enabled", cbThinking.isChecked())
+                        .putBoolean("show_reasoning", cbShowReasoning.isChecked())
+                        .putString("effort", selEffort[0])
+                        .putString("system_prompt", edSystemPrompt.getText().toString().trim())
+                        .putFloat("temperature", tempVal)
+                        .putFloat("top_p", topPVal)
+                        .putInt("context_turns", ctxVal)
+                        .putInt("max_tokens", maxTokVal)
+                        .putInt("font_scale_pct", selFontPct[0])
+                        .putInt("font_weight_mode", selWeightMode[0])
                         .commit();
                     refreshTitle();
-                    Toast.makeText(MainActivity.this, "设置已永久保存", Toast.LENGTH_SHORT).show();
+                    refreshAllBubbleStyles();
+                    Toast.makeText(MainActivity.this, "设置已保存并立即生效", Toast.LENGTH_SHORT).show();
                 }
             })
             .setNegativeButton("取消", null)
             .show();
+    }
+
+    private float parseFloatSafe(String s, float def, float min, float max) {
+        try {
+            float v = Float.parseFloat(s.trim());
+            if (v < min) v = min;
+            if (v > max) v = max;
+            return v;
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
+    private int parseIntSafe(String s, int def, int min, int max) {
+        try {
+            int v = Integer.parseInt(s.trim());
+            if (v < min) v = min;
+            if (v > max) v = max;
+            return v;
+        } catch (Throwable ignored) {
+            return def;
+        }
     }
 
     private EditText addField(LinearLayout parent, String label, String val, String hint) {
@@ -830,7 +1719,7 @@ public class MainActivity extends Activity {
                         if (p.length >= 2) path = p[1];
                     }
                     for (int i = 1; i < lines.length; i++) {
-                        String low = lines[i].toLowerCase();
+                        String low = lines[i].toLowerCase(Locale.US);
                         if (low.startsWith("content-length:")) {
                             try { contentLen = Integer.parseInt(lines[i].substring(15).trim()); } catch (Throwable ignored) {}
                         }
@@ -884,7 +1773,9 @@ public class MainActivity extends Activity {
                             if (eq <= 0) continue;
                             String k = URLDecoder.decode(pairs[i].substring(0, eq), "UTF-8").trim();
                             String v = URLDecoder.decode(pairs[i].substring(eq + 1), "UTF-8").trim();
-                            if ("api_key".equals(k) || "voice_key".equals(k) || "relay_url".equals(k) || "base_url".equals(k) || "model".equals(k)) {
+                            if ("api_key".equals(k) || "voice_key".equals(k) || "relay_url".equals(k)
+                                    || "base_url".equals(k) || "model".equals(k) || "effort".equals(k)
+                                    || "api_protocol".equals(k) || "system_prompt".equals(k)) {
                                 ed.putString(k, v);
                                 lastVal = v;
                                 count++;
@@ -895,6 +1786,7 @@ public class MainActivity extends Activity {
                         final int cSnap = count;
                         mainHandler.post(new Runnable() {
                             @Override public void run() {
+                                refreshTitle();
                                 Toast.makeText(MainActivity.this, "已自动保存 " + cSnap + " 项配置并写入剪贴板！", Toast.LENGTH_LONG).show();
                                 addSystemTip("已收到电脑推送配置（" + cSnap + " 项），现在可以直接对话或点「语音」说话了！");
                             }
@@ -913,7 +1805,6 @@ public class MainActivity extends Activity {
             }
         }).start();
     }
-
 
     private static final long CLIP_TTL_MS = 24L * 60L * 60L * 1000L;
 
@@ -1058,7 +1949,7 @@ public class MainActivity extends Activity {
         final JSONArray arr = loadValidClipRecords();
         final String[] labels = new String[arr.length() + 1];
         labels[0] = "+ 新建一条记录（同时同步到网络剪贴板）";
-        java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("HH:mm", java.util.Locale.US);
+        java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("HH:mm", Locale.US);
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
             String txt = o.optString("text", "");
@@ -1115,8 +2006,8 @@ public class MainActivity extends Activity {
         String[] acts = new String[] {
                 "复制到系统剪贴板",
                 "填入下方对话框",
-                "一键设为 OpenMinds API Key",
-                "一键设为 语音识别 Key",
+                "一键设为对话 API Key",
+                "一键设为语音识别 Key",
                 "删除此条记录"
         };
         AlertDialog.Builder b = new AlertDialog.Builder(this);
@@ -1131,7 +2022,7 @@ public class MainActivity extends Activity {
                     etInput.setSelection(txt.length());
                 } else if (which == 2) {
                     prefs.edit().putString("api_key", txt).commit();
-                    Toast.makeText(MainActivity.this, "已设为 OpenMinds API Key", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, "已设为对话 API Key", Toast.LENGTH_SHORT).show();
                 } else if (which == 3) {
                     prefs.edit().putString("voice_key", txt).commit();
                     Toast.makeText(MainActivity.this, "已设为语音识别 Key", Toast.LENGTH_SHORT).show();
@@ -1149,6 +2040,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         serverRunning = false;
+        isRecording.set(false);
         try { if (configServer != null) configServer.close(); } catch (Throwable ignored) {}
         super.onDestroy();
     }
