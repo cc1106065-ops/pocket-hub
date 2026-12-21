@@ -859,13 +859,19 @@ public final class PcRemoteHub {
     }
 
     public void requestOtaCheck(boolean autoPush) {
-        int updCode = getInstalledCode("com.retroclock.updater", 0);
-        if (updCode <= 0) {
-            broadcastLine("{\"type\":\"legacy_ota_check\",\"verCode\":0,\"httpPort\":" + LanStatusServer.HTTP_PORT + ",\"push\":" + autoPush + ",\"target\":\"retroupdater\"}");
-        } else {
-            int myCode = getInstalledCode(appContext != null ? appContext.getPackageName() : "com.retroclock.app", 100);
-            broadcastLine("{\"type\":\"legacy_ota_check\",\"verCode\":" + myCode + ",\"httpPort\":" + LanStatusServer.HTTP_PORT + ",\"push\":" + autoPush + ",\"target\":\"retroclock\"}");
-        }
+        requestOtaCheckTarget("retroclock", autoPush);
+    }
+
+    public void requestOtaCheckTarget(String target, boolean autoPush) {
+        String t = (target == null || target.trim().length() == 0) ? "retroclock" : target.trim();
+        String pkg = "com.retroclock.app";
+        if ("retroai".equalsIgnoreCase(t)) pkg = "com.retroai.app";
+        else if ("retroupdater".equalsIgnoreCase(t)) pkg = "com.retroclock.updater";
+        int curCode = getInstalledCode(pkg, 0);
+        broadcastLine("{\"type\":\"legacy_ota_check\",\"verCode\":" + curCode
+                + ",\"httpPort\":" + LanStatusServer.HTTP_PORT
+                + ",\"push\":" + autoPush
+                + ",\"target\":\"" + t + "\"}");
     }
 
     public void requestProfileSync() {

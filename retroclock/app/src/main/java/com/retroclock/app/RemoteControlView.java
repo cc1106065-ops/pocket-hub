@@ -37,7 +37,7 @@ public final class RemoteControlView extends LinearLayout {
     }
 
     private static final String PREFS_NAME = "retro_remote_prefs";
-    private static final String APP_VER_NAME = "v3.2.26";
+    private static final String APP_VER_NAME = "v4.0.2";
 
     private static final String[] VIBE_NAMES = { "关闭", "轻柔", "中等", "强烈", "超强" };
     private static final long[] VIBE_MS = { 0L, 18L, 36L, 65L, 100L };
@@ -321,7 +321,7 @@ public final class RemoteControlView extends LinearLayout {
                     Toast.makeText(ctx, pushing ? ("发现新版 v" + latestName + "，电脑正在推送安装...") : ("发现新版 v" + latestName), Toast.LENGTH_LONG).show();
                 } else {
                     notifyOtaBtn("已最新", 0xFF065F46);
-                    Toast.makeText(ctx, "当前已是最新版本 " + APP_VER_NAME, Toast.LENGTH_SHORT).show();
+                    Toast.makeText(ctx, "所选软件已是最新版本，无需更新", Toast.LENGTH_SHORT).show();
                 }
             }
         });
@@ -354,14 +354,53 @@ public final class RemoteControlView extends LinearLayout {
         showGestureConfigMenu();
     }
 
+    private String getInstalledAppLabel(String pkg) {
+        try {
+            android.content.pm.PackageInfo pi = ctx.getPackageManager().getPackageInfo(pkg, 0);
+            return "v" + pi.versionName + " (code " + pi.versionCode + ")";
+        } catch (Throwable ignored) {
+            return "未安装";
+        }
+    }
+
     public void triggerOtaCheck() {
         vibrateAction(false);
-        if (!hub.isConnected()) {
-            Toast.makeText(ctx, "请先连上电脑端 PocketHubInput v1.9.4+", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        notifyOtaBtn("检查中", 0xFF065F46);
-        hub.requestOtaCheck(true);
+        showUpdatePickerDialog();
+    }
+
+    public void showUpdatePickerDialog() {
+        String selfVer = getInstalledAppLabel(ctx.getPackageName());
+        String aiVer = getInstalledAppLabel("com.retroai.app");
+        String updVer = getInstalledAppLabel("com.retroclock.updater");
+        final String[] items = new String[] {
+                "极速远控·兼容版（本软件）\n当前：" + selfVer + " · 点此更新自己",
+                "极简AI\n当前：" + aiVer + " · 点此下载/更新",
+                "极速下载器（备用）\n当前：" + updVer + " · 点此下载/更新"
+        };
+        AlertDialog.Builder b = new AlertDialog.Builder(ctx);
+        b.setTitle("软件更新中心（选择要更新的软件）");
+        b.setItems(items, new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                if (!hub.isConnected()) {
+                    Toast.makeText(ctx, "请先确保电脑端 PocketHubInput 已开启并连上本机", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                notifyOtaBtn("检查中", 0xFF065F46);
+                if (which == 0) {
+                    Toast.makeText(ctx, "正在检查「极速远控·兼容版」更新...", Toast.LENGTH_SHORT).show();
+                    hub.requestOtaCheckTarget("retroclock", true);
+                } else if (which == 1) {
+                    Toast.makeText(ctx, "正在检查并拉取「极简AI」...", Toast.LENGTH_SHORT).show();
+                    hub.requestOtaCheckTarget("retroai", true);
+                } else {
+                    Toast.makeText(ctx, "正在检查并拉取「极速下载器」...", Toast.LENGTH_SHORT).show();
+                    hub.requestOtaCheckTarget("retroupdater", true);
+                }
+            }
+        });
+        b.setNegativeButton("关闭", null);
+        b.show();
     }
 
     private void vibrateMs(long ms) {

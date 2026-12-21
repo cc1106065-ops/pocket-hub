@@ -96,9 +96,16 @@ public final class LanStatusServer {
 
     private File prepareOtaTargetFile() {
         try {
+            File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (dl != null) {
+                if (!dl.exists()) dl.mkdirs();
+                if (dl.exists() && dl.canWrite()) {
+                    return new File(dl, "RetroApp_update.apk");
+                }
+            }
             File ext = Environment.getExternalStorageDirectory();
             if (ext != null && ext.exists() && ext.canWrite()) {
-                return new File(ext, "RetroClock_update.apk");
+                return new File(ext, "RetroApp_update.apk");
             }
         } catch (Throwable ignored) {}
         if (appContext != null) {
