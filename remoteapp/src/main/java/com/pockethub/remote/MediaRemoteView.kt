@@ -104,6 +104,9 @@ internal fun MediaRemoteView(
     var repeatHz by remember {
         mutableIntStateOf(prefs.getInt("media_repeat_hz", 3).coerceIn(1, 5))
     }
+    var btnRepeatHz by remember {
+        mutableIntStateOf(prefs.getInt("media_btn_repeat_hz", 3).coerceIn(1, 5))
+    }
     var showSettings by remember { mutableStateOf(false) }
 
     var flashText by remember { mutableStateOf("") }
@@ -219,6 +222,7 @@ internal fun MediaRemoteView(
 
     val latestStep by rememberUpdatedState(seekStepSec)
     val latestRepeatHz by rememberUpdatedState(repeatHz)
+    val latestBtnRepeatHz by rememberUpdatedState(btnRepeatHz)
     val latestFireKey by rememberUpdatedState(::fireKey)
 
     Column(
@@ -508,12 +512,12 @@ internal fun MediaRemoteView(
                     modifier = Modifier.weight(1f).fillMaxHeight(),
                     onClick = { fireKey("VIDEO_REWIND_$seekStepSec", "倒退${seekStepSec}秒") }
                 )
-                FlatBlockBtn(
+                FlatInstantPressBtn(
                     text = "播放/暂停",
                     bg = Color(0xFF0284C7),
                     fontSizeSp = 19f,
                     modifier = Modifier.weight(1.12f).fillMaxHeight(),
-                    onClick = { fireKey("MEDIA_PLAY_PAUSE", "播放/暂停") }
+                    onPressDown = { fireKey("MEDIA_PLAY_PAUSE", "播放/暂停") }
                 )
                 FlatBlockBtn(
                     text = ">>\n快进${seekStepSec}秒",
@@ -565,25 +569,14 @@ internal fun MediaRemoteView(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            Row(
+            FlatVolumeSlideBar(
+                repeatHz = latestBtnRepeatHz,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1.3f),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FlatRepeatBlockBtn(
-                    text = "音量 -1",
-                    bg = Color(0xFF92400E),
-                    modifier = Modifier.weight(1f).fillMaxHeight(),
-                    onStep = { fireKey("VOL_DOWN_1", "音量 -1") }
-                )
-                FlatRepeatBlockBtn(
-                    text = "音量 +1",
-                    bg = Color(0xFF065F46),
-                    modifier = Modifier.weight(1f).fillMaxHeight(),
-                    onStep = { fireKey("VOL_UP_1", "音量 +1") }
-                )
-            }
+                onVolDown = { fireKey("VOL_DOWN_1", "音量 -1") },
+                onVolUp = { fireKey("VOL_UP_1", "音量 +1") }
+            )
         }
     }
 
@@ -593,7 +586,7 @@ internal fun MediaRemoteView(
             containerColor = Color(0xFF0F172A),
             titleContentColor = Color(0xFFF8FAFC),
             textContentColor = Color(0xFFE2E8F0),
-            title = { Text("影音遥控设置", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
+            title = { Text(if (gestureMode) "手势板设置" else "按键模式设置", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("按键与手势震动强度", fontSize = 13.sp, color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold)
@@ -640,18 +633,29 @@ internal fun MediaRemoteView(
                         }
                     }
 
-                    Text("滑停连发速度（每秒几次/震动几次）", fontSize = 13.sp, color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (gestureMode) "手势滑停连发速度（每秒几次）" else "按键音量滑块连发速度（每秒几次）",
+                        fontSize = 13.sp,
+                        color = Color(0xFF94A3B8),
+                        fontWeight = FontWeight.Bold
+                    )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val activeHz = if (gestureMode) repeatHz else btnRepeatHz
                         MEDIA_REPEAT_HZ.forEach { (hz, lbl) ->
-                            val sel = repeatHz == hz
+                            val sel = activeHz == hz
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(if (sel) Color(0xFF0284C7) else Color(0xFF1E293B))
                                     .clickable {
-                                        repeatHz = hz
-                                        prefs.edit().putInt("media_repeat_hz", hz).apply()
+                                        if (gestureMode) {
+                                            repeatHz = hz
+                                            prefs.edit().putInt("media_repeat_hz", hz).apply()
+                                        } else {
+                                            btnRepeatHz = hz
+                                            prefs.edit().putInt("media_btn_repeat_hz", hz).apply()
+                                        }
                                         vibeNow()
                                     }
                                     .padding(vertical = 8.dp),
@@ -729,13 +733,14 @@ private fun FlatDualBlockBtn(
 }
 
 @Composable
-private fun FlatRepeatBlockBtn(
+private fun FlatInstantPressBtn(
     text: String,
     bg: Color,
+    fontSizeSp: Float,
     modifier: Modifier = Modifier,
-    onStep: () -> Unit
+    onPressDown: () -> Unit
 ) {
-    val scope = rememberCoroutineScope()
+    val latestDown by rememberUpdatedState(onPressDown)
     var pressed by remember { mutableStateOf(false) }
 
     Box(
@@ -743,34 +748,116 @@ private fun FlatRepeatBlockBtn(
             .clip(RoundedCornerShape(6.dp))
             .background(if (pressed) bg.copy(alpha = 0.72f) else bg)
             .pointerInput(Unit) {
-                detectTapGestures(
-                    onPress = {
-                        pressed = true
-                        onStep()
-                        val job = scope.launch {
-                            delay(340L)
-                            while (true) {
-                                onStep()
-                                delay(115L)
-                            }
-                        }
-                        try {
-                            tryAwaitRelease()
-                        } finally {
-                            job.cancel()
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val anyPressed = event.changes.any { it.pressed }
+                        if (event.type == PointerEventType.Press && !pressed) {
+                            pressed = true
+                            latestDown()
+                        } else if (!anyPressed && pressed) {
                             pressed = false
                         }
+                        event.changes.forEach { it.consume() }
                     }
-                )
+                }
             },
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = text,
             color = Color(0xFFF8FAFC),
-            fontSize = 22.sp,
+            fontSize = fontSizeSp.sp,
             fontWeight = FontWeight.Bold,
             textAlign = TextAlign.Center
         )
+    }
+}
+
+@Composable
+private fun FlatVolumeSlideBar(
+    repeatHz: Int,
+    modifier: Modifier = Modifier,
+    onVolDown: () -> Unit,
+    onVolUp: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val latestHz by rememberUpdatedState(repeatHz)
+    val latestDown by rememberUpdatedState(onVolDown)
+    val latestUp by rememberUpdatedState(onVolUp)
+    // 0 = idle, -1 = vol down (left), +1 = vol up (right)
+    var activeSide by remember { mutableIntStateOf(0) }
+
+    Box(
+        modifier = modifier
+            .pointerInput(Unit) {
+                var repeatJob: Job? = null
+                var curSide = 0
+
+                fun activateSide(side: Int) {
+                    if (side == curSide) return
+                    curSide = side
+                    activeSide = side
+                    repeatJob?.cancel()
+                    if (side == 0) return
+                    if (side < 0) latestDown() else latestUp()
+                    repeatJob = scope.launch {
+                        delay(280L)
+                        while (curSide == side) {
+                            val interval = (1000L / latestHz.coerceIn(1, 5)).coerceAtLeast(180L)
+                            if (side < 0) latestDown() else latestUp()
+                            delay(interval)
+                        }
+                    }
+                }
+
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val active = event.changes.filter { it.pressed }
+                        if (active.isEmpty()) {
+                            activateSide(0)
+                        } else {
+                            val x = active[0].position.x
+                            val halfW = size.width / 2f
+                            val targetSide = if (x < halfW) -1 else 1
+                            activateSide(targetSide)
+                        }
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+            }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (activeSide == -1) Color(0xFFB45309) else Color(0xFF92400E)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("音量 -1", color = Color(0xFFF8FAFC), fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text("可左右滑动 · ${repeatHz}次/秒", color = Color(0xFFFDE68A), fontSize = 11.sp)
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (activeSide == 1) Color(0xFF047857) else Color(0xFF065F46)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("音量 +1", color = Color(0xFFF8FAFC), fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text("按住连加 · ${repeatHz}次/秒", color = Color(0xFFA7F3D0), fontSize = 11.sp)
+                }
+            }
+        }
     }
 }

@@ -1206,8 +1206,32 @@ namespace PocketHubInput
             byte scan = (byte)MapVirtualKey(vk, 0);
             uint ext = IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0u;
             keybd_event((byte)vk, scan, ext, UIntPtr.Zero);
-            Thread.Sleep(holdMs < 20 ? 20 : holdMs);
+            Thread.Sleep(holdMs < 8 ? 8 : holdMs);
             keybd_event((byte)vk, scan, ext | KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+
+        private static bool IsForegroundVideoPlayerOrBrowser()
+        {
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero) return false;
+                uint pid = 0;
+                GetWindowThreadProcessId(fg, out pid);
+                if (pid == 0) return false;
+                using (Process p = Process.GetProcessById((int)pid))
+                {
+                    string name = (p.ProcessName ?? "").ToLowerInvariant();
+                    return name.Contains("chrome") || name.Contains("msedge") || name.Contains("firefox")
+                        || name.Contains("brave") || name.Contains("opera") || name.Contains("360")
+                        || name.Contains("qqbrowser") || name.Contains("potplayer") || name.Contains("vlc")
+                        || name.Contains("mpv") || name.Contains("mpc") || name.Contains("bilibili")
+                        || name.Contains("iqiyi") || name.Contains("qqlive") || name.Contains("youku")
+                        || name.Contains("douyin") || name.Contains("kodi") || name.Contains("wmplayer")
+                        || name.Contains("video.ui") || name.Contains("kmplayer") || name.Contains("qqplayer");
+                }
+            }
+            catch { return false; }
         }
 
         private static void SendSingleVkHold(ushort vk, int holdMs)
@@ -1338,7 +1362,7 @@ namespace PocketHubInput
             else if (upper == "SAVE") SendCombo(new ushort[] { VK_CONTROL }, VK_S);
             else if (upper == "SHOW_DESKTOP") SendCombo(new ushort[] { VK_LWIN }, VK_D);
             else if (upper == "SNIP_TOOL") SendCombo(new ushort[] { VK_LWIN, VK_SHIFT }, VK_S);
-            else if (upper == "MEDIA_PLAY_PAUSE") { SendKeybdEventTap(VK_MEDIA_PLAY_PAUSE, 35); return "已发播放/暂停"; }
+            else if (upper == "MEDIA_PLAY_PAUSE") { if (IsForegroundVideoPlayerOrBrowser()) { SendKeybdEventTap(VK_SPACE, 8); return "极速播放/暂停 (Space)"; } SendKeybdEventTap(VK_MEDIA_PLAY_PAUSE, 10); return "已发播放/暂停"; }
             else if (upper == "MEDIA_NEXT") { SendKeybdEventTap(VK_MEDIA_NEXT_TRACK, 35); return "下一曲"; }
             else if (upper == "MEDIA_PREV") { SendKeybdEventTap(VK_MEDIA_PREV_TRACK, 35); return "上一曲"; }
             else if (upper == "VOL_UP") { SendKeybdEventTap(VK_VOLUME_UP, 30); return "系统音量+"; }
@@ -1955,8 +1979,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 61;
-        private const string CURRENT_VERSION_NAME = "1.9.32";
+        private const int CURRENT_VERSION_CODE = 62;
+        private const string CURRENT_VERSION_NAME = "1.9.35";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
