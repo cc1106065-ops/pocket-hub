@@ -193,13 +193,26 @@ internal object AiTemplates {
 internal object AiStore {
     private const val FILE_NAME = "aichat_store_v1.json"
 
+    private fun readLocalOpenMindsKey(): String {
+        return runCatching {
+            val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val f = File(dl, "aichat_key.txt")
+            if (f.exists() && f.canRead()) f.readText().trim() else ""
+        }.getOrDefault("")
+    }
+
     fun load(context: Context): AiAppStateData {
         val file = File(context.filesDir, FILE_NAME)
         if (!file.exists()) {
+            val localKey = readLocalOpenMindsKey()
+            val om = AiTemplates.providerTemplates()[0].let {
+                if (localKey.isNotBlank()) it.copy(apiKey = localKey) else it
+            }
             val initProviders = listOf(
-                AiTemplates.providerTemplates()[0],
+                om,
                 AiTemplates.providerTemplates()[1],
-                AiTemplates.providerTemplates()[2]
+                AiTemplates.providerTemplates()[2],
+                AiTemplates.providerTemplates()[3]
             )
             val initAssistants = AiTemplates.defaultAssistants()
             val initSessions = listOf(
@@ -241,6 +254,15 @@ internal object AiStore {
             if (providers.isEmpty()) providers.addAll(AiTemplates.providerTemplates().take(4))
             if (providers.none { it.id == "tpl_openminds" || it.baseUrl.contains("openminds.one", ignoreCase = true) }) {
                 providers.add(0, AiTemplates.providerTemplates().first())
+            }
+            val localKey = readLocalOpenMindsKey()
+            if (localKey.isNotBlank()) {
+                for (idx in providers.indices) {
+                    val pr = providers[idx]
+                    if ((pr.id == "tpl_openminds" || pr.baseUrl.contains("openminds.one", ignoreCase = true)) && pr.apiKey.isBlank()) {
+                        providers[idx] = pr.copy(apiKey = localKey)
+                    }
+                }
             }
 
             val assistants = mutableListOf<AiAssistant>()

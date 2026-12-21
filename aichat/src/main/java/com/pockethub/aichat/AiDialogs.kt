@@ -15,7 +15,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -312,6 +317,7 @@ private fun ProviderEditSubDialog(
                     modifier = Modifier.fillMaxWidth(),
                     colors = darkFieldColors()
                 )
+                val dlgCtx = LocalContext.current
                 OutlinedTextField(
                     value = apiKey,
                     onValueChange = { apiKey = it },
@@ -329,6 +335,31 @@ private fun ProviderEditSubDialog(
                     modifier = Modifier.fillMaxWidth(),
                     colors = darkFieldColors()
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SmallChipButton("📋 一键粘贴 Key", AccentBlue) {
+                        val cm = dlgCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(dlgCtx)?.toString()?.trim().orEmpty()
+                        if (clip.isNotBlank()) {
+                            apiKey = clip
+                            Toast.makeText(dlgCtx, "已粘贴 API Key", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(dlgCtx, "剪贴板为空，请先复制 Key", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    SmallChipButton("📄 复制 Key", Color(0xFF334155)) {
+                        if (apiKey.isNotBlank()) {
+                            val cm = dlgCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("api_key", apiKey.trim()))
+                            Toast.makeText(dlgCtx, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    SmallChipButton("清空", Color(0xFF475569)) {
+                        apiKey = ""
+                    }
+                }
                 OutlinedTextField(
                     value = defaultModel,
                     onValueChange = { defaultModel = it },
