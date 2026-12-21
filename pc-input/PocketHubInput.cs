@@ -1759,8 +1759,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 57;
-        private const string CURRENT_VERSION_NAME = "1.9.30";
+        private const int CURRENT_VERSION_CODE = 58;
+        private const string CURRENT_VERSION_NAME = "1.9.31";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -3829,13 +3829,7 @@ namespace PocketHubInput
                                 Win32Input.SendMouseMoveRel((int)dxFast, (int)dyFast);
                                 if (autoFocusUnderCursor)
                                 {
-                                    int nowTick = Environment.TickCount;
-                                    lastTouchMoveTick = nowTick;
-                                    if (unchecked(nowTick - lastHoverActivateTick) > 140)
-                                    {
-                                        lastHoverActivateTick = nowTick;
-                                        Win32Input.ActivateWindowUnderCursor(selfHwnd);
-                                    }
+                                    lastTouchMoveTick = Environment.TickCount;
                                 }
                             }
                             continue;
@@ -4301,13 +4295,7 @@ namespace PocketHubInput
                             }
                             if (autoFocusUnderCursor)
                             {
-                                int nowTick = Environment.TickCount;
-                                lastTouchMoveTick = nowTick;
-                                if (unchecked(nowTick - lastHoverActivateTick) > 140)
-                                {
-                                    lastHoverActivateTick = nowTick;
-                                    Win32Input.ActivateWindowUnderCursor(selfHwnd);
-                                }
+                                lastTouchMoveTick = Environment.TickCount;
                             }
                         }
                     }

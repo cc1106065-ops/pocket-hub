@@ -29,18 +29,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var sensorManager: SensorManager? = null
     private var accelSensor: Sensor? = null
     private var lastShakeAtMs: Long = 0L
+    private var lastShakePeakMs: Long = 0L
+    private var shakePeakCount: Int = 0
     private var lastSensorCheckMs: Long = 0L
     private var onShakeTriggered: (() -> Unit)? = null
 
     @Volatile
-    private var shakeThresholdG: Float = 2.55f
+    private var shakeThresholdG: Float = 2.75f
 
     @Volatile
     private var isTabletModeActive: Boolean = false
 
     internal fun reloadShakeConfig() {
         val prefs = getSharedPreferences("remote_hub_prefs", Context.MODE_PRIVATE)
-        shakeThresholdG = prefs.getFloat("shake_switch_g", 2.55f).coerceIn(1.8f, 3.6f)
+        shakeThresholdG = prefs.getFloat("shake_switch_g", 2.75f).coerceIn(2.2f, 3.8f)
     }
 
     @Suppress("DEPRECATION")
@@ -99,17 +101,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 }
             }
 
-            // 摇一摇：平板模式下强制退出回主界面；普通模式下在「极速滑板 ↔ 向日葵控屏」间双向切换
+            // 实体摇晃双向切换：平板模式下退出回主界面；普通模式下在「全屏触摸板 ↔ 向日葵控屏」间双向切换
             onShakeTriggered = {
                 if (activeSystem == 2) {
                     vibrateMaxSwitch(false)
                     switchSystem(0)
                     Toast.makeText(this@MainActivity, "📳 已甩动退出：平板光标模式", Toast.LENGTH_SHORT).show()
                 } else if (prefs.getBoolean("shake_switch_enabled", true)) {
-                    val next = if (activeSystem == 0) 1 else 0
+                    val next = if (activeSystem == 3) 1 else 3
                     vibrateMaxSwitch(next == 1)
                     switchSystem(next)
-                    val tip = if (next == 1) "📳 已摇一摇切至：向日葵控屏" else "📳 已摇一摇切至：极速滑板"
+                    val tip = if (next == 1) "📳 已摇晃切至：向日葵控屏" else "📳 已摇晃切至：全屏触摸板"
                     Toast.makeText(this@MainActivity, tip, Toast.LENGTH_SHORT).show()
                 }
             }
@@ -148,6 +150,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             }
 
             when (activeSystem) {
+                3 -> {
+                    FullScreenPcTouchpadView(
+                        onExitToMain = { switchSystem(0) },
+                        onSwitchToSunflower = { switchSystem(1) }
+                    )
+                }
                 2 -> {
                     TabletCursorModeView(
                         onExit = { switchSystem(0) }
@@ -190,16 +198,27 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     override fun onSensorChanged(event: SensorEvent?) {
         if (event?.sensor?.type != Sensor.TYPE_ACCELEROMETER) return
         val now = System.currentTimeMillis()
-        if (now - lastSensorCheckMs < 90L) return
+        if (now - lastSensorCheckMs < 60L) return
         lastSensorCheckMs = now
         val gx = event.values[0] / SensorManager.GRAVITY_EARTH
         val gy = event.values[1] / SensorManager.GRAVITY_EARTH
         val gz = event.values[2] / SensorManager.GRAVITY_EARTH
         val gForce = sqrt((gx * gx + gy * gy + gz * gz).toDouble()).toFloat()
-        if (gForce > shakeThresholdG) {
-            if (now - lastShakeAtMs > 1200L) {
-                lastShakeAtMs = now
-                runOnUiThread { onShakeTriggered?.invoke() }
+        // 严格实体摇晃防误触：需在 600ms 内连续检测到 2 次间隔 >= 110ms 的大力甩动峰值，正常握持/点击绝不误触
+        val effThr = if (shakeThresholdG < 2.65f) 2.65f else shakeThresholdG
+        if (gForce >= effThr) {
+            if (now - lastShakeAtMs < 1600L) return
+            if (now - lastShakePeakMs > 600L) {
+                shakePeakCount = 1
+                lastShakePeakMs = now
+            } else if (now - lastShakePeakMs >= 110L) {
+                shakePeakCount += 1
+                lastShakePeakMs = now
+                if (shakePeakCount >= 2) {
+                    shakePeakCount = 0
+                    lastShakeAtMs = now
+                    runOnUiThread { onShakeTriggered?.invoke() }
+                }
             }
         }
     }
