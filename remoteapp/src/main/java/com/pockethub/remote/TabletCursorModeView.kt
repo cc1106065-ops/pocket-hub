@@ -2,7 +2,6 @@ package com.pockethub.remote
 
 import android.app.Activity
 import android.content.Context
-import android.os.Build
 import android.view.View
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -268,6 +267,7 @@ internal object TabletMouseClient {
     }
 }
 
+@Suppress("DEPRECATION")
 @Composable
 internal fun TabletCursorModeView(
     onExit: () -> Unit
@@ -308,7 +308,6 @@ internal fun TabletCursorModeView(
     }
 
     // 进入沉浸全屏防误触上下滑出系统栏 + 启动平板虚拟鼠标客户端
-    @Suppress("DEPRECATION")
     DisposableEffect(Unit) {
         TabletMouseClient.start(context)
         val decor = activity?.window?.decorView
@@ -521,7 +520,8 @@ internal fun TabletCursorModeView(
             modifier = Modifier.align(Alignment.Center),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            if (feedbackText != null) {
+            val fb = feedbackText
+            if (fb != null) {
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(12.dp))
@@ -530,7 +530,7 @@ internal fun TabletCursorModeView(
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     Text(
-                        text = feedbackText!!,
+                        text = fb,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
