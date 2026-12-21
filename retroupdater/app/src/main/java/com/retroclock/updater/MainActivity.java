@@ -852,17 +852,26 @@ public final class MainActivity extends Activity {
                 java.io.FileOutputStream fos = null;
                 java.io.InputStream inp = null;
                 boolean ok = false;
+                String errMsg = "";
                 final File outFile = getApkFile();
+                File actualOut = outFile;
                 try {
                     String baseUrl = buildPullBaseUrl(rawHost);
                     if (baseUrl.length() == 0) return;
                     conn = (HttpURLConnection) new URL(baseUrl + "/ota_apk?target=" + curTargetKey()).openConnection();
-                    conn.setConnectTimeout(6000);
-                    conn.setReadTimeout(20000);
-                    if (conn.getResponseCode() == 200) {
+                    conn.setConnectTimeout(8000);
+                    conn.setReadTimeout(45000);
+                    conn.setRequestProperty("Connection", "close");
+                    int rc = conn.getResponseCode();
+                    if (rc == 200) {
                         int total = conn.getContentLength();
                         inp = conn.getInputStream();
-                        fos = new java.io.FileOutputStream(outFile);
+                        try {
+                            fos = new java.io.FileOutputStream(outFile);
+                        } catch (Throwable sdErr) {
+                            actualOut = new File(getFilesDir(), outFile.getName());
+                            fos = openFileOutput(actualOut.getName(), MODE_WORLD_READABLE);
+                        }
                         byte[] buf = new byte[16384];
                         int done = 0;
                         long winStart = System.currentTimeMillis();
@@ -888,9 +897,13 @@ public final class MainActivity extends Activity {
                             }
                         }
                         fos.flush();
-                        ok = (outFile.exists() && outFile.length() > 8000L);
+                        ok = (actualOut.exists() && actualOut.length() > 8000L);
+                        if (!ok) errMsg = "文件过小(" + actualOut.length() + "B)";
+                    } else {
+                        errMsg = "HTTP " + rc;
                     }
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    errMsg = t.getClass().getSimpleName() + ": " + (t.getMessage() != null ? t.getMessage() : "");
                 } finally {
                     try { if (inp != null) inp.close(); } catch (Throwable ignored) {}
                     try { if (fos != null) fos.close(); } catch (Throwable ignored) {}
@@ -898,6 +911,8 @@ public final class MainActivity extends Activity {
                 }
                 downloading.set(false);
                 final boolean finalOk = ok;
+                final File finalApk = actualOut;
+                final String finalErr = errMsg;
                 ui.post(new Runnable() {
                     @Override public void run() {
                         refreshUiState();
@@ -905,9 +920,9 @@ public final class MainActivity extends Activity {
                             tvSpeedBig.setText("100% 完成");
                             tvStatus.setText("状态：下载完成，正在调起安装...");
                             progressBar.setProgress(1000);
-                            installApk(outFile);
+                            installApk(finalApk);
                         } else {
-                            tvStatus.setText("状态：拉取失败，请确认电脑端 PocketHubInput 已升级到最新并开启");
+                            tvStatus.setText("状态：拉取失败（" + finalErr + "）");
                         }
                     }
                 });
