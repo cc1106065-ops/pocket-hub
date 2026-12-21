@@ -53,7 +53,8 @@ import kotlin.math.sqrt
 @Composable
 internal fun FullScreenPcTouchpadView(
     onExitToMain: () -> Unit,
-    onSwitchToSunflower: () -> Unit
+    onSwitchToSunflower: () -> Unit,
+    onSwitchToMedia: () -> Unit = {}
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -360,6 +361,17 @@ internal fun FullScreenPcTouchpadView(
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
                 Text("向日葵", color = Color(0xFFF8FAFC), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xCC1E293B))
+                    .border(1.dp, Color(0xFF34D399), RoundedCornerShape(8.dp))
+                    .clickable { onSwitchToMedia() }
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Text("影音", color = Color(0xFFF8FAFC), fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
             Spacer(modifier = Modifier.width(8.dp))
             Box(

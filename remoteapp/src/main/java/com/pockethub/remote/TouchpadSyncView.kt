@@ -262,6 +262,7 @@ internal fun TouchpadSyncView(
     lanIp: String,
     onSwitchToSunflower: () -> Unit,
     onSwitchToTabletMode: () -> Unit = {},
+    onSwitchToMedia: () -> Unit = {},
     onCheckUpdate: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1084,6 +1085,10 @@ internal fun TouchpadSyncView(
                         QuickMenuBtn("🖥 切换控屏 (或摇一摇)", Color(0xFF34D399)) {
                             showQuickMenu = false
                             onSwitchToSunflower()
+                        }
+                        QuickMenuBtn("🎬 电脑影音遥控 (快进/音量±1)", Color(0xFF38BDF8)) {
+                            showQuickMenu = false
+                            onSwitchToMedia()
                         }
                         QuickMenuBtn("📱 平板模式 (控小米平板)", Color(0xFFFB7185)) {
                             showQuickMenu = false

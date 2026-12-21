@@ -150,10 +150,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             }
 
             when (activeSystem) {
+                4 -> {
+                    MediaRemoteView(
+                        onBack = { switchSystem(0) }
+                    )
+                }
                 3 -> {
                     FullScreenPcTouchpadView(
                         onExitToMain = { switchSystem(0) },
-                        onSwitchToSunflower = { switchSystem(1) }
+                        onSwitchToSunflower = { switchSystem(1) },
+                        onSwitchToMedia = { switchSystem(4) }
                     )
                 }
                 2 -> {
@@ -175,6 +181,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         lanIp = lanIp,
                         onSwitchToSunflower = { switchSystem(1) },
                         onSwitchToTabletMode = { switchSystem(2) },
+                        onSwitchToMedia = { switchSystem(4) },
                         onCheckUpdate = { checkUpdateNow() }
                     )
                 }

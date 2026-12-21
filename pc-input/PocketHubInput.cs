@@ -59,6 +59,9 @@ namespace PocketHubInput
         private const ushort VK_F6 = 0x75;
         private const ushort VK_H = 0x48;
         private const ushort VK_SPACE = 0x20;
+        private const ushort VK_LEFT = 0x25;
+        private const ushort VK_RIGHT = 0x27;
+        private const ushort VK_F = 0x46;
         private const ushort VK_LSHIFT = 0xA0;
         private const ushort VK_LCONTROL = 0xA2;
         private const ushort VK_RCONTROL = 0xA3;
@@ -1167,6 +1170,74 @@ namespace PocketHubInput
             }
         }
 
+        [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioDevEnum
+        {
+            int S0();
+            int GetDefault(int flow, int role, out IAudioDev dev);
+        }
+
+        [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioDev
+        {
+            int OpenEndpoint(ref Guid iid, int clsCtx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object obj);
+        }
+
+        [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IAudioVolCtrl
+        {
+            int S0(); int S1(); int S2(); int S3();
+            int SetScalar(float level, ref Guid ctx);
+            int S5();
+            int GetScalar(out float level);
+            int S7(); int S8(); int S9(); int S10();
+            int SetMuted([MarshalAs(UnmanagedType.Bool)] bool muted, ref Guid ctx);
+        }
+
+        public static void StepMasterVolumeByOne(int delta)
+        {
+            object rawEnum = null;
+            IAudioDev dev = null;
+            object rawVol = null;
+            try
+            {
+                Type t = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
+                rawEnum = Activator.CreateInstance(t);
+                IAudioDevEnum en = rawEnum as IAudioDevEnum;
+                if (en != null && en.GetDefault(0, 1, out dev) == 0 && dev != null)
+                {
+                    Guid volIid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
+                    if (dev.OpenEndpoint(ref volIid, 23, IntPtr.Zero, out rawVol) == 0 && rawVol != null)
+                    {
+                        IAudioVolCtrl vc = rawVol as IAudioVolCtrl;
+                        if (vc != null)
+                        {
+                            float cur = 0f;
+                            if (vc.GetScalar(out cur) == 0)
+                            {
+                                int pct = (int)Math.Round(cur * 100.0f);
+                                int nextPct = pct + delta;
+                                if (nextPct < 0) nextPct = 0;
+                                if (nextPct > 100) nextPct = 100;
+                                Guid ctx = Guid.Empty;
+                                if (delta > 0) vc.SetMuted(false, ref ctx);
+                                vc.SetScalar(nextPct / 100.0f, ref ctx);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                try { if (rawVol != null) Marshal.ReleaseComObject(rawVol); } catch { }
+                try { if (dev != null) Marshal.ReleaseComObject(dev); } catch { }
+                try { if (rawEnum != null) Marshal.ReleaseComObject(rawEnum); } catch { }
+            }
+            SendSingleVk(delta > 0 ? VK_VOLUME_UP : VK_VOLUME_DOWN);
+        }
+
         public static void SendSpecialKey(string code)
         {
             if (string.IsNullOrEmpty(code)) return;
@@ -1200,6 +1271,14 @@ namespace PocketHubInput
             else if (upper == "VOL_UP") SendSingleVk(VK_VOLUME_UP);
             else if (upper == "VOL_DOWN") SendSingleVk(VK_VOLUME_DOWN);
             else if (upper == "VOL_MUTE") SendSingleVk(VK_VOLUME_MUTE);
+            else if (upper == "VOL_UP_1") StepMasterVolumeByOne(1);
+            else if (upper == "VOL_DOWN_1") StepMasterVolumeByOne(-1);
+            else if (upper == "SPACE") SendSingleVk(VK_SPACE);
+            else if (upper == "KEY_F") SendSingleVk(VK_F);
+            else if (upper == "VIDEO_REWIND_10") { SendSingleVk(VK_LEFT); Thread.Sleep(35); SendSingleVk(VK_LEFT); }
+            else if (upper == "VIDEO_FORWARD_10") { SendSingleVk(VK_RIGHT); Thread.Sleep(35); SendSingleVk(VK_RIGHT); }
+            else if (upper == "VIDEO_REWIND_5") SendSingleVk(VK_LEFT);
+            else if (upper == "VIDEO_FORWARD_5") SendSingleVk(VK_RIGHT);
             else if (upper == "BOSS_KEY") { SendSingleVk(VK_VOLUME_MUTE); SendCombo(new ushort[] { VK_LWIN }, VK_D); }
         }
 
@@ -1759,8 +1838,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 58;
-        private const string CURRENT_VERSION_NAME = "1.9.31";
+        private const int CURRENT_VERSION_CODE = 59;
+        private const string CURRENT_VERSION_NAME = "1.9.32";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
