@@ -454,7 +454,7 @@ public final class MainActivity extends Activity {
                     if (s == null || s.isClosed()) return;
                     int verCode = push ? 1 : getLocalTargetCode();
                     String msg = "{\"type\":\"legacy_ota_check\",\"verCode\":" + verCode
-                            + ",\"httpPort\":" + HTTP_PORT + ",\"push\":" + push + "}\n";
+                            + ",\"httpPort\":" + HTTP_PORT + ",\"push\":" + push + ",\"target\":\"retroclock\"}\n";
                     OutputStream out = s.getOutputStream();
                     out.write(msg.getBytes("UTF-8"));
                     out.flush();

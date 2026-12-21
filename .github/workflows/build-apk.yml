@@ -90,9 +90,12 @@ jobs:
 
           cat > retro_version.json << EOF
           {
-            "versionCode": ${VER_CODE},
-            "versionName": "${VER_NAME}",
-            "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RetroClock-Android2.3.apk"
+            "versionCode": 45,
+            "versionName": "极速下载器(小破机版)",
+            "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RetroUpdater-Android2.3.apk",
+            "retroClockVersionCode": ${VER_CODE},
+            "retroClockVersionName": "${VER_NAME}",
+            "retroClockApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RetroClock-Android2.3.apk"
           }
           EOF
           ls -lh RetroClock-Android2.3.apk retro_version.json

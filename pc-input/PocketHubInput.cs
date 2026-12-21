@@ -2012,8 +2012,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 64;
-        private const string CURRENT_VERSION_NAME = "1.9.37";
+        private const int CURRENT_VERSION_CODE = 65;
+        private const string CURRENT_VERSION_NAME = "1.9.38";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -4130,7 +4130,7 @@ namespace PocketHubInput
                         {
                             int phoneVer = obj.ContainsKey("verCode") ? Convert.ToInt32(obj["verCode"]) : 0;
                             int httpPort = obj.ContainsKey("httpPort") ? Convert.ToInt32(obj["httpPort"]) : 8765;
-                            CheckAndPushLegacyPhoneUpdateAsync(session, httpPort, phoneVer, true, false);
+                            CheckAndPushLegacyPhoneUpdateAsync(session, httpPort, phoneVer, true, false, "");
                         }
                     }
                     else if (type == "legacy_ota_check")
@@ -4138,7 +4138,8 @@ namespace PocketHubInput
                         int phoneVer = obj.ContainsKey("verCode") ? Convert.ToInt32(obj["verCode"]) : 0;
                         int httpPort = obj.ContainsKey("httpPort") ? Convert.ToInt32(obj["httpPort"]) : 8765;
                         bool doPush = !obj.ContainsKey("push") || Convert.ToBoolean(obj["push"]);
-                        CheckAndPushLegacyPhoneUpdateAsync(session, httpPort, phoneVer, doPush, true);
+                        string target = obj.ContainsKey("target") ? Convert.ToString(obj["target"]) : "";
+                        CheckAndPushLegacyPhoneUpdateAsync(session, httpPort, phoneVer, doPush, true, target);
                     }
                     else if (type == "ping")
                     {
@@ -5829,7 +5830,7 @@ namespace PocketHubInput
         private readonly HashSet<string> legacyOtaCheckedKeys = new HashSet<string>();
 
         // 电脑端作为代理：帮 Android 2.3.5 老手机代查/代下 GitHub 最新包，回报版本状态并走局域网 HTTP 推送安装
-        private void CheckAndPushLegacyPhoneUpdateAsync(PhoneSession session, int httpPort, int phoneVerCode, bool autoPush, bool manualForce)
+        private void CheckAndPushLegacyPhoneUpdateAsync(PhoneSession session, int httpPort, int phoneVerCode, bool autoPush, bool manualForce, string target)
         {
             if (session == null || string.IsNullOrEmpty(session.Ip) || phoneVerCode <= 0) return;
             string phoneIp = session.Ip;
@@ -5865,6 +5866,12 @@ namespace PocketHubInput
                     int remoteCode = Convert.ToInt32(obj["versionCode"]);
                     string remoteName = obj.ContainsKey("versionName") ? Convert.ToString(obj["versionName"]) : ("v" + remoteCode);
                     string apkUrl = obj.ContainsKey("apkUrl") ? Convert.ToString(obj["apkUrl"]) : "";
+                    if (string.Equals(target, "retroclock", StringComparison.OrdinalIgnoreCase) && obj.ContainsKey("retroClockApkUrl"))
+                    {
+                        if (obj.ContainsKey("retroClockVersionCode")) remoteCode = Convert.ToInt32(obj["retroClockVersionCode"]);
+                        if (obj.ContainsKey("retroClockVersionName")) remoteName = Convert.ToString(obj["retroClockVersionName"]);
+                        apkUrl = Convert.ToString(obj["retroClockApkUrl"]);
+                    }
                     bool hasUpd = (remoteCode > phoneVerCode && !string.IsNullOrEmpty(apkUrl));
 
                     Dictionary<string, object> st = new Dictionary<string, object>();
