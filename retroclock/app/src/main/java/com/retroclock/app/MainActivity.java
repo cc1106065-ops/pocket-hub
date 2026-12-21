@@ -307,11 +307,10 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
                         Toast.makeText(MainActivity.this, "已甩动切至：主远控", Toast.LENGTH_SHORT).show();
                     } else if (activeTab == TAB_TOUCHPAD) {
                         switchTab(TAB_MEDIA);
-                        int sec = (mediaView != null) ? mediaView.getShakeReturnSec() : 10;
-                        Toast.makeText(MainActivity.this, "已甩动切至：影音（" + sec + "秒内再摇进触摸板）", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this, "影音遥控（2秒内连摇进全屏触摸板）", Toast.LENGTH_SHORT).show();
                     } else {
                         long elapsed = SystemClock.uptimeMillis() - mediaEnteredAtMs;
-                        long limitMs = ((mediaView != null) ? mediaView.getShakeReturnSec() : 10) * 1000L;
+                        long limitMs = 2000L;
                         if (elapsed <= limitMs) {
                             setFullTouchpadActive(true);
                         } else {

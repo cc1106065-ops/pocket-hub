@@ -129,6 +129,8 @@ public final class RemoteControlView extends LinearLayout {
     private String tpDoubleCode = "MOUSE_DBLCLICK";
     private String tpLongCode = "MOUSE_RIGHT";
     private long lastShakeTouchpadMs = 0L;
+    private boolean awaitingShakeRelease = false;
+    private long shakeQuietSinceMs = 0L;
     private long lastShakePeakMs = 0L;
     private int shakePeakCount = 0;
 
@@ -566,7 +568,7 @@ public final class RemoteControlView extends LinearLayout {
         if (!needAccel && !needProx && !needLight) return;
         try {
             if (needAccel && accelSensor != null) {
-                sensorManager.registerListener(sensorListener, accelSensor, SensorManager.SENSOR_DELAY_NORMAL);
+                sensorManager.registerListener(sensorListener, accelSensor, SensorManager.SENSOR_DELAY_GAME);
             }
             if (needProx && proxSensor != null) {
                 sensorManager.registerListener(sensorListener, proxSensor, SensorManager.SENSOR_DELAY_NORMAL);
@@ -864,35 +866,38 @@ public final class RemoteControlView extends LinearLayout {
                         float magSq = ax * ax + ay * ay + az * az;
                         if (forceShakeForTabletMode || shakeTouchpadEnabled) {
                             double gThr = SHAKE_TP_G[shakeTouchpadLevel];
-                            boolean needTwoPeaks = (shakeTouchpadLevel >= 3);
                             float thrMs2 = (float) (gThr * 9.81d);
-                            if (magSq >= (thrMs2 * thrMs2) && (now - lastShakeTouchpadMs) > 1300L) {
-                                boolean fire = false;
-                                if (!needTwoPeaks) {
-                                    fire = true;
-                                } else if (now - lastShakePeakMs > 600L) {
-                                    shakePeakCount = 1;
-                                    lastShakePeakMs = now;
-                                } else if (now - lastShakePeakMs >= 95L) {
-                                    shakePeakCount++;
-                                    lastShakePeakMs = now;
-                                    if (shakePeakCount >= 2) fire = true;
+                            float quietMs2 = (float) (1.45d * 9.81d);
+                            if (awaitingShakeRelease) {
+                                if (magSq < (quietMs2 * quietMs2)) {
+                                    if (shakeQuietSinceMs == 0L) {
+                                        shakeQuietSinceMs = now;
+                                    } else if (now - shakeQuietSinceMs >= 90L) {
+                                        awaitingShakeRelease = false;
+                                        shakeQuietSinceMs = 0L;
+                                    }
+                                } else if (now - lastShakeTouchpadMs >= 650L) {
+                                    awaitingShakeRelease = false;
+                                    shakeQuietSinceMs = 0L;
+                                } else {
+                                    shakeQuietSinceMs = 0L;
                                 }
-                                if (fire) {
-                                    shakePeakCount = 0;
-                                    lastShakeTouchpadMs = now;
-                                    post(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            try {
-                                                vibrateMs(48L);
-                                                if (sensorBrightnessCb != null) {
-                                                    sensorBrightnessCb.onToggleFullTouchpad(false, false);
-                                                }
-                                            } catch (Throwable ignored) {}
-                                        }
-                                    });
-                                }
+                            }
+                            if (!awaitingShakeRelease && magSq >= (thrMs2 * thrMs2) && (now - lastShakeTouchpadMs) >= 340L) {
+                                lastShakeTouchpadMs = now;
+                                awaitingShakeRelease = true;
+                                shakeQuietSinceMs = 0L;
+                                post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            vibrateMs(48L);
+                                            if (sensorBrightnessCb != null) {
+                                                sensorBrightnessCb.onToggleFullTouchpad(false, false);
+                                            }
+                                        } catch (Throwable ignored) {}
+                                    }
+                                });
                             }
                         } else if (magSq >= (23.05f * 23.05f) && (now - lastShakeTriggerMs) > 1200) {
                             lastShakeTriggerMs = now;

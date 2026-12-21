@@ -48,7 +48,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class MainActivity extends Activity {
 
-    private static final String TARGET_PKG = "com.retroclock.app";
+    private static final String PKG_REMOTE = "com.retroclock.app";
+    private static final String PKG_AI = "com.pockethub.retroai";
+    private int selectedTab = 0; // 0 = 极速远控, 1 = 极简AI
+    private Button btnTabRemote;
+    private Button btnTabAi;
+
+    private String curTargetPkg() { return selectedTab == 1 ? PKG_AI : PKG_REMOTE; }
+    private String curTargetKey() { return selectedTab == 1 ? "retroai" : "retroclock"; }
+    private String curTargetLabel() { return selectedTab == 1 ? "极简AI" : "极速远控"; }
     private static final int TCP_PORT = 8099;
     private static final int HTTP_PORT = 8088;
     private static final int UDP_DISCOVERY_PORT = 18921;
@@ -145,13 +153,34 @@ public final class MainActivity extends Activity {
         tvPcStatus.setPadding(0, dp(4), 0, dp(10));
         root.addView(tvPcStatus);
 
-        // Card 1: Version info
+        // Card 1: Target selector + Version info
         LinearLayout c1 = makeCard();
         TextView s1 = new TextView(this);
-        s1.setText("1. 小破机版「极速远控」版本状态");
+        s1.setText("1. 选择要下载/更新的小破机软件");
         s1.setTextColor(colTextSub());
         s1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         c1.addView(s1);
+
+        LinearLayout tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(36));
+        trLp.topMargin = dp(6);
+
+        btnTabRemote = makeBtn("极速远控", 0xFF0284C7, 0xFFFFFFFF);
+        btnTabRemote.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { switchTargetTab(0); }
+        });
+        tabRow.addView(btnTabRemote, new LinearLayout.LayoutParams(0, dp(36), 1f));
+
+        btnTabAi = makeBtn("极简AI", 0xFF334155, 0xFFCBD5E1);
+        btnTabAi.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { switchTargetTab(1); }
+        });
+        LinearLayout.LayoutParams aiTabLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        aiTabLp.leftMargin = dp(8);
+        tabRow.addView(btnTabAi, aiTabLp);
+        c1.addView(tabRow, trLp);
 
         tvVersionInfo = new TextView(this);
         tvVersionInfo.setTextColor(colTextMain());
@@ -200,7 +229,7 @@ public final class MainActivity extends Activity {
         tvStatus.setGravity(Gravity.CENTER_HORIZONTAL);
         c2.addView(tvStatus);
 
-        btnDownload = makeBtn("下载 极速远控 最新版本", 0xFF0284C7, 0xFFFFFFFF);
+        btnDownload = makeBtn("下载 " + curTargetLabel() + " 最新版本", 0xFF0284C7, 0xFFFFFFFF);
         btnDownload.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -232,7 +261,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 File f = getApkFile();
-                if (!f.exists() || f.length() < 30_000L) {
+                if (!f.exists() || f.length() < 8_000L) {
                     Toast.makeText(MainActivity.this, "本地还没有下好的安装包", Toast.LENGTH_SHORT).show();
                     return;
                 }
@@ -288,14 +317,14 @@ public final class MainActivity extends Activity {
     private File getApkFile() {
         File ext = Environment.getExternalStorageDirectory();
         if (ext != null && ext.canWrite()) {
-            return new File(ext, "RetroClock_update.apk");
+            return new File(ext, selectedTab == 1 ? "RetroAi_update.apk" : "RetroClock_update.apk");
         }
-        return new File("/sdcard/RetroClock_update.apk");
+        return new File(selectedTab == 1 ? "/sdcard/RetroAi_update.apk" : "/sdcard/RetroClock_update.apk");
     }
 
     private int getLocalTargetCode() {
         try {
-            PackageInfo pi = getPackageManager().getPackageInfo(TARGET_PKG, 0);
+            PackageInfo pi = getPackageManager().getPackageInfo(curTargetPkg(), 0);
             return pi.versionCode;
         } catch (Throwable ignored) {
             return 0;
@@ -304,20 +333,36 @@ public final class MainActivity extends Activity {
 
     private String getLocalTargetVer() {
         try {
-            PackageInfo pi = getPackageManager().getPackageInfo(TARGET_PKG, 0);
+            PackageInfo pi = getPackageManager().getPackageInfo(curTargetPkg(), 0);
             return "v" + pi.versionName + " (code " + pi.versionCode + ")";
         } catch (Throwable ignored) {
             return "未安装";
         }
     }
 
+    private void switchTargetTab(int tab) {
+        if (downloading.get()) return;
+        selectedTab = tab;
+        cloudVerCode = 0;
+        cloudVerName = pcConnected ? "正在检测云端版本..." : "等待电脑连线...";
+        progressBar.setProgress(0);
+        tvSpeedBig.setText("0.0 KB/s");
+        tvSizeAndPct.setText("等待开始 · 0.00 / -- MB (0%)");
+        refreshUiState();
+        if (pcConnected) sendOtaCheck(false);
+    }
+
     private void refreshUiState() {
+        if (btnTabRemote != null && btnTabAi != null) {
+            styleBtn(btnTabRemote, selectedTab == 0 ? 0xFF0284C7 : (isDarkMode ? 0xFF1E293B : 0xFFE2E8F0), selectedTab == 0 ? 0xFFFFFFFF : colTextMain());
+            styleBtn(btnTabAi, selectedTab == 1 ? 0xFF0D9488 : (isDarkMode ? 0xFF1E293B : 0xFFE2E8F0), selectedTab == 1 ? 0xFFFFFFFF : colTextMain());
+        }
         String ip = getWifiIp();
         tvPcStatus.setText((pcConnected ? "● 已连接电脑中转" : "○ 等待电脑自动连线") + " · 本机IP: " + ip);
 
         int localCode = getLocalTargetCode();
         File ready = getApkFile();
-        String cacheHint = (ready.exists() && ready.length() > 30_000L)
+        String cacheHint = (ready.exists() && ready.length() > 8_000L)
                 ? String.format(Locale.US, "\n本地已有完整包：%.2f MB（可直接点「安装已下载包」）", ready.length() / (1024.0 * 1024.0))
                 : "";
         tvVersionInfo.setText("当前本机：" + getLocalTargetVer()
@@ -328,11 +373,11 @@ public final class MainActivity extends Activity {
             boolean isLatest = (cloudVerCode > 0 && localCode >= cloudVerCode);
             if (isLatest) {
                 btnDownload.setEnabled(false);
-                btnDownload.setText("极速远控 已是最新版本");
+                btnDownload.setText(curTargetLabel() + " 已是最新版本");
                 styleBtn(btnDownload, isDarkMode ? 0xFF1E293B : 0xFFCBD5E1, 0xFF64748B);
             } else {
                 btnDownload.setEnabled(true);
-                btnDownload.setText(localCode > 0 ? "下载 极速远控 最新版本" : "开始下载 极速远控");
+                btnDownload.setText(localCode > 0 ? "下载 " + curTargetLabel() + " 最新版本" : "开始下载 " + curTargetLabel());
                 styleBtn(btnDownload, 0xFF0284C7, 0xFFFFFFFF);
             }
         } else {
@@ -493,7 +538,7 @@ public final class MainActivity extends Activity {
                     if (s == null || s.isClosed()) return;
                     int verCode = push ? 1 : getLocalTargetCode();
                     String msg = "{\"type\":\"legacy_ota_check\",\"verCode\":" + verCode
-                            + ",\"httpPort\":" + HTTP_PORT + ",\"push\":" + push + ",\"target\":\"retroclock\"}\n";
+                            + ",\"httpPort\":" + HTTP_PORT + ",\"push\":" + push + ",\"target\":\"" + curTargetKey() + "\"}\n";
                     OutputStream out = s.getOutputStream();
                     out.write(msg.getBytes("UTF-8"));
                     out.flush();

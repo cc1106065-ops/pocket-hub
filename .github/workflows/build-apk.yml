@@ -88,14 +88,19 @@ jobs:
             --out RetroClock-Android2.3.apk \
             retroclock/build/apk/aligned.apk
 
+          AI_R_CODE=$(grep -oE 'android:versionCode="[0-9]+"' retroai/app/src/main/AndroidManifest.xml | grep -oE '[0-9]+' | head -n 1 || echo 1)
+          AI_R_NAME=$(grep -oE 'android:versionName="[^"]+"' retroai/app/src/main/AndroidManifest.xml | sed -E 's/.*"([^"]+)".*/\1/' | head -n 1 || echo 1.0.0)
           cat > retro_version.json << EOF
           {
-            "versionCode": 45,
-            "versionName": "极速下载器(小破机版)",
+            "versionCode": 50,
+            "versionName": "极速下载器(支持极简AI)",
             "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RetroUpdater-Android2.3.apk",
             "retroClockVersionCode": ${VER_CODE},
             "retroClockVersionName": "${VER_NAME}",
-            "retroClockApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RetroClock-Android2.3.apk"
+            "retroClockApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RetroClock-Android2.3.apk",
+            "retroAiVersionCode": ${AI_R_CODE},
+            "retroAiVersionName": "${AI_R_NAME}",
+            "retroAiApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RetroAi-Android2.3.apk"
           }
           EOF
           ls -lh RetroClock-Android2.3.apk retro_version.json
