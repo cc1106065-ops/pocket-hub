@@ -78,7 +78,7 @@ jobs:
             "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/PocketHub.apk",
             "remoteVersionCode": ${REM_CODE},
             "remoteVersionName": "${REM_NAME}",
-            "remoteApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/RemoteControl.apk",
+            "remoteApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/UpdaterManager.apk",
             "camVersionCode": ${CAM_CODE},
             "camVersionName": "${CAM_NAME}",
             "camApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/MonitorApp.apk",

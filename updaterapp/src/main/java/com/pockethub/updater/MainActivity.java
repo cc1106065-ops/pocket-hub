@@ -393,7 +393,7 @@ public final class MainActivity extends Activity {
                             JSONObject obj = new JSONObject(sb.toString());
                             apps[0].latestCode = obj.optInt("remoteVersionCode", 0);
                             apps[0].latestVer = "v" + obj.optString("remoteVersionName", "?");
-                            apps[0].rawUrl = obj.optString("remoteApkUrl", apps[0].rawUrl);
+                            // Always keep RemoteControl.apk direct URL so bootstrap bridge never loops back to UpdaterManager.apk
 
                             apps[1].latestCode = obj.optInt("versionCode", 0);
                             apps[1].latestVer = "v" + obj.optString("versionName", "?");
