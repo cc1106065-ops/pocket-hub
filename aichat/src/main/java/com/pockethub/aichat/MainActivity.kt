@@ -537,21 +537,69 @@ internal fun AiChatRootScreen() {
                     Spacer(Modifier.height(8.dp))
                     HorizontalDivider(color = BorderDark)
                     Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        SmallChipButton("🔑 API服务商", Color(0xFF1E3A5F)) {
-                            scope.launch { drawerState.close() }
-                            showProvidersDialog = true
+                    val curEff = if (appData.settings.thinkingEnabled) appData.settings.reasoningEffort else "none"
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            SmallChipButton(
+                                if (curEff == "none") "🧠 思考:关" else "🧠 ${reasoningEffortLabel(curEff)}",
+                                if (curEff != "none") Color(0xFF7C3AED) else Color(0xFF1E293B)
+                            ) {
+                                val keys = REASONING_EFFORT_OPTIONS.map { it.first }
+                                val idx = keys.indexOf(curEff)
+                                val nextKey = keys[(idx + 1) % keys.size]
+                                persist(
+                                    appData.copy(
+                                        settings = appData.settings.copy(
+                                            thinkingEnabled = nextKey != "none",
+                                            reasoningEffort = nextKey
+                                        )
+                                    )
+                                )
+                            }
+                            SmallChipButton(
+                                if (compareEnabled && compareTargets.size >= 2) "⚖ 多答(${compareTargets.size})" else "⚖ 一问多答",
+                                if (compareEnabled && compareTargets.size >= 2) AccentTeal else Color(0xFF1E293B)
+                            ) {
+                                scope.launch { drawerState.close() }
+                                showModelDialog = true
+                            }
+                            SmallChipButton("🤖 助手", Color(0xFF1E293B)) {
+                                scope.launch { drawerState.close() }
+                                showAssistantDialog = true
+                            }
+                            SmallChipButton("🖼 图片", Color(0xFF1E293B)) {
+                                scope.launch { drawerState.close() }
+                                imagePicker.launch("image/*")
+                            }
+                            SmallChipButton("📎 文件", Color(0xFF1E293B)) {
+                                scope.launch { drawerState.close() }
+                                filePicker.launch("*/*")
+                            }
                         }
-                        SmallChipButton("🤖 助手市场", Color(0xFF1E293B)) {
-                            scope.launch { drawerState.close() }
-                            showAssistantDialog = true
-                        }
-                        SmallChipButton("⚙ 参数", Color(0xFF1E293B)) {
-                            scope.launch { drawerState.close() }
-                            showParamsDialog = true
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            SmallChipButton("＋ 新对话", AccentBlue) {
+                                scope.launch { drawerState.close() }
+                                createNewSession()
+                            }
+                            SmallChipButton("🔑 服务商", if (activeProvider.apiKey.isBlank()) AccentAmber else Color(0xFF1E3A5F)) {
+                                scope.launch { drawerState.close() }
+                                showProvidersDialog = true
+                            }
+                            SmallChipButton(if (appData.settings.darkMode) "☀ 白天" else "🌙 夜间", ChipIdleBg) {
+                                val nextDark = !appData.settings.darkMode
+                                aiIsDarkTheme = nextDark
+                                persist(appData.copy(settings = appData.settings.copy(darkMode = nextDark)))
+                            }
+                            SmallChipButton("⚙ 设置", Color(0xFF1E293B)) {
+                                scope.launch { drawerState.close() }
+                                showParamsDialog = true
+                            }
                         }
                     }
                 }
@@ -567,76 +615,47 @@ internal fun AiChatRootScreen() {
                         .background(SurfaceDark)
                         .border(0.5.dp, BorderDark)
                         .statusBarsPadding()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(8.dp))
                             .background(CardDark)
                             .clickable { scope.launch { drawerState.open() } },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("☰", color = TextPrimary, fontSize = 18.sp)
+                        Text("☰", color = TextPrimary, fontSize = 16.sp)
                     }
 
                     Spacer(Modifier.width(8.dp))
 
-                    Column(
+                    Row(
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(8.dp))
                             .background(CardDark)
-                            .border(1.dp, if (compareEnabled) AccentTeal else BorderDark, RoundedCornerShape(10.dp))
+                            .border(1.dp, if (compareEnabled) AccentTeal else BorderDark, RoundedCornerShape(8.dp))
                             .clickable { showModelDialog = true }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                if (compareEnabled && compareTargets.size >= 2) {
-                                    "一问多答 · ${compareTargets.size} 模型并发"
-                                } else {
-                                    activeModel
-                                },
-                                color = TextPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text("▾", color = AccentCyan, fontSize = 13.sp)
-                        }
                         Text(
-                            "${activeProvider.name} · ${activeAssistant.name}",
-                            color = TextSecondary,
-                            fontSize = 10.sp,
+                            if (compareEnabled && compareTargets.size >= 2) {
+                                "一问多答 (${compareTargets.size})"
+                            } else {
+                                activeModel
+                            },
+                            color = TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
-                    }
-
-                    Spacer(Modifier.width(6.dp))
-                    SmallChipButton(if (appData.settings.darkMode) "☀" else "🌙", ChipIdleBg) {
-                        val nextDark = !appData.settings.darkMode
-                        aiIsDarkTheme = nextDark
-                        persist(appData.copy(settings = appData.settings.copy(darkMode = nextDark)))
-                    }
-                    Spacer(Modifier.width(5.dp))
-                    SmallChipButton("服务商", if (activeProvider.apiKey.isBlank()) AccentAmber else Color(0xFF1E3A5F)) {
-                        showProvidersDialog = true
-                    }
-                    Spacer(Modifier.width(5.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(AccentBlue)
-                            .clickable { createNewSession() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("＋", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        Text(" ▾", color = AccentCyan, fontSize = 12.sp)
                     }
                 }
             },
@@ -687,75 +706,41 @@ internal fun AiChatRootScreen() {
                     }
 
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(bottom = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        val curEff = if (appData.settings.thinkingEnabled) appData.settings.reasoningEffort else "none"
-                        SmallChipButton(
-                            if (curEff == "none") "🧠 思考:关" else "🧠 ${reasoningEffortLabel(curEff)}",
-                            if (curEff != "none") Color(0xFF7C3AED) else Color(0xFF1E293B)
-                        ) {
-                            val keys = REASONING_EFFORT_OPTIONS.map { it.first }
-                            val idx = keys.indexOf(curEff)
-                            val nextKey = keys[(idx + 1) % keys.size]
-                            persist(
-                                appData.copy(
-                                    settings = appData.settings.copy(
-                                        thinkingEnabled = nextKey != "none",
-                                        reasoningEffort = nextKey
-                                    )
-                                )
-                            )
-                        }
-                        SmallChipButton(
-                            if (compareEnabled && compareTargets.size >= 2) "⚖ 一问多答(${compareTargets.size})" else "⚖ 一问多答",
-                            if (compareEnabled && compareTargets.size >= 2) AccentTeal else Color(0xFF1E293B)
-                        ) {
-                            showModelDialog = true
-                        }
-                        SmallChipButton("🤖 助手", Color(0xFF1E293B)) { showAssistantDialog = true }
-                        SmallChipButton("🖼 图片", Color(0xFF1E293B)) { imagePicker.launch("image/*") }
-                        SmallChipButton("📎 文件", Color(0xFF1E293B)) { filePicker.launch("*/*") }
-                        SmallChipButton("⚙ 参数", Color(0xFF1E293B)) { showParamsDialog = true }
-                    }
-
-                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Bottom
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         OutlinedTextField(
                             value = inputText,
                             onValueChange = { inputText = it },
                             placeholder = {
                                 Text(
-                                    "向 ${activeModel} 提问...（支持代码/图片/文件）",
+                                    "输入问题...",
                                     fontSize = 13.sp,
-                                    color = TextSecondary
+                                    color = TextSecondary,
+                                    maxLines = 1
                                 )
                             },
-                            maxLines = 5,
+                            maxLines = 4,
                             modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(10.dp),
                             colors = darkFieldColors()
                         )
-                        Spacer(Modifier.width(8.dp))
+                        Spacer(Modifier.width(6.dp))
                         Box(
                             modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(if (isGenerating) AccentRose else AccentBlue)
                                 .clickable {
                                     if (isGenerating) stopGeneration() else sendUserMessage()
-                                },
+                                }
+                                .padding(horizontal = 12.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                if (isGenerating) "■" else "▶",
+                                if (isGenerating) "停止" else "发送",
                                 color = Color.White,
-                                fontSize = 18.sp,
+                                fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -879,6 +864,8 @@ internal fun AiChatRootScreen() {
         ParamsTuningDialog(
             settings = appData.settings,
             onDismiss = { showParamsDialog = false },
+            onOpenProviders = { showProvidersDialog = true },
+            onNewSession = { createNewSession() },
             onRequestAllPermissions = { requestAllAppPermissions() },
             onSave = { nextSettings ->
                 persist(appData.copy(settings = nextSettings))

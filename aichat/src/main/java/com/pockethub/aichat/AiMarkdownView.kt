@@ -185,7 +185,7 @@ internal fun AiMarkdownView(
                         ) {
                             Text(
                                 text = block.text,
-                                color = TextPrimary,
+                                color = Color(0xFFE2E8F0),
                                 fontSize = 12.sp,
                                 lineHeight = 18.sp,
                                 fontFamily = FontFamily.Monospace
@@ -195,7 +195,7 @@ internal fun AiMarkdownView(
                 } else {
                     Text(
                         text = parseInlineMd(block.text, AccentCyan),
-                        color = Color(0xFFF1F5F9),
+                        color = TextPrimary,
                         fontSize = 14.5.sp,
                         lineHeight = 22.sp
                     )

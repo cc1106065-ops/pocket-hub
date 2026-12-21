@@ -734,6 +734,8 @@ internal fun AssistantMarketDialog(
 internal fun ParamsTuningDialog(
     settings: AiGlobalSettings,
     onDismiss: () -> Unit,
+    onOpenProviders: () -> Unit,
+    onNewSession: () -> Unit,
     onRequestAllPermissions: () -> Unit,
     onSave: (AiGlobalSettings) -> Unit
 ) {
@@ -755,6 +757,22 @@ internal fun ParamsTuningDialog(
                 modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = { onDismiss(); onOpenProviders() },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E3A5F))
+                    ) { Text("🔑 服务商", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                    Button(
+                        onClick = { onDismiss(); onNewSession() },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
+                    ) { Text("＋ 新对话", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                }
+                HorizontalDivider(color = BorderDark)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
