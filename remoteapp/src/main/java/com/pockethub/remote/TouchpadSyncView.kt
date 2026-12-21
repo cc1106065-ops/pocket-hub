@@ -423,10 +423,11 @@ internal fun TouchpadSyncView(
                 if (level >= 0) {
                     val pct = ((level * 100f) / scale.toFloat()).roundToInt().coerceIn(0, 100)
                     val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+                    val snap = LiveBatteryPower.sample(context)
                     batteryState = BatteryDisplayState(
-                        pct = pct,
-                        charging = charging,
-                        remainingText = estimateBatteryRemaining(context, pct, charging)
+                        pct = snap.pct,
+                        charging = snap.charging || snap.full,
+                        remainingText = snap.shortEtaText
                     )
                 }
             }
@@ -446,13 +447,16 @@ internal fun TouchpadSyncView(
         }
     }
 
-    // 每 60 秒刷新一次预估续航时间
+    // 每 1 秒按实时功耗刷新电量与预计剩余时间
     LaunchedEffect(Unit) {
         while (true) {
-            delay(60_000L)
-            batteryState = batteryState.copy(
-                remainingText = estimateBatteryRemaining(context, batteryState.pct, batteryState.charging)
+            val snap = LiveBatteryPower.sample(context)
+            batteryState = BatteryDisplayState(
+                pct = snap.pct,
+                charging = snap.charging || snap.full,
+                remainingText = snap.shortEtaText
             )
+            delay(1_000L)
         }
     }
 

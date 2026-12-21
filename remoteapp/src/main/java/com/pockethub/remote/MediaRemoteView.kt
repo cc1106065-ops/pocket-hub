@@ -128,55 +128,19 @@ internal fun MediaRemoteView(
         }
     }
 
-    DisposableEffect(ctx) {
-        fun updateBat(intent: Intent?) {
-            if (intent == null) return
-            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
-            val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-            if (level < 0) return
-            val pct = (level * 100) / scale
-            val charging = status == BatteryManager.BATTERY_STATUS_CHARGING
-            val full = status == BatteryManager.BATTERY_STATUS_FULL || (charging && pct >= 100)
-            val now = SystemClock.uptimeMillis()
-            if (full) {
-                batStartPct = -1; batStartMs = 0L
-                batEtaText = "100% · 已充满"
-                batColor = Color(0xFF34D399)
-            } else if (charging) {
-                batStartPct = -1; batStartMs = 0L
-                val remMins = max(5, ((100 - pct) * 1.4f).roundToInt())
-                batEtaText = "充电 ${pct}% · 约${formatMediaEta(remMins)}"
-                batColor = Color(0xFF34D399)
-            } else {
-                if (batStartPct < 0 || pct > batStartPct) {
-                    batStartPct = pct; batStartMs = now
-                }
-                var minsPerPct = 4.2f
-                val dropped = batStartPct - pct
-                val elapsedMs = now - batStartMs
-                if (dropped >= 2 && elapsedMs >= 180_000L) {
-                    val obs = ((elapsedMs / 60_000f) / dropped.toFloat()).coerceIn(0.8f, 12.0f)
-                    minsPerPct = obs * 0.7f + minsPerPct * 0.3f
-                }
-                val estMins = max(1, (pct * minsPerPct).roundToInt())
-                batEtaText = "${pct}% · 预计 ${formatMediaEta(estMins)}"
-                batColor = when {
-                    pct <= 15 -> Color(0xFFF87171)
-                    pct <= 30 -> Color(0xFFFBBF24)
-                    else -> Color(0xFFCBD5E1)
-                }
+    // 每 1 秒按实时功耗刷新电量与预计剩余时间
+    LaunchedEffect(Unit) {
+        while (true) {
+            val snap = LiveBatteryPower.sample(ctx)
+            batEtaText = snap.mediaBarText
+            batColor = when {
+                snap.full || snap.charging -> Color(0xFF34D399)
+                snap.pct <= 15 -> Color(0xFFF87171)
+                snap.pct <= 30 -> Color(0xFFFBBF24)
+                else -> Color(0xFFCBD5E1)
             }
+            delay(1_000L)
         }
-        val sticky = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        updateBat(sticky)
-        val recv = object : BroadcastReceiver() {
-            override fun onReceive(context: Context?, intent: Intent?) {
-                updateBat(intent)
-            }
-        }
-        ctx.registerReceiver(recv, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        onDispose { runCatching { ctx.unregisterReceiver(recv) } }
     }
 
     fun vibeNow(msOverride: Int = vibeMs) {
