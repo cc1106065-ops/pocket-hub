@@ -2028,8 +2028,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 69;
-        private const string CURRENT_VERSION_NAME = "1.9.42";
+        private const int CURRENT_VERSION_CODE = 70;
+        private const string CURRENT_VERSION_NAME = "1.9.43";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -5848,11 +5848,11 @@ namespace PocketHubInput
         // 电脑端作为代理：帮 Android 2.3.5 老手机代查/代下 GitHub 最新包，回报版本状态并走局域网 HTTP 推送安装
         private void CheckAndPushLegacyPhoneUpdateAsync(PhoneSession session, int httpPort, int phoneVerCode, bool autoPush, bool manualForce, string target)
         {
-            if (session == null || string.IsNullOrEmpty(session.Ip) || phoneVerCode <= 0) return;
+            if (session == null || string.IsNullOrEmpty(session.Ip) || phoneVerCode < 0) return;
             string phoneIp = session.Ip;
             if (!manualForce)
             {
-                string dedupKey = phoneIp + "|" + phoneVerCode;
+                string dedupKey = phoneIp + "|" + (target ?? "") + "|" + phoneVerCode;
                 lock (legacyOtaCheckedKeys)
                 {
                     if (!legacyOtaCheckedKeys.Add(dedupKey)) return;
@@ -5894,7 +5894,13 @@ namespace PocketHubInput
                         if (obj.ContainsKey("retroClockVersionName")) remoteName = Convert.ToString(obj["retroClockVersionName"]);
                         apkUrl = Convert.ToString(obj["retroClockApkUrl"]);
                     }
-                    bool hasUpd = (remoteCode > phoneVerCode && !string.IsNullOrEmpty(apkUrl));
+                    else if (string.Equals(target, "retroupdater", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (obj.ContainsKey("retroUpdaterVersionCode")) remoteCode = Convert.ToInt32(obj["retroUpdaterVersionCode"]);
+                        if (obj.ContainsKey("retroUpdaterVersionName")) remoteName = Convert.ToString(obj["retroUpdaterVersionName"]);
+                        if (obj.ContainsKey("retroUpdaterApkUrl")) apkUrl = Convert.ToString(obj["retroUpdaterApkUrl"]);
+                    }
+                    bool hasUpd = (remoteCode > 0 && remoteCode > phoneVerCode && !string.IsNullOrEmpty(apkUrl));
 
                     Dictionary<string, object> st = new Dictionary<string, object>();
                     st["type"] = "legacy_ota_status";

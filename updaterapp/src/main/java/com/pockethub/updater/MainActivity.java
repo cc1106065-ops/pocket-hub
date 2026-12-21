@@ -109,7 +109,11 @@ public final class MainActivity extends Activity {
 
     private boolean isDarkMode = true;
     private boolean autoQueueEnabled = true;
+    private boolean isActivityResumed = false;
     private boolean awaitingInstallReturn = false;
+    private File pendingInstallFile = null;
+    private int pendingInstallIdx = -1;
+    private int pendingInstallTargetCode = 0;
     private int lastLaunchedIdx = -1;
     private int lastLaunchedTargetCode = 0;
     private final int[] skippedTargetCodes = new int[6];
@@ -159,12 +163,13 @@ public final class MainActivity extends Activity {
     private final Runnable autoRefreshTick = new Runnable() {
         @Override
         public void run() {
+            if (!isActivityResumed) return;
             if (!downloading.get()) {
                 refreshAppSelectionUI();
                 checkAndRunAutoUpdateQueue();
             }
             fetchVersionJson();
-            ui.postDelayed(this, 1000L);
+            ui.postDelayed(this, 3000L);
         }
     };
 
@@ -192,14 +197,26 @@ public final class MainActivity extends Activity {
     }
 
     private void checkAndRunAutoUpdateQueue() {
-        if (!autoQueueEnabled || downloading.get() || awaitingInstallReturn) return;
+        if (!autoQueueEnabled || !isActivityResumed || downloading.get()
+                || awaitingInstallReturn || pendingInstallFile != null) return;
         int nextIdx = findNextOutdatedInstalledApp();
         if (nextIdx < 0) return;
         selectedAppIdx = nextIdx;
         refreshAppSelectionUI();
+        AppItem target = apps[nextIdx];
+        File ready = getReadyFile(target);
+        if (ready.exists() && verifySignedApk(ready)) {
+            int pkgCode = getApkArchiveVersionCode(ready);
+            if (pkgCode >= target.latestCode && target.latestCode > 0) {
+                tvEtaAndStatus.setText("检测到 " + target.title + " 新版包已就绪，正在拉起安装...");
+                installApk(ready, nextIdx, target.latestCode);
+                return;
+            }
+            ready.delete();
+        }
         int remain = countPendingUpdates();
-        tvEtaAndStatus.setText("自动巡检发现 " + remain + " 个更新，正在自动下载：" + apps[nextIdx].title);
-        getReadyFile(apps[nextIdx]).delete();
+        tvEtaAndStatus.setText("自动巡检发现 " + remain + " 个更新，正在自动下载：" + target.title);
+        getPartFile(target).delete();
         startDownload();
     }
 
@@ -239,7 +256,7 @@ public final class MainActivity extends Activity {
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView tvTitle = new TextView(this);
-        tvTitle.setText("极速下载管理器 v1.3.1");
+        tvTitle.setText("极速更新 v1.3.3");
         tvTitle.setTextColor(colTextMain());
         tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
         tvTitle.getPaint().setFakeBoldText(true);
@@ -490,14 +507,31 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        isActivityResumed = true;
+        if (pendingInstallFile != null) {
+            File toInstall = pendingInstallFile;
+            int pIdx = pendingInstallIdx;
+            int pCode = pendingInstallTargetCode;
+            pendingInstallFile = null;
+            pendingInstallIdx = -1;
+            pendingInstallTargetCode = 0;
+            if (toInstall.exists() && verifySignedApk(toInstall)) {
+                installApk(toInstall, pIdx, pCode);
+                return;
+            }
+        }
         if (awaitingInstallReturn) {
             awaitingInstallReturn = false;
             if (lastLaunchedIdx >= 0 && lastLaunchedIdx < apps.length) {
-                int nowCode = getInstalledVersionCode(apps[lastLaunchedIdx].pkgName);
+                AppItem doneItem = apps[lastLaunchedIdx];
+                int nowCode = getInstalledVersionCode(doneItem.pkgName);
                 if (nowCode >= lastLaunchedTargetCode && lastLaunchedTargetCode > 0) {
-                    toast(apps[lastLaunchedIdx].title + " 安装完成，继续检测下一个...");
+                    getReadyFile(doneItem).delete();
+                    getPartFile(doneItem).delete();
+                    toast(doneItem.title + " 安装完成，继续检测下一个...");
                 } else if (lastLaunchedTargetCode > 0) {
                     skippedTargetCodes[lastLaunchedIdx] = lastLaunchedTargetCode;
+                    toast("已跳过 " + doneItem.title + "（可随时手动点「安装已下载包」）");
                 }
             }
             lastLaunchedIdx = -1;
@@ -509,6 +543,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        isActivityResumed = false;
         super.onPause();
         ui.removeCallbacks(autoRefreshTick);
     }
@@ -570,7 +605,7 @@ public final class MainActivity extends Activity {
         File ready = getReadyFile(item);
         File part = getPartFile(item);
         String cacheHint = "";
-        if (ready.exists() && ready.length() > 500_000L) {
+        if (ready.exists() && ready.length() > 50_000L) {
             cacheHint = String.format(Locale.US, "\n本地已有完整包：%.2f MB（可直接点「安装已下载包」）", ready.length() / (1024.0 * 1024.0));
         } else if (part.exists() && part.length() > 0L) {
             cacheHint = String.format(Locale.US, "\n检测到断点缓存：已下 %.2f MB（点开始将自动续传）", part.length() / (1024.0 * 1024.0));
@@ -691,7 +726,9 @@ public final class MainActivity extends Activity {
     private void startDownload() {
         if (!downloading.compareAndSet(false, true)) return;
         cancelFlag.set(false);
-        final AppItem item = apps[selectedAppIdx];
+        final int dlIdx = selectedAppIdx;
+        final AppItem item = apps[dlIdx];
+        final int dlTargetCode = item.latestCode;
         btnStartPause.setText("暂停下载");
         styleButton(btnStartPause, 0xFFD97706, 0xFFFFFFFF, 0xFFF59E0B);
 
@@ -737,6 +774,10 @@ public final class MainActivity extends Activity {
                         if (code == 416) {
                             // Range not satisfiable -> check if already complete or corrupt
                             if (verifySignedApk(partFile)) {
+                                if (readyFile.exists()) readyFile.delete();
+                                if (!partFile.renameTo(readyFile)) {
+                                    readyFile = partFile;
+                                }
                                 finished = true;
                                 break;
                             } else {
@@ -819,7 +860,7 @@ public final class MainActivity extends Activity {
                         }
 
                         // Check completeness
-                        boolean sizeOk = (totalBytes > 0L) ? (doneBytes == totalBytes && partFile.length() == totalBytes) : (partFile.length() > 500_000L);
+                        boolean sizeOk = (totalBytes > 0L) ? (doneBytes == totalBytes && partFile.length() == totalBytes) : (partFile.length() > 50_000L);
                         if (sizeOk) {
                             ui.post(new Runnable() {
                                 @Override
@@ -874,27 +915,46 @@ public final class MainActivity extends Activity {
                 final boolean okFinal = finished;
                 final boolean cancelled = cancelFlag.get();
                 final File finalApk = readyFile;
-                downloading.set(false);
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
-                        btnStartPause.setText(cancelled ? "继续下载（断点续传）" : "开始下载（支持断点续传）");
-                        styleButton(btnStartPause, 0xFF0284C7, 0xFFFFFFFF, 0xFF38BDF8);
-                        refreshAppSelectionUI();
                         if (okFinal) {
                             tvSpeedBig.setText("100% 校验通过");
-                            tvEtaAndStatus.setText("证书完整 ✓ 正在调起系统安装器...");
                             progressBar.setProgress(1000);
-                            appendLog("校验通过！文件完整且含有效签名证书，调起安装。");
-                            installApk(finalApk);
-                        } else if (cancelled) {
-                            tvSpeedBig.setText("已暂停");
-                            tvEtaAndStatus.setText("已保留断点，随时点「继续下载」或换线路续传");
-                            appendLog("已暂停，进度已保存。");
+                            if (isActivityResumed) {
+                                tvEtaAndStatus.setText("证书完整 ✓ 正在调起系统安装器...");
+                                awaitingInstallReturn = true;
+                                downloading.set(false);
+                                btnStartPause.setText("开始下载（支持断点续传）");
+                                styleButton(btnStartPause, 0xFF0284C7, 0xFFFFFFFF, 0xFF38BDF8);
+                                refreshAppSelectionUI();
+                                installApk(finalApk, dlIdx, dlTargetCode);
+                            } else {
+                                pendingInstallFile = finalApk;
+                                pendingInstallIdx = dlIdx;
+                                pendingInstallTargetCode = dlTargetCode;
+                                tvEtaAndStatus.setText("下载完成 ✓ 返回本界面后自动拉起安装");
+                                downloading.set(false);
+                                btnStartPause.setText("开始下载（支持断点续传）");
+                                styleButton(btnStartPause, 0xFF0284C7, 0xFFFFFFFF, 0xFF38BDF8);
+                                refreshAppSelectionUI();
+                            }
                         } else {
-                            tvSpeedBig.setText("下载中断");
-                            tvEtaAndStatus.setText("请切换另一条线路后点「开始下载」继续续传");
-                            appendLog("多次重试未完成，建议切换线路后继续续传。");
+                            if (!cancelled && dlTargetCode > 0) {
+                                // 防止网络/校验失败后被自动巡检死循环重下，跳过本轮等待手动点下载或切线路
+                                skippedTargetCodes[dlIdx] = dlTargetCode;
+                            }
+                            downloading.set(false);
+                            btnStartPause.setText(cancelled ? "继续下载（断点续传）" : "开始下载（支持断点续传）");
+                            styleButton(btnStartPause, 0xFF0284C7, 0xFFFFFFFF, 0xFF38BDF8);
+                            refreshAppSelectionUI();
+                            if (cancelled) {
+                                tvSpeedBig.setText("已暂停");
+                                tvEtaAndStatus.setText("已保留断点，随时点「继续下载」或换线路续传");
+                            } else {
+                                tvSpeedBig.setText("下载中断");
+                                tvEtaAndStatus.setText("自动重试未完成（已防死循环跳过），请切线路后点「开始下载」");
+                            }
                         }
                     }
                 });
@@ -956,7 +1016,7 @@ public final class MainActivity extends Activity {
     private boolean verifySignedApk(File file) {
         ZipFile zf = null;
         try {
-            if (!file.exists() || file.length() < 500_000L) return false;
+            if (!file.exists() || file.length() < 50_000L) return false;
             zf = new ZipFile(file);
             if (zf.getEntry("AndroidManifest.xml") == null) return false;
             boolean hasCert = false;
@@ -976,6 +1036,19 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private int getApkArchiveVersionCode(File apkFile) {
+        try {
+            PackageInfo pi = getPackageManager().getPackageArchiveInfo(apkFile.getAbsolutePath(), 0);
+            if (pi == null) return 0;
+            if (Build.VERSION.SDK_INT >= 28) {
+                return (int) pi.getLongVersionCode();
+            }
+            return pi.versionCode;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
     private void tryInstallExisting() {
         AppItem item = apps[selectedAppIdx];
         File ready = getReadyFile(item);
@@ -989,7 +1062,7 @@ public final class MainActivity extends Activity {
             toast("本地包校验不完整，已自动清理，请重新下载");
             return;
         }
-        installApk(ready);
+        installApk(ready, selectedAppIdx, item.latestCode);
     }
 
     private void clearSelectedFiles() {
@@ -1004,10 +1077,14 @@ public final class MainActivity extends Activity {
         appendLog("已清理 " + item.title + " 的本地缓存" + ((d1 || d2) ? "" : "（原本为空）"));
     }
 
-    private void installApk(File apkFile) {
+    private void installApk(File apkFile, int appIdx, int targetCode) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
-                toast("请先允许「极速下载器」安装未知应用");
+                awaitingInstallReturn = false;
+                pendingInstallFile = apkFile;
+                pendingInstallIdx = appIdx;
+                pendingInstallTargetCode = targetCode;
+                toast("请先允许「更新」安装未知应用，返回后自动继续安装");
                 Intent perm = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()));
                 perm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(perm);
@@ -1017,15 +1094,19 @@ public final class MainActivity extends Activity {
                     ? FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", apkFile)
                     : Uri.fromFile(apkFile);
             awaitingInstallReturn = true;
-            lastLaunchedIdx = selectedAppIdx;
-            lastLaunchedTargetCode = apps[selectedAppIdx].latestCode;
+            lastLaunchedIdx = appIdx;
+            lastLaunchedTargetCode = targetCode;
             Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setDataAndType(uri, "application/vnd.android.package-archive");
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(intent);
         } catch (Throwable t) {
+            awaitingInstallReturn = false;
+            if (appIdx >= 0 && appIdx < skippedTargetCodes.length && targetCode > 0) {
+                skippedTargetCodes[appIdx] = targetCode;
+            }
             toast("调起安装失败: " + t.getMessage());
-            appendLog("调起安装失败: " + t.getMessage());
+            tvEtaAndStatus.setText("调起安装失败：" + t.getMessage() + "（可点下方「安装已下载包」重试）");
         }
     }
 

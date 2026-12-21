@@ -829,8 +829,23 @@ public final class PcRemoteHub {
         broadcastLine("{\"type\":\"sys_cmd\",\"cmd\":\"" + cmd + "\"}");
     }
 
+    private int getInstalledCode(String pkg, int fallback) {
+        if (appContext == null) return fallback;
+        try {
+            return appContext.getPackageManager().getPackageInfo(pkg, 0).versionCode;
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
+
     public void requestOtaCheck(boolean autoPush) {
-        broadcastLine("{\"type\":\"legacy_ota_check\",\"verCode\":29,\"httpPort\":" + LanStatusServer.HTTP_PORT + ",\"push\":" + autoPush + ",\"target\":\"retroupdater\"}");
+        int updCode = getInstalledCode("com.retroclock.updater", 0);
+        if (updCode <= 0) {
+            broadcastLine("{\"type\":\"legacy_ota_check\",\"verCode\":0,\"httpPort\":" + LanStatusServer.HTTP_PORT + ",\"push\":" + autoPush + ",\"target\":\"retroupdater\"}");
+        } else {
+            int myCode = getInstalledCode(appContext != null ? appContext.getPackageName() : "com.retroclock.app", 48);
+            broadcastLine("{\"type\":\"legacy_ota_check\",\"verCode\":" + myCode + ",\"httpPort\":" + LanStatusServer.HTTP_PORT + ",\"push\":" + autoPush + ",\"target\":\"retroclock\"}");
+        }
     }
 
     public void requestProfileSync() {

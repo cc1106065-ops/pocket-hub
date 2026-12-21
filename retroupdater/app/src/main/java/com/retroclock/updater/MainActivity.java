@@ -477,12 +477,22 @@ public final class MainActivity extends Activity {
                                             String verTmp = obj.optString("latestName", "");
                                             if (verTmp.length() == 0) verTmp = obj.optString("latestVer", "");
                                             final String ver = verTmp;
+                                            final boolean hasUpd = obj.optBoolean("hasUpdate", false);
+                                            final boolean pushing = obj.optBoolean("pushing", false);
                                             final String msg = obj.optString("msg", "");
                                             ui.post(new Runnable() {
                                                 @Override public void run() {
                                                     if (code > 0) cloudVerCode = code;
                                                     if (ver.length() > 0) cloudVerName = ver.startsWith("v") ? ver : ("v" + ver);
-                                                    if (msg.length() > 0) tvStatus.setText("状态：" + msg);
+                                                    if (msg.length() > 0) {
+                                                        tvStatus.setText("状态：" + msg);
+                                                    } else if (!hasUpd && code > 0) {
+                                                        tvStatus.setText("状态：" + curTargetLabel() + " 已是最新版本，无需更新");
+                                                    } else if (hasUpd && pushing) {
+                                                        tvStatus.setText("状态：发现新版，电脑正在推送安装包...");
+                                                    } else if (hasUpd) {
+                                                        tvStatus.setText("状态：发现新版，可点击下方按钮下载");
+                                                    }
                                                     refreshUiState();
                                                 }
                                             });
@@ -536,7 +546,7 @@ public final class MainActivity extends Activity {
                 try {
                     Socket s = pcClient;
                     if (s == null || s.isClosed()) return;
-                    int verCode = push ? 1 : getLocalTargetCode();
+                    int verCode = getLocalTargetCode();
                     String msg = "{\"type\":\"legacy_ota_check\",\"verCode\":" + verCode
                             + ",\"httpPort\":" + HTTP_PORT + ",\"push\":" + push + ",\"target\":\"" + curTargetKey() + "\"}\n";
                     OutputStream out = s.getOutputStream();
