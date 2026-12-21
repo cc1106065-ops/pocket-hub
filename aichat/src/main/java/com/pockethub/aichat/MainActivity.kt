@@ -5,8 +5,13 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.Manifest
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.widget.Toast
@@ -101,6 +106,38 @@ internal fun AiChatRootScreen() {
     var showModelDialog by remember { mutableStateOf(false) }
     var showAssistantDialog by remember { mutableStateOf(false) }
     var showParamsDialog by remember { mutableStateOf(false) }
+
+    val multiPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { res ->
+        val grantedCount = res.values.count { it }
+        Toast.makeText(ctx, "已授权 $grantedCount/${res.size} 项权限", Toast.LENGTH_SHORT).show()
+    }
+
+    fun requestAllAppPermissions() {
+        val perms = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.CAMERA
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.READ_MEDIA_IMAGES)
+            perms.add(Manifest.permission.READ_MEDIA_VIDEO)
+            perms.add(Manifest.permission.READ_MEDIA_AUDIO)
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+        multiPermLauncher.launch(perms.toTypedArray())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            runCatching {
+                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                    data = Uri.parse("package:${ctx.packageName}")
+                }
+                ctx.startActivity(intent)
+            }
+        }
+    }
     var renameSessionTarget by remember { mutableStateOf<ChatSession?>(null) }
 
     var isGenerating by remember { mutableStateOf(false) }
@@ -656,13 +693,20 @@ internal fun AiChatRootScreen() {
                             .padding(bottom = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        val curEff = if (appData.settings.thinkingEnabled) appData.settings.reasoningEffort else "none"
                         SmallChipButton(
-                            if (appData.settings.thinkingEnabled) "🧠 深度思考:开" else "🧠 深度思考",
-                            if (appData.settings.thinkingEnabled) Color(0xFF7C3AED) else Color(0xFF1E293B)
+                            if (curEff == "none") "🧠 思考:关" else "🧠 ${reasoningEffortLabel(curEff)}",
+                            if (curEff != "none") Color(0xFF7C3AED) else Color(0xFF1E293B)
                         ) {
+                            val keys = REASONING_EFFORT_OPTIONS.map { it.first }
+                            val idx = keys.indexOf(curEff)
+                            val nextKey = keys[(idx + 1) % keys.size]
                             persist(
                                 appData.copy(
-                                    settings = appData.settings.copy(thinkingEnabled = !appData.settings.thinkingEnabled)
+                                    settings = appData.settings.copy(
+                                        thinkingEnabled = nextKey != "none",
+                                        reasoningEffort = nextKey
+                                    )
                                 )
                             )
                         }
@@ -835,6 +879,7 @@ internal fun AiChatRootScreen() {
         ParamsTuningDialog(
             settings = appData.settings,
             onDismiss = { showParamsDialog = false },
+            onRequestAllPermissions = { requestAllAppPermissions() },
             onSave = { nextSettings ->
                 persist(appData.copy(settings = nextSettings))
             }

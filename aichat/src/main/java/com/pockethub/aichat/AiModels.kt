@@ -13,7 +13,21 @@ import java.util.UUID
 
 internal enum class ApiProtocol(val label: String) {
     OPENAI("OpenAI 兼容"),
+    OPENAI_RESPONSES("OpenAI Responses"),
     GEMINI("Gemini 原生")
+}
+
+internal val REASONING_EFFORT_OPTIONS: List<Pair<String, String>> = listOf(
+    "none" to "关闭",
+    "minimal" to "1档·极低",
+    "low" to "2档·低",
+    "medium" to "3档·中",
+    "high" to "4档·高",
+    "xhigh" to "5档·极高"
+)
+
+internal fun reasoningEffortLabel(effort: String): String {
+    return REASONING_EFFORT_OPTIONS.firstOrNull { it.first == effort }?.second ?: "3档·中"
 }
 
 internal data class AiProvider(
@@ -72,7 +86,8 @@ internal data class ChatSession(
 
 internal data class AiGlobalSettings(
     val streamEnabled: Boolean = true,
-    val thinkingEnabled: Boolean = false,
+    val thinkingEnabled: Boolean = true,
+    val reasoningEffort: String = "medium",
     val temperature: Float = 0.7f,
     val topP: Float = 0.95f,
     val contextTurns: Int = 12,
@@ -89,6 +104,14 @@ internal data class AiAppStateData(
 
 internal object AiTemplates {
     fun providerTemplates(): List<AiProvider> = listOf(
+        AiProvider(
+            id = "tpl_openminds",
+            name = "OpenMinds (Responses)",
+            protocol = ApiProtocol.OPENAI_RESPONSES,
+            baseUrl = "https://openminds.one/v1",
+            defaultModel = "gpt-6.1-sol",
+            models = listOf("gpt-6.1-sol", "gpt-5.2", "gpt-5", "o3", "o4-mini")
+        ),
         AiProvider(
             id = "tpl_deepseek",
             name = "DeepSeek 官方",
@@ -202,7 +225,11 @@ internal object AiStore {
                     AiProvider(
                         id = o.optString("id", UUID.randomUUID().toString().take(8)),
                         name = o.optString("name", "未命名服务商"),
-                        protocol = if (o.optString("protocol") == "GEMINI") ApiProtocol.GEMINI else ApiProtocol.OPENAI,
+                        protocol = when (o.optString("protocol")) {
+                            "GEMINI" -> ApiProtocol.GEMINI
+                            "OPENAI_RESPONSES" -> ApiProtocol.OPENAI_RESPONSES
+                            else -> ApiProtocol.OPENAI
+                        },
                         baseUrl = o.optString("baseUrl", ""),
                         apiKey = o.optString("apiKey", ""),
                         defaultModel = o.optString("defaultModel", "deepseek-chat"),
@@ -211,7 +238,10 @@ internal object AiStore {
                     )
                 )
             }
-            if (providers.isEmpty()) providers.addAll(AiTemplates.providerTemplates().take(3))
+            if (providers.isEmpty()) providers.addAll(AiTemplates.providerTemplates().take(4))
+            if (providers.none { it.id == "tpl_openminds" || it.baseUrl.contains("openminds.one", ignoreCase = true) }) {
+                providers.add(0, AiTemplates.providerTemplates().first())
+            }
 
             val assistants = mutableListOf<AiAssistant>()
             val aArr = root.optJSONArray("assistants") ?: JSONArray()
@@ -296,11 +326,13 @@ internal object AiStore {
             val so = root.optJSONObject("settings") ?: JSONObject()
             val settings = AiGlobalSettings(
                 streamEnabled = so.optBoolean("streamEnabled", true),
-                thinkingEnabled = so.optBoolean("thinkingEnabled", false),
+                thinkingEnabled = so.optBoolean("thinkingEnabled", true),
+                reasoningEffort = so.optString("reasoningEffort", "medium").ifBlank { "medium" },
                 temperature = so.optDouble("temperature", 0.7).toFloat(),
                 topP = so.optDouble("topP", 0.95).toFloat(),
                 contextTurns = so.optInt("contextTurns", 12),
-                maxTokens = so.optInt("maxTokens", 4096)
+                maxTokens = so.optInt("maxTokens", 4096),
+                darkMode = so.optBoolean("darkMode", false)
             )
             AiAppStateData(providers, assistants, sessions, settings)
         }.getOrElse {
@@ -387,6 +419,7 @@ internal object AiStore {
             root.put("settings", JSONObject().apply {
                 put("streamEnabled", data.settings.streamEnabled)
                 put("thinkingEnabled", data.settings.thinkingEnabled)
+                put("reasoningEffort", data.settings.reasoningEffort)
                 put("temperature", data.settings.temperature.toDouble())
                 put("topP", data.settings.topP.toDouble())
                 put("contextTurns", data.settings.contextTurns)

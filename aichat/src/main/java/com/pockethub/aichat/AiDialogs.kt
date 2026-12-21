@@ -131,12 +131,26 @@ internal fun ProviderManagerDialog(
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(6.dp))
-                                            .background(if (p.protocol == ApiProtocol.GEMINI) Color(0xFF0F3D3E) else Color(0xFF1E293B))
+                                            .background(
+                                                when (p.protocol) {
+                                                    ApiProtocol.GEMINI -> Color(0xFF0F3D3E)
+                                                    ApiProtocol.OPENAI_RESPONSES -> Color(0xFF312E81)
+                                                    ApiProtocol.OPENAI -> Color(0xFF1E293B)
+                                                }
+                                            )
                                             .padding(horizontal = 6.dp, vertical = 2.dp)
                                     ) {
                                         Text(
-                                            if (p.protocol == ApiProtocol.GEMINI) "Gemini" else "OpenAI",
-                                            color = if (p.protocol == ApiProtocol.GEMINI) AccentTeal else AccentCyan,
+                                            when (p.protocol) {
+                                                ApiProtocol.GEMINI -> "Gemini"
+                                                ApiProtocol.OPENAI_RESPONSES -> "Responses"
+                                                ApiProtocol.OPENAI -> "OpenAI"
+                                            },
+                                            color = when (p.protocol) {
+                                                ApiProtocol.GEMINI -> AccentTeal
+                                                ApiProtocol.OPENAI_RESPONSES -> Color(0xFFA78BFA)
+                                                ApiProtocol.OPENAI -> AccentCyan
+                                            },
                                             fontSize = 10.sp
                                         )
                                     }
@@ -273,13 +287,20 @@ private fun ProviderEditSubDialog(
                     modifier = Modifier.fillMaxWidth(),
                     colors = darkFieldColors()
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     SmallChipButton(
-                        "OpenAI 兼容协议",
+                        "OpenAI Responses",
+                        if (protocol == ApiProtocol.OPENAI_RESPONSES) Color(0xFF7C3AED) else Color(0xFF1E293B)
+                    ) { protocol = ApiProtocol.OPENAI_RESPONSES }
+                    SmallChipButton(
+                        "OpenAI 兼容",
                         if (protocol == ApiProtocol.OPENAI) AccentBlue else Color(0xFF1E293B)
                     ) { protocol = ApiProtocol.OPENAI }
                     SmallChipButton(
-                        "Google Gemini 原生",
+                        "Gemini 原生",
                         if (protocol == ApiProtocol.GEMINI) AccentTeal else Color(0xFF1E293B)
                     ) { protocol = ApiProtocol.GEMINI }
                 }
@@ -670,6 +691,7 @@ internal fun AssistantMarketDialog(
 internal fun ParamsTuningDialog(
     settings: AiGlobalSettings,
     onDismiss: () -> Unit,
+    onRequestAllPermissions: () -> Unit,
     onSave: (AiGlobalSettings) -> Unit
 ) {
     var temp by remember { mutableStateOf(settings.temperature) }
@@ -678,6 +700,7 @@ internal fun ParamsTuningDialog(
     var maxTokens by remember { mutableStateOf(settings.maxTokens.toFloat()) }
     var stream by remember { mutableStateOf(settings.streamEnabled) }
     var thinking by remember { mutableStateOf(settings.thinkingEnabled) }
+    var effort by remember { mutableStateOf(settings.reasoningEffort) }
     var dark by remember { mutableStateOf(settings.darkMode) }
 
     AlertDialog(
@@ -714,10 +737,32 @@ internal fun ParamsTuningDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("深度思考模式 (R1 / Think)", color = TextPrimary, fontSize = 13.sp)
-                        Text("DeepSeek 选 chat 时自动切 deepseek-reasoner", color = TextSecondary, fontSize = 10.sp)
+                        Text("深度思考模式 (Responses / R1)", color = TextPrimary, fontSize = 13.sp)
+                        Text("开启后发送下方思考档位，DeepSeek 自动切 reasoner", color = TextSecondary, fontSize = 10.sp)
                     }
                     Switch(checked = thinking, onCheckedChange = { thinking = it })
+                }
+
+                Text("思考等级档位（5档可调）", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    REASONING_EFFORT_OPTIONS.forEach { (key, label) ->
+                        val active = (if (thinking) effort else "none") == key
+                        SmallChipButton(
+                            text = label,
+                            bg = if (active) Color(0xFF7C3AED) else Color(0xFF1E293B)
+                        ) {
+                            if (key == "none") {
+                                thinking = false
+                                effort = "none"
+                            } else {
+                                thinking = true
+                                effort = key
+                            }
+                        }
+                    }
                 }
 
                 Text("Temperature 温度：${String.format("%.2f", temp)}", color = TextPrimary, fontSize = 12.sp)
@@ -731,6 +776,15 @@ internal fun ParamsTuningDialog(
 
                 Text("单次最大输出 Tokens：${maxTokens.toInt()}", color = TextPrimary, fontSize = 12.sp)
                 Slider(value = maxTokens, onValueChange = { maxTokens = it }, valueRange = 512f..16384f)
+
+                HorizontalDivider(color = BorderDark)
+                Button(
+                    onClick = onRequestAllPermissions,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentTeal)
+                ) {
+                    Text("一键申请手机全部权限（麦克风/存储/相机/通知）", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
             }
         },
         confirmButton = {
@@ -744,6 +798,7 @@ internal fun ParamsTuningDialog(
                             maxTokens = maxTokens.toInt(),
                             streamEnabled = stream,
                             thinkingEnabled = thinking,
+                            reasoningEffort = if (thinking && effort == "none") "medium" else effort,
                             darkMode = dark
                         )
                     )

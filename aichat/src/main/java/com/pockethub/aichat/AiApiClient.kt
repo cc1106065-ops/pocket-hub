@@ -20,6 +20,7 @@ internal object AiApiClient {
         return when {
             clean.endsWith(suffix) -> clean
             clean.endsWith("/chat/completions") -> clean.removeSuffix("/chat/completions") + suffix
+            clean.endsWith("/responses") -> clean.removeSuffix("/responses") + suffix
             clean.endsWith("/models") -> clean.removeSuffix("/models") + suffix
             clean.endsWith("/v1") -> clean + suffix
             else -> "$clean/v1$suffix"
@@ -44,7 +45,7 @@ internal object AiApiClient {
                 requestMethod = "GET"
                 connectTimeout = 10_000
                 readTimeout = 15_000
-                if (provider.protocol == ApiProtocol.OPENAI) {
+                if (provider.protocol != ApiProtocol.GEMINI) {
                     setRequestProperty("Authorization", "Bearer $key")
                 }
                 setRequestProperty("Accept", "application/json")
@@ -104,10 +105,10 @@ internal object AiApiClient {
                 targetModel = "deepseek-reasoner"
             }
 
-            if (provider.protocol == ApiProtocol.GEMINI) {
-                streamGemini(provider, targetModel, key, systemPrompt, history, settings, cancelFlag, onDelta)
-            } else {
-                streamOpenAi(provider, targetModel, key, systemPrompt, history, settings, cancelFlag, onDelta)
+            when (provider.protocol) {
+                ApiProtocol.GEMINI -> streamGemini(provider, targetModel, key, systemPrompt, history, settings, cancelFlag, onDelta)
+                ApiProtocol.OPENAI_RESPONSES -> streamOpenAiResponses(provider, targetModel, key, systemPrompt, history, settings, cancelFlag, onDelta)
+                ApiProtocol.OPENAI -> streamOpenAi(provider, targetModel, key, systemPrompt, history, settings, cancelFlag, onDelta)
             }
         }
     }
@@ -170,6 +171,9 @@ internal object AiApiClient {
             }
             if (settings.maxTokens > 0) {
                 put("max_tokens", settings.maxTokens)
+            }
+            if (settings.thinkingEnabled && settings.reasoningEffort != "none" && !model.contains("deepseek", ignoreCase = true)) {
+                put("reasoning_effort", settings.reasoningEffort)
             }
         }
 
@@ -241,6 +245,156 @@ internal object AiApiClient {
                                     rem = ""
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun streamOpenAiResponses(
+        provider: AiProvider,
+        model: String,
+        key: String,
+        systemPrompt: String,
+        history: List<ChatMessage>,
+        settings: AiGlobalSettings,
+        cancelFlag: AtomicBoolean,
+        onDelta: (String, String) -> Unit
+    ) {
+        val urlStr = buildOpenAiEndpoint(provider.baseUrl, "/responses")
+        val trimmed = if (settings.contextTurns > 0) history.takeLast(settings.contextTurns * 2 + 1) else history
+
+        val inputArr = JSONArray()
+        trimmed.forEach { m ->
+            if (m.role == "user") {
+                val contentArr = JSONArray()
+                val txt = buildUserMessageText(m)
+                if (txt.isNotBlank()) {
+                    contentArr.put(JSONObject().put("type", "input_text").put("text", txt))
+                }
+                m.attachments.filter { it.isImage && it.base64.isNotBlank() }.forEach { img ->
+                    val mime = img.mime.ifBlank { "image/jpeg" }
+                    contentArr.put(
+                        JSONObject()
+                            .put("type", "input_image")
+                            .put("image_url", "data:$mime;base64,${img.base64}")
+                    )
+                }
+                if (contentArr.length() > 0) {
+                    inputArr.put(JSONObject().put("role", "user").put("content", contentArr))
+                }
+            } else if (m.content.isNotBlank()) {
+                val contentArr = JSONArray()
+                contentArr.put(JSONObject().put("type", "output_text").put("text", m.content))
+                inputArr.put(JSONObject().put("role", "assistant").put("content", contentArr))
+            }
+        }
+
+        val reqObj = JSONObject().apply {
+            put("model", model)
+            put("input", inputArr)
+            put("stream", settings.streamEnabled)
+            if (systemPrompt.isNotBlank()) {
+                put("instructions", systemPrompt)
+            }
+            if (settings.maxTokens > 0) {
+                put("max_output_tokens", settings.maxTokens)
+            }
+            val eff = if (settings.thinkingEnabled) settings.reasoningEffort else "none"
+            if (eff.isNotBlank() && eff != "none") {
+                put("reasoning", JSONObject().put("effort", eff).put("summary", "auto"))
+            }
+        }
+
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15_000
+            readTimeout = 120_000
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer $key")
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("Accept", "text/event-stream, application/json")
+        }
+
+        try {
+            conn.outputStream.use { it.write(reqObj.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val err = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                error("Responses API 报错 (HTTP $code): ${err.take(260)}")
+            }
+
+            if (!settings.streamEnabled) {
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val obj = JSONObject(body)
+                val topText = obj.optString("output_text", "")
+                val outArr = obj.optJSONArray("output")
+                val rBuf = StringBuilder()
+                val cBuf = StringBuilder()
+                if (outArr != null) {
+                    for (i in 0 until outArr.length()) {
+                        val item = outArr.optJSONObject(i) ?: continue
+                        val itType = item.optString("type", "")
+                        if (itType == "reasoning") {
+                            val sumArr = item.optJSONArray("summary")
+                            if (sumArr != null) {
+                                for (j in 0 until sumArr.length()) {
+                                    val t = sumArr.optJSONObject(j)?.optString("text", "").orEmpty()
+                                    if (t.isNotEmpty()) rBuf.append(t)
+                                }
+                            }
+                        } else if (itType == "message") {
+                            val cArr = item.optJSONArray("content")
+                            if (cArr != null) {
+                                for (j in 0 until cArr.length()) {
+                                    val t = cArr.optJSONObject(j)?.optString("text", "").orEmpty()
+                                    if (t.isNotEmpty()) cBuf.append(t)
+                                }
+                            }
+                        }
+                    }
+                }
+                val finalContent = if (cBuf.isNotEmpty()) cBuf.toString() else topText
+                onDelta(finalContent, rBuf.toString())
+                return
+            }
+
+            var currentEvent = ""
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { br ->
+                while (!cancelFlag.get()) {
+                    val line = br.readLine() ?: break
+                    val trimmedLine = line.trim()
+                    if (trimmedLine.startsWith("event:")) {
+                        currentEvent = trimmedLine.removePrefix("event:").trim()
+                        continue
+                    }
+                    if (!trimmedLine.startsWith("data:")) continue
+                    val payload = trimmedLine.removePrefix("data:").trim()
+                    if (payload == "[DONE]" || payload.isEmpty()) break
+                    val chunk = runCatching { JSONObject(payload) }.getOrNull() ?: continue
+                    val evType = chunk.optString("type", currentEvent)
+                    when (evType) {
+                        "response.output_text.delta" -> {
+                            val d = chunk.optString("delta", "")
+                            if (d.isNotEmpty()) onDelta(d, "")
+                        }
+                        "response.reasoning_summary_text.delta",
+                        "response.reasoning_text.delta",
+                        "response.reasoning.delta" -> {
+                            val d = chunk.optString("delta", "")
+                            if (d.isNotEmpty()) onDelta("", d)
+                        }
+                        "response.failed", "error" -> {
+                            val msg = chunk.optJSONObject("error")?.optString("message")
+                                ?: chunk.optJSONObject("response")?.optJSONObject("error")?.optString("message")
+                                ?: payload.take(200)
+                            error("Responses API 错误: $msg")
+                        }
+                        "response.completed", "response.done" -> {
+                            break
                         }
                     }
                 }
