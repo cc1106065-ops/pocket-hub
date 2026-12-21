@@ -103,6 +103,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         RemoteControlServer.start()
         RemoteStreamServer.start()
         CloudSyncManager.init(this)
+        BackgroundShakeService.ensureStarted(this)
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         accelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -310,6 +311,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onResume() {
         super.onResume()
+        BackgroundShakeService.isMainForeground = true
+        // 若刚由后台重甩拉回前台，抑制 1.6 秒内前台摇晃切页，保证原界面完全不变
+        if (System.currentTimeMillis() - BackgroundShakeService.lastBgRecallAtMs < 2000L) {
+            lastShakeAtMs = System.currentTimeMillis()
+            shakePeakCount = 0
+        }
         reloadShakeConfig()
         accelSensor?.let { sensor ->
             sensorManager?.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
@@ -318,6 +325,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     override fun onPause() {
         super.onPause()
+        BackgroundShakeService.isMainForeground = false
         sensorManager?.unregisterListener(this)
     }
 
