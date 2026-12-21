@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -39,11 +40,14 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -53,6 +57,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -71,6 +76,13 @@ private val MEDIA_VIBE_LEVELS = listOf(
     45 to "强震"
 )
 
+private val MEDIA_REPEAT_HZ = listOf(
+    2 to "2次/秒",
+    3 to "3次/秒",
+    4 to "4次/秒",
+    5 to "5次/秒"
+)
+
 @Suppress("DEPRECATION")
 @Composable
 internal fun MediaRemoteView(
@@ -80,12 +92,16 @@ internal fun MediaRemoteView(
     val prefs = remember { ctx.getSharedPreferences("remote_hub_prefs", Context.MODE_PRIVATE) }
     val scope = rememberCoroutineScope()
 
+    var gestureMode by remember { mutableStateOf(prefs.getBoolean("media_gesture_mode", false)) }
     var seekStepSec by remember {
         val saved = prefs.getInt("media_seek_step_sec", 10)
         mutableIntStateOf(if (saved == 5 || saved == 15) saved else 10)
     }
     var vibeMs by remember {
         mutableIntStateOf(prefs.getInt("media_vibe_ms", 16).coerceIn(0, 60))
+    }
+    var repeatHz by remember {
+        mutableIntStateOf(prefs.getInt("media_repeat_hz", 3).coerceIn(2, 5))
     }
     var showSettings by remember { mutableStateOf(false) }
 
@@ -200,14 +216,17 @@ internal fun MediaRemoteView(
         showFlash(code, label)
     }
 
-    // 复刻联想小手机简洁大气的全屏纯色块排版
+    val latestStep by rememberUpdatedState(seekStepSec)
+    val latestRepeatHz by rememberUpdatedState(repeatHz)
+    val latestFireKey by rememberUpdatedState(::fireKey)
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF090E1A))
             .padding(10.dp)
     ) {
-        // 顶部精简栏：连接灯 + 电量与预计时间 + 设置 + 返回
+        // 顶部精简栏：连接灯 + 电量与预计时间 + 模式切换(手势板/按键) + 设置 + 返回
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -222,32 +241,50 @@ internal fun MediaRemoteView(
                         .clip(CircleShape)
                         .background(if (pcConnected) Color(0xFF22C55E) else Color(0xFFEF4444))
                 )
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(7.dp))
                 Text(
                     text = batEtaText,
                     color = batColor,
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (gestureMode) Color(0xFF0284C7) else Color(0xFF1E293B))
+                        .clickable {
+                            gestureMode = !gestureMode
+                            prefs.edit().putBoolean("media_gesture_mode", gestureMode).apply()
+                            vibeNow()
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = if (gestureMode) "按键" else "手势板",
+                        color = Color(0xFFF8FAFC),
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .background(Color(0xFF1E293B))
                         .clickable { showSettings = true }
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
-                    Text("设置", color = Color(0xFF38BDF8), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("设置", color = Color(0xFF38BDF8), fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
                 }
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .background(Color(0xFF334155))
                         .clickable { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
-                    Text("返回", color = Color(0xFFF8FAFC), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("返回", color = Color(0xFFF8FAFC), fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -273,97 +310,237 @@ internal fun MediaRemoteView(
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        // 第 1 行：倒退 | 播放/暂停 | 快进
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1.3f),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FlatBlockBtn(
-                text = "<<\n倒退${seekStepSec}秒",
-                bg = Color(0xFF1E293B),
-                fontSizeSp = 18f,
-                modifier = Modifier.weight(1f).fillMaxHeight(),
-                onClick = { fireKey("VIDEO_REWIND_$seekStepSec", "倒退${seekStepSec}秒") }
-            )
-            FlatBlockBtn(
-                text = "播放/暂停",
-                bg = Color(0xFF0284C7),
-                fontSizeSp = 19f,
-                modifier = Modifier.weight(1.12f).fillMaxHeight(),
-                onClick = { fireKey("MEDIA_PLAY_PAUSE", "播放/暂停") }
-            )
-            FlatBlockBtn(
-                text = ">>\n快进${seekStepSec}秒",
-                bg = Color(0xFF1E293B),
-                fontSizeSp = 18f,
-                modifier = Modifier.weight(1f).fillMaxHeight(),
-                onClick = { fireKey("VIDEO_FORWARD_$seekStepSec", "快进${seekStepSec}秒") }
-            )
-        }
+        if (gestureMode) {
+            // 影音手势触摸板：单击播放暂停 / 双击全屏退出 / 左右滑快进倒退(停住连发) / 上下滑音量±1(停住连发)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF111827))
+                    .pointerInput(Unit) {
+                        var lastTapUpMs = 0L
+                        var pendingSingleJob: Job? = null
+                        var repeatJob: Job? = null
+                        awaitPointerEventScope {
+                            var downPos = Offset.Zero
+                            var lockedDir = 0 // 0=none, 1=LEFT, 2=RIGHT, 3=UP, 4=DOWN
+                            var moved = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val active = event.changes.filter { it.pressed }
+                                when (event.type) {
+                                    PointerEventType.Press -> {
+                                        if (active.size == 1) {
+                                            downPos = active[0].position
+                                            lockedDir = 0
+                                            moved = false
+                                            repeatJob?.cancel()
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                    PointerEventType.Move -> {
+                                        if (active.size == 1 && lockedDir == 0) {
+                                            val p = active[0].position
+                                            val dx = p.x - downPos.x
+                                            val dy = p.y - downPos.y
+                                            if (abs(dx) > 36f || abs(dy) > 36f) {
+                                                moved = true
+                                                pendingSingleJob?.cancel()
+                                                lastTapUpMs = 0L
+                                                lockedDir = if (abs(dx) >= abs(dy)) {
+                                                    if (dx < 0f) 1 else 2
+                                                } else {
+                                                    if (dy < 0f) 3 else 4
+                                                }
+                                                val step = latestStep
+                                                val (code, label) = when (lockedDir) {
+                                                    1 -> "VIDEO_REWIND_$step" to "倒退${step}秒"
+                                                    2 -> "VIDEO_FORWARD_$step" to "快进${step}秒"
+                                                    3 -> "VOL_UP_1" to "音量 +1"
+                                                    else -> "VOL_DOWN_1" to "音量 -1"
+                                                }
+                                                latestFireKey(code, label)
+                                                repeatJob?.cancel()
+                                                repeatJob = scope.launch {
+                                                    delay(350L)
+                                                    while (true) {
+                                                        val interval = (1000L / latestRepeatHz.coerceIn(2, 5)).coerceAtLeast(180L)
+                                                        latestFireKey(code, label)
+                                                        delay(interval)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                    PointerEventType.Release -> {
+                                        if (active.isEmpty()) {
+                                            repeatJob?.cancel()
+                                            if (!moved && lockedDir == 0) {
+                                                val now = SystemClock.uptimeMillis()
+                                                if (now - lastTapUpMs <= 260L) {
+                                                    pendingSingleJob?.cancel()
+                                                    lastTapUpMs = 0L
+                                                    latestFireKey("KEY_F", "全屏/退出")
+                                                } else {
+                                                    lastTapUpMs = now
+                                                    pendingSingleJob?.cancel()
+                                                    pendingSingleJob = scope.launch {
+                                                        delay(240L)
+                                                        latestFireKey("MEDIA_PLAY_PAUSE", "播放/暂停")
+                                                    }
+                                                }
+                                            }
+                                            lockedDir = 0
+                                            moved = false
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                    else -> {}
+                                }
+                            }
+                        }
+                    }
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    drawLine(Color(0xFF1E293B), Offset(24f, h * 0.5f), Offset(w - 24f, h * 0.5f), strokeWidth = 1.5f)
+                    drawLine(Color(0xFF1E293B), Offset(w * 0.5f, 24f), Offset(w * 0.5f, h - 24f), strokeWidth = 1.5f)
+                }
+                Text(
+                    text = "↑ 音量 +1（上滑停住连加）",
+                    color = Color(0xFF64748B),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 18.dp)
+                )
+                Text(
+                    text = "↓ 音量 -1（下滑停住连减）",
+                    color = Color(0xFF64748B),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 18.dp)
+                )
+                Text(
+                    text = "←\n倒退\n${seekStepSec}秒",
+                    color = Color(0xFF64748B),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.align(Alignment.CenterStart).padding(start = 14.dp)
+                )
+                Text(
+                    text = "→\n快进\n${seekStepSec}秒",
+                    color = Color(0xFF64748B),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.align(Alignment.CenterEnd).padding(end = 14.dp)
+                )
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text("单击：播放 / 暂停", color = Color(0xFF94A3B8), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text("双击：全屏 / 退出", color = Color(0xFF94A3B8), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text("滑停连发：${repeatHz}次/秒", color = Color(0xFF38BDF8), fontSize = 12.sp)
+                }
+            }
+        } else {
+            // 按键模式：复刻联想小手机简洁全屏纯色块排版
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1.3f),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FlatBlockBtn(
+                    text = "<<\n倒退${seekStepSec}秒",
+                    bg = Color(0xFF1E293B),
+                    fontSizeSp = 18f,
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    onClick = { fireKey("VIDEO_REWIND_$seekStepSec", "倒退${seekStepSec}秒") }
+                )
+                FlatBlockBtn(
+                    text = "播放/暂停",
+                    bg = Color(0xFF0284C7),
+                    fontSizeSp = 19f,
+                    modifier = Modifier.weight(1.12f).fillMaxHeight(),
+                    onClick = { fireKey("MEDIA_PLAY_PAUSE", "播放/暂停") }
+                )
+                FlatBlockBtn(
+                    text = ">>\n快进${seekStepSec}秒",
+                    bg = Color(0xFF1E293B),
+                    fontSizeSp = 18f,
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    onClick = { fireKey("VIDEO_FORWARD_$seekStepSec", "快进${seekStepSec}秒") }
+                )
+            }
 
-        Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-        // 第 2 行：上一集 | 全屏/退出(点按F / 长按ESC) | 静音 | 下一集
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(0.78f),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FlatBlockBtn(
-                text = "上一集",
-                bg = Color(0xFF1E293B),
-                fontSizeSp = 15f,
-                modifier = Modifier.weight(1f).fillMaxHeight(),
-                onClick = { fireKey("MEDIA_PREV", "上一集") }
-            )
-            FlatDualBlockBtn(
-                text = "全屏/退出",
-                bg = Color(0xFF1E293B),
-                fontSizeSp = 15f,
-                modifier = Modifier.weight(1.18f).fillMaxHeight(),
-                onTap = { fireKey("KEY_F", "全屏/退出") },
-                onLongPress = { fireKey("ESC", "退出全屏") }
-            )
-            FlatBlockBtn(
-                text = "静音",
-                bg = Color(0xFF334155),
-                fontSizeSp = 15f,
-                modifier = Modifier.weight(0.92f).fillMaxHeight(),
-                onClick = { fireKey("VOL_MUTE", "静音") }
-            )
-            FlatBlockBtn(
-                text = "下一集",
-                bg = Color(0xFF1E293B),
-                fontSizeSp = 15f,
-                modifier = Modifier.weight(1f).fillMaxHeight(),
-                onClick = { fireKey("MEDIA_NEXT", "下一集") }
-            )
-        }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(0.78f),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FlatBlockBtn(
+                    text = "上一集",
+                    bg = Color(0xFF1E293B),
+                    fontSizeSp = 15f,
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    onClick = { fireKey("MEDIA_PREV", "上一集") }
+                )
+                FlatDualBlockBtn(
+                    text = "全屏/退出",
+                    bg = Color(0xFF1E293B),
+                    fontSizeSp = 15f,
+                    modifier = Modifier.weight(1.18f).fillMaxHeight(),
+                    onTap = { fireKey("KEY_F", "全屏/退出") },
+                    onLongPress = { fireKey("ESC", "退出全屏") }
+                )
+                FlatBlockBtn(
+                    text = "静音",
+                    bg = Color(0xFF334155),
+                    fontSizeSp = 15f,
+                    modifier = Modifier.weight(0.92f).fillMaxHeight(),
+                    onClick = { fireKey("VOL_MUTE", "静音") }
+                )
+                FlatBlockBtn(
+                    text = "下一集",
+                    bg = Color(0xFF1E293B),
+                    fontSizeSp = 15f,
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    onClick = { fireKey("MEDIA_NEXT", "下一集") }
+                )
+            }
 
-        Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-        // 第 3 行：音量 -1 | 音量 +1（支持点按与按住连发）
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1.3f),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FlatRepeatBlockBtn(
-                text = "音量 -1",
-                bg = Color(0xFF92400E),
-                modifier = Modifier.weight(1f).fillMaxHeight(),
-                onStep = { fireKey("VOL_DOWN_1", "音量 -1") }
-            )
-            FlatRepeatBlockBtn(
-                text = "音量 +1",
-                bg = Color(0xFF065F46),
-                modifier = Modifier.weight(1f).fillMaxHeight(),
-                onStep = { fireKey("VOL_UP_1", "音量 +1") }
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1.3f),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FlatRepeatBlockBtn(
+                    text = "音量 -1",
+                    bg = Color(0xFF92400E),
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    onStep = { fireKey("VOL_DOWN_1", "音量 -1") }
+                )
+                FlatRepeatBlockBtn(
+                    text = "音量 +1",
+                    bg = Color(0xFF065F46),
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    onStep = { fireKey("VOL_UP_1", "音量 +1") }
+                )
+            }
         }
     }
 
@@ -375,9 +552,9 @@ internal fun MediaRemoteView(
             textContentColor = Color(0xFFE2E8F0),
             title = { Text("影音遥控设置", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Text("按键震动强度", fontSize = 13.sp, color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("按键与手势震动强度", fontSize = 13.sp, color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         MEDIA_VIBE_LEVELS.forEach { (ms, lbl) ->
                             val sel = vibeMs == ms
                             Box(
@@ -393,7 +570,7 @@ internal fun MediaRemoteView(
                                     .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(lbl, fontSize = 12.sp, color = Color(0xFFF8FAFC), fontWeight = FontWeight.Bold)
+                                Text(lbl, fontSize = 11.5.sp, color = Color(0xFFF8FAFC), fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -419,7 +596,28 @@ internal fun MediaRemoteView(
                             }
                         }
                     }
-                    Text("提示：点按「全屏/退出」发 F 键，长按发 ESC 强制退出。", fontSize = 11.5.sp, color = Color(0xFF94A3B8))
+
+                    Text("手势板滑停连发速度", fontSize = 13.sp, color = Color(0xFF94A3B8), fontWeight = FontWeight.Bold)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        MEDIA_REPEAT_HZ.forEach { (hz, lbl) ->
+                            val sel = repeatHz == hz
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (sel) Color(0xFF0284C7) else Color(0xFF1E293B))
+                                    .clickable {
+                                        repeatHz = hz
+                                        prefs.edit().putInt("media_repeat_hz", hz).apply()
+                                        vibeNow()
+                                    }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(lbl, fontSize = 11.5.sp, color = Color(0xFFF8FAFC), fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {

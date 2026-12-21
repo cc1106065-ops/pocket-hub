@@ -268,13 +268,13 @@ internal fun FullScreenPcTouchpadView(
                                             }
                                         } else if (!moved && !longFired) {
                                             if (secondTapArmed) {
-                                                // 快速双击抬起 -> 右键
+                                                // 快速双击抬起 -> 左键双击（看视频双击放大全屏 / 再双击缩小退出，桌面双击打开）
                                                 secondTapArmed = false
                                                 lastTapUpMs = 0L
                                                 pendingSingleClickJob?.cancel()
                                                 vibe(22L)
-                                                RemoteControlServer.sendMouseBtn("right", "click")
-                                                showPopup("✓ 双击右键")
+                                                RemoteControlServer.sendMouseBtn("left", "dblclick")
+                                                showPopup("✓ 左键双击")
                                             } else {
                                                 // 单击等待 220ms 窗口确认不是双击或双击拖拽
                                                 lastTapUpMs = SystemClock.uptimeMillis()

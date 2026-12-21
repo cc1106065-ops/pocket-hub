@@ -12,8 +12,8 @@ android {
         applicationId = "com.pockethub.remote"
         minSdk = 24
         targetSdk = 34
-        versionCode = 46
-        versionName = "2.0.15"
+        versionCode = 48
+        versionName = "2.0.17"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
@@ -29,6 +29,8 @@ android {
             keyPassword = "focusflow2026"
             enableV1Signing = true
             enableV2Signing = true
+            enableV3Signing = false
+            enableV4Signing = false
         }
     }
 

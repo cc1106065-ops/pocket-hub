@@ -58,6 +58,11 @@ jobs:
           PC_CODE=$(grep -E 'CURRENT_VERSION_CODE\s*=' pc-input/PocketHubInput.cs | head -n 1 | grep -oE '[0-9]+' || echo 1)
           PC_NAME=$(grep -E 'CURRENT_VERSION_NAME\s*=' pc-input/PocketHubInput.cs | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || echo "1.0.0")
           cp remoteapp/build/outputs/apk/debug/remoteapp-debug.apk RemoteControl.apk
+          APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ] && [ -f "app/pockethub.jks" ]; then
+            "$APKSIGNER" sign --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled false --v4-signing-enabled false --ks app/pockethub.jks --ks-key-alias focusflow --ks-pass pass:focusflow2026 --key-pass pass:focusflow2026 RemoteControl.apk
+            "$APKSIGNER" verify --verbose RemoteControl.apk | head -n 10 || true
+          fi
           cp app/build/outputs/apk/debug/app-debug.apk PocketHub.apk
           cp camapp/build/outputs/apk/debug/camapp-debug.apk MonitorApp.apk
           cp printapp/build/outputs/apk/debug/printapp-debug.apk DirectPrint.apk

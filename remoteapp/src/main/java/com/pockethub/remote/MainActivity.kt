@@ -105,24 +105,21 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 }
             }
 
-            // 实体摇晃切换：影音/远控/向日葵 -> 全屏触摸板；全屏触摸板 -> 回到远控（或向日葵）
+            // 实体摇晃三界面循环：远控(0) -> 影音(4) -> 全屏板(3) -> 远控(0)
             onShakeTriggered = {
                 if (activeSystem == 2) {
                     vibrateMaxSwitch(false)
                     switchSystem(0)
                     Toast.makeText(this@MainActivity, "📳 已甩动退出：平板光标模式", Toast.LENGTH_SHORT).show()
                 } else if (prefs.getBoolean("shake_switch_enabled", true)) {
-                    if (activeSystem == 3) {
-                        val back = if (lastShakeBackSystem == 1) 1 else 0
-                        vibrateMaxSwitch(back == 1)
-                        switchSystem(back)
-                        val tip = if (back == 1) "📳 已甩动回到：向日葵控屏" else "📳 已甩动回到：主远控"
-                        Toast.makeText(this@MainActivity, tip, Toast.LENGTH_SHORT).show()
-                    } else {
-                        vibrateMaxSwitch(false)
-                        switchSystem(3)
-                        Toast.makeText(this@MainActivity, "📳 已甩动切至：全屏触摸板", Toast.LENGTH_SHORT).show()
+                    val (next, tip) = when (activeSystem) {
+                        0 -> 4 to "📳 已甩动切至：影音遥控"
+                        4 -> 3 to "📳 已甩动切至：全屏触摸板"
+                        else -> 0 to "📳 已甩动切至：主远控"
                     }
+                    vibrateMaxSwitch(next == 3)
+                    switchSystem(next)
+                    Toast.makeText(this@MainActivity, tip, Toast.LENGTH_SHORT).show()
                 }
             }
 
