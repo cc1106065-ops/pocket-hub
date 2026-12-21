@@ -455,13 +455,14 @@ public final class MainActivity extends Activity {
                     attempt++;
                     String urlStr = MIRROR_PREFIXES[selectedMirrorIdx] + item.rawUrl;
                     long existingLen = partFile.exists() ? partFile.length() : 0L;
+                    final long existSnap = existingLen;
                     final int attSnap = attempt;
                     final String mirrorSnap = MIRROR_NAMES[selectedMirrorIdx];
                     ui.post(new Runnable() {
                         @Override
                         public void run() {
                             tvEtaAndStatus.setText("正在连接 " + mirrorSnap + " (第 " + attSnap + " 次)...");
-                            appendLog("连接 " + mirrorSnap + (existingLen > 0 ? String.format(Locale.US, " [续传 %.2f MB]", existingLen / (1024.0 * 1024.0)) : ""));
+                            appendLog("连接 " + mirrorSnap + (existSnap > 0 ? String.format(Locale.US, " [续传 %.2f MB]", existSnap / (1024.0 * 1024.0)) : ""));
                         }
                     });
 
@@ -503,7 +504,7 @@ public final class MainActivity extends Activity {
                         }
 
                         boolean isResume = (code == 206 && existingLen > 0L);
-                        long contentLen = conn.getContentLengthLong();
+                        long contentLen = parseContentLength(conn);
                         long totalBytes;
                         if (isResume) {
                             totalBytes = parseTotalFromContentRange(conn.getHeaderField("Content-Range"));
@@ -646,6 +647,16 @@ public final class MainActivity extends Activity {
                 });
             }
         }, "Apk-Downloader").start();
+    }
+
+    private static long parseContentLength(HttpURLConnection conn) {
+        try {
+            String h = conn.getHeaderField("Content-Length");
+            if (h != null && h.trim().length() > 0) {
+                return Long.parseLong(h.trim());
+            }
+        } catch (Throwable ignored) {}
+        return (long) conn.getContentLength();
     }
 
     private static long parseTotalFromContentRange(String header) {
