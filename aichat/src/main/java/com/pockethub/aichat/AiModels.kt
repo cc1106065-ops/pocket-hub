@@ -93,7 +93,9 @@ internal data class AiGlobalSettings(
     val contextTurns: Int = 12,
     val maxTokens: Int = 4096,
     val darkMode: Boolean = false,
-    val fontScalePct: Int = 100
+    val fontScalePct: Int = 100,
+    val bodyFontWeight: Int = 500,
+    val boldFontWeight: Int = 900
 )
 
 internal data class AiAppStateData(
@@ -356,7 +358,9 @@ internal object AiStore {
                 contextTurns = so.optInt("contextTurns", 12),
                 maxTokens = so.optInt("maxTokens", 4096),
                 darkMode = so.optBoolean("darkMode", false),
-                fontScalePct = so.optInt("fontScalePct", 100).coerceIn(50, 150)
+                fontScalePct = so.optInt("fontScalePct", 100).coerceIn(50, 150),
+                bodyFontWeight = so.optInt("bodyFontWeight", 500).coerceIn(300, 800),
+                boldFontWeight = so.optInt("boldFontWeight", 900).coerceIn(600, 900)
             )
             AiAppStateData(providers, assistants, sessions, settings)
         }.getOrElse {
@@ -450,6 +454,8 @@ internal object AiStore {
                 put("maxTokens", data.settings.maxTokens)
                 put("darkMode", data.settings.darkMode)
                 put("fontScalePct", data.settings.fontScalePct)
+                put("bodyFontWeight", data.settings.bodyFontWeight)
+                put("boldFontWeight", data.settings.boldFontWeight)
             })
 
             val tmp = File(context.filesDir, "$FILE_NAME.tmp")

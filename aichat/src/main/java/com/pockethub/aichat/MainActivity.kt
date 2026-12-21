@@ -40,6 +40,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -95,7 +97,10 @@ internal fun AiChatRootScreen() {
     var appData by remember { mutableStateOf(AiStore.load(ctx)) }
     SideEffect {
         aiIsDarkTheme = appData.settings.darkMode
+        aiBodyFontWeight = appData.settings.bodyFontWeight
+        aiBoldFontWeight = appData.settings.boldFontWeight
     }
+    var showAttachMenu by remember { mutableStateOf(false) }
     var activeSessionId by remember {
         mutableStateOf(appData.sessions.firstOrNull()?.id.orEmpty())
     }
@@ -426,7 +431,7 @@ internal fun AiChatRootScreen() {
                             Spacer(Modifier.width(8.dp))
                             Column {
                                 Text("AI软件", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                Text("v1.0 · 多模型工作台", color = TextSecondary, fontSize = 10.sp)
+                                Text("v1.4 · 多模型工作台", color = TextSecondary, fontSize = 10.sp)
                             }
                         }
                         SmallChipButton("＋ 新对话", AccentBlue) {
@@ -626,34 +631,34 @@ internal fun AiChatRootScreen() {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(SurfaceDark)
-                        .border(0.5.dp, BorderDark)
+                        .background(BgDark)
                         .statusBarsPadding()
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(CardDark)
+                            .size(38.dp)
+                            .clip(CircleShape)
                             .clickable { scope.launch { drawerState.open() } },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("☰", color = TextPrimary, fontSize = 16.sp)
+                        Text(
+                            "=",
+                            color = TextPrimary,
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Normal
+                        )
                     }
 
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(6.dp))
 
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .height(34.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(CardDark)
-                            .border(1.dp, if (compareEnabled) AccentTeal else BorderDark, RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(12.dp))
                             .clickable { showModelDialog = true }
-                            .padding(horizontal = 10.dp),
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
@@ -663,13 +668,33 @@ internal fun AiChatRootScreen() {
                                 activeModel
                             },
                             color = TextPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f, fill = false)
                         )
-                        Text(" ▾", color = AccentCyan, fontSize = 12.sp)
+                        Text(" ▾", color = TextSecondary, fontSize = 14.sp)
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .clickable { createNewSession() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("✎", color = TextPrimary, fontSize = 18.sp)
+                    }
+                    Spacer(Modifier.width(2.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .clickable { showParamsDialog = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("···", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             },
@@ -677,39 +702,65 @@ internal fun AiChatRootScreen() {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(SurfaceDark)
-                        .border(0.5.dp, BorderDark)
+                        .background(Color.Transparent)
                         .navigationBarsPadding()
                         .imePadding()
-                        .padding(start = 8.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
                 ) {
+                    if (showAttachMenu) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(bottom = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SmallChipButton("🖼 图片", Color(0xFF334155)) {
+                                showAttachMenu = false
+                                imagePicker.launch("image/*")
+                            }
+                            SmallChipButton("📎 文件", Color(0xFF334155)) {
+                                showAttachMenu = false
+                                filePicker.launch("*/*")
+                            }
+                            SmallChipButton("⚙ 字体/粗细", AccentBlue) {
+                                showAttachMenu = false
+                                showParamsDialog = true
+                            }
+                            SmallChipButton("🤖 助手", Color(0xFF334155)) {
+                                showAttachMenu = false
+                                showAssistantDialog = true
+                            }
+                        }
+                    }
+
                     if (pendingAttachments.isNotEmpty()) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState())
-                                .padding(bottom = 6.dp),
+                                .padding(bottom = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             pendingAttachments.forEachIndexed { idx, att ->
                                 Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(Color(0xFF1E293B))
-                                        .border(1.dp, AccentCyan, RoundedCornerShape(8.dp))
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(CardDark)
+                                        .border(1.dp, BorderDark, RoundedCornerShape(14.dp))
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
                                         (if (att.isImage) "🖼 " else "📎 ") + att.name.take(16),
                                         color = TextPrimary,
-                                        fontSize = 11.sp
+                                        fontSize = 11.5.sp
                                     )
                                     Spacer(Modifier.width(6.dp))
                                     Text(
                                         "✕",
                                         color = AccentRose,
-                                        fontSize = 11.sp,
+                                        fontSize = 11.5.sp,
                                         modifier = Modifier.clickable {
                                             pendingAttachments = pendingAttachments.filterIndexed { i, _ -> i != idx }
                                         }
@@ -720,25 +771,46 @@ internal fun AiChatRootScreen() {
                     }
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Bottom
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .shadow(elevation = 6.dp, shape = RoundedCornerShape(28.dp), clip = false)
+                            .clip(RoundedCornerShape(28.dp))
+                            .background(GeminiPillBg)
+                            .border(1.dp, BorderDark, RoundedCornerShape(28.dp))
+                            .padding(start = 8.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
                             modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .clickable { showAttachMenu = !showAttachMenu },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                if (showAttachMenu) "×" else "+",
+                                color = TextPrimary,
+                                fontSize = 23.sp,
+                                fontWeight = FontWeight.Light
+                            )
+                        }
+
+                        Spacer(Modifier.width(4.dp))
+
+                        Box(
+                            modifier = Modifier
                                 .weight(1f)
-                                .defaultMinSize(minHeight = 34.dp)
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(CardDark)
-                                .border(1.dp, BorderDark, RoundedCornerShape(18.dp))
-                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                                .defaultMinSize(minHeight = 36.dp)
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
                             contentAlignment = Alignment.CenterStart
                         ) {
                             if (inputText.isEmpty()) {
                                 Text(
-                                    "给 AI 发消息...",
-                                    fontSize = 13.sp,
+                                    "问问 $activeModel...",
+                                    fontSize = 15.sp,
                                     color = TextSecondary,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             BasicTextField(
@@ -746,30 +818,38 @@ internal fun AiChatRootScreen() {
                                 onValueChange = { inputText = it },
                                 textStyle = TextStyle(
                                     color = TextPrimary,
-                                    fontSize = 13.5.sp,
-                                    lineHeight = 19.sp
+                                    fontSize = 15.sp,
+                                    lineHeight = 22.sp,
+                                    fontWeight = toComposeFontWeight(aiBodyFontWeight)
                                 ),
                                 cursorBrush = SolidColor(AccentBlue),
-                                maxLines = 4,
+                                maxLines = 5,
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
+
                         Spacer(Modifier.width(6.dp))
+
                         Box(
                             modifier = Modifier
-                                .height(34.dp)
-                                .clip(RoundedCornerShape(17.dp))
-                                .background(if (isGenerating) AccentRose else AccentBlue)
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isGenerating) {
+                                        if (aiIsDarkTheme) Color(0xFF3C2528) else Color(0xFFFDE8E8)
+                                    } else {
+                                        GeminiSendBg
+                                    }
+                                )
                                 .clickable {
                                     if (isGenerating) stopGeneration() else sendUserMessage()
-                                }
-                                .padding(horizontal = 12.dp),
+                                },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                if (isGenerating) "停止" else "发送",
-                                color = Color.White,
-                                fontSize = 12.5.sp,
+                                if (isGenerating) "■" else "↑",
+                                color = if (isGenerating) AccentRose else GeminiSendFg,
+                                fontSize = if (isGenerating) 14.sp else 20.sp,
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -899,6 +979,9 @@ internal fun AiChatRootScreen() {
             onLiveFontScale = { pct ->
                 persist(appData.copy(settings = appData.settings.copy(fontScalePct = pct)))
             },
+            onLiveFontWeight = { bw, bdw ->
+                persist(appData.copy(settings = appData.settings.copy(bodyFontWeight = bw, boldFontWeight = bdw)))
+            },
             onSave = { nextSettings ->
                 persist(appData.copy(settings = nextSettings))
             }
@@ -944,71 +1027,87 @@ private fun WelcomeEmptyState(
     onOpenProviders: () -> Unit,
     onQuickPrompt: (String) -> Unit
 ) {
-    Column(
+    val bottomGlow = if (aiIsDarkTheme) {
+        Brush.verticalGradient(
+            colors = listOf(Color.Transparent, Color.Transparent, Color(0x181A73E8), Color(0x281A73E8))
+        )
+    } else {
+        Brush.verticalGradient(
+            colors = listOf(Color.Transparent, Color.Transparent, Color(0x1AE8F0FE), Color(0x45C2E7FF))
+        )
+    }
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .padding(20.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+            .background(bottomGlow)
     ) {
-        Box(
+        Column(
             modifier = Modifier
-                .size(68.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(AccentBlue),
-            contentAlignment = Alignment.Center
+                .fillMaxSize()
+                .padding(horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
-            Text("问", color = Color.White, fontSize = 36.sp, fontWeight = FontWeight.ExtraBold)
-        }
-        Spacer(Modifier.height(12.dp))
-        Text("AI软件 · 随身多模型工作台", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "当前：${provider.name} / $model · 助手：${assistant.name}",
-            color = TextSecondary,
-            fontSize = 12.sp
-        )
-
-        if (provider.apiKey.isBlank()) {
+            Text(
+                text = "✦",
+                style = TextStyle(
+                    fontSize = 54.sp,
+                    fontWeight = FontWeight.Bold,
+                    brush = Brush.linearGradient(
+                        colors = listOf(
+                            Color(0xFF4285F4),
+                            Color(0xFF34A853),
+                            Color(0xFFFBBC05),
+                            Color(0xFFEA4335)
+                        )
+                    )
+                )
+            )
             Spacer(Modifier.height(14.dp))
-            Row(
+            Text(
+                "有什么可以帮你？",
+                style = TextStyle(
+                    color = TextPrimary,
+                    fontSize = 24.sp,
+                    fontWeight = toComposeFontWeight(aiBoldFontWeight),
+                    shadow = weightBoostShadow(aiBoldFontWeight, TextPrimary)
+                )
+            )
+            Spacer(Modifier.height(8.dp))
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (aiIsDarkTheme) Color(0xFF2B1D0E) else Color(0xFFFEF3C7))
-                    .border(1.dp, AccentAmber, RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(if (aiIsDarkTheme) CardDark else Color(0xFFF6F8FA))
+                    .border(1.dp, BorderDark, RoundedCornerShape(20.dp))
                     .clickable(onClick = onOpenProviders)
-                    .padding(12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("尚未配置 ${provider.name} 的 API Key", color = AccentAmber, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                    Text("点此填入 DeepSeek / Gemini / OpenAI 等任意密钥即可开始对话", color = if (aiIsDarkTheme) Color(0xFFFDE68A) else Color(0xFF92400E), fontSize = 11.sp)
-                }
-                Text("去配置 →", color = AccentAmber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "${provider.name} · $model",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
             }
-        }
 
-        Spacer(Modifier.height(18.dp))
-        val quickPrompts = listOf(
-            "帮我写一段高效清晰的 Python 脚本来批量整理文件",
-            "对比 DeepSeek、Gemini 和 GPT 各自最擅长的场景",
-            "帮我把这段想法润色成逻辑清晰、有说服力的表达",
-            "用通俗的比喻讲清楚 Transformer 注意力机制"
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            quickPrompts.forEach { q ->
-                Box(
+            if (provider.apiKey.isBlank()) {
+                Spacer(Modifier.height(16.dp))
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(CardDark)
-                        .border(1.dp, BorderDark, RoundedCornerShape(10.dp))
-                        .clickable { onQuickPrompt(q) }
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (aiIsDarkTheme) Color(0xFF2B1D0E) else Color(0xFFFEF3C7))
+                        .border(1.dp, AccentAmber, RoundedCornerShape(16.dp))
+                        .clickable(onClick = onOpenProviders)
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(q, color = TextPrimary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("尚未配置 ${provider.name} 的 API Key", color = AccentAmber, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        Text("点此填入密钥即可开始对话", color = if (aiIsDarkTheme) Color(0xFFFDE68A) else Color(0xFF92400E), fontSize = 11.sp)
+                    }
+                    Text("去配置 →", color = AccentAmber, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -1026,36 +1125,37 @@ private fun ChatMessageCard(
     val isUser = msg.role == "user"
     var expandReasoning by remember(msg.id) { mutableStateOf(false) }
     var showUserActions by remember(msg.id) { mutableStateOf(false) }
+    var showAiMore by remember(msg.id) { mutableStateOf(false) }
 
     if (isUser) {
-        // 正版 ChatGPT 用户消息样式：右对齐、自适应内容宽度、浅灰圆角气泡，点一下才展开操作
+        // Gemini 风格用户消息：右对齐柔和圆角浅灰气泡，点击展开极简操作
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 2.dp, bottom = 4.dp),
+                .padding(top = 4.dp, bottom = 6.dp),
             horizontalAlignment = Alignment.End
         ) {
             Column(
                 modifier = Modifier
-                    .widthIn(max = 290.dp)
-                    .clip(RoundedCornerShape(18.dp))
+                    .widthIn(max = 300.dp)
+                    .clip(RoundedCornerShape(22.dp))
                     .background(CardDark)
                     .clickable { showUserActions = !showUserActions }
-                    .padding(horizontal = 14.dp, vertical = 9.dp)
+                    .padding(horizontal = 16.dp, vertical = 11.dp)
             ) {
                 if (msg.attachments.isNotEmpty()) {
                     Row(
                         modifier = Modifier
                             .horizontalScroll(rememberScrollState())
-                            .padding(bottom = 4.dp),
+                            .padding(bottom = 5.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         msg.attachments.forEach { att ->
                             Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
+                                    .clip(RoundedCornerShape(8.dp))
                                     .background(BorderDark)
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
                             ) {
                                 Text(
                                     (if (att.isImage) "🖼 " else "📎 ") + att.name,
@@ -1068,68 +1168,72 @@ private fun ChatMessageCard(
                 }
                 Text(
                     text = msg.content,
-                    color = TextPrimary,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp
+                    style = TextStyle(
+                        color = TextPrimary,
+                        fontSize = 15.sp,
+                        lineHeight = 22.sp,
+                        fontWeight = toComposeFontWeight(aiBodyFontWeight),
+                        shadow = weightBoostShadow(aiBodyFontWeight, TextPrimary)
+                    )
                 )
             }
             if (showUserActions) {
                 Row(
-                    modifier = Modifier.padding(top = 4.dp, end = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    modifier = Modifier.padding(top = 5.dp, end = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
                         "复制",
                         color = TextSecondary,
-                        fontSize = 11.sp,
+                        fontSize = 12.sp,
                         modifier = Modifier.clickable { showUserActions = false; onCopy() }
                     )
                     Text(
                         "编辑",
                         color = TextSecondary,
-                        fontSize = 11.sp,
+                        fontSize = 12.sp,
                         modifier = Modifier.clickable { showUserActions = false; onEditResend() }
                     )
                     Text(
                         "删除",
                         color = AccentRose,
-                        fontSize = 11.sp,
+                        fontSize = 12.sp,
                         modifier = Modifier.clickable { showUserActions = false; onDelete() }
                     )
                 }
             }
         }
     } else {
-        // 正版 ChatGPT AI 回复样式：无边框全宽干净正文 + 底部极简淡灰小操作栏
+        // Gemini 风格 AI 回复：无边框纯净排版 + 底部只留「全部复制」与可选「···」
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 2.dp, vertical = 4.dp)
+                .padding(horizontal = 4.dp, vertical = 6.dp)
         ) {
             if (msg.reasoning.isNotBlank()) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 6.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(CardDark)
+                        .padding(bottom = 8.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(ReasoningBg)
                         .clickable { expandReasoning = !expandReasoning }
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
                     val secStr = if (msg.thinkingMs > 0) String.format(" (%.1fs)", msg.thinkingMs / 1000.0) else ""
                     Text(
                         text = (if (expandReasoning) "▾ " else "▸ ") + "已思考$secStr",
-                        color = TextSecondary,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium
+                        color = ReasoningTitle,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                     if (expandReasoning) {
-                        Spacer(Modifier.height(4.dp))
+                        Spacer(Modifier.height(5.dp))
                         Text(
                             msg.reasoning,
                             color = TextSecondary,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.5.sp
                         )
                     }
                 }
@@ -1141,29 +1245,56 @@ private fun ChatMessageCard(
                 AiMarkdownView(text = msg.content, modifier = Modifier.fillMaxWidth())
             }
 
-            Row(
-                modifier = Modifier.padding(top = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "复制",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    modifier = Modifier.clickable(onClick = onCopy)
-                )
-                Text(
-                    "重试",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    modifier = Modifier.clickable(onClick = onRegenerate)
-                )
-                Text(
-                    "删除",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    modifier = Modifier.clickable(onClick = onDelete)
-                )
+            if (msg.content.isNotBlank()) {
+                Row(
+                    modifier = Modifier.padding(top = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(CardDark)
+                            .clickable(onClick = onCopy)
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            "❐ 全部复制",
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { showAiMore = !showAiMore }
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            "···",
+                            color = TextSecondary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    if (showAiMore) {
+                        Text(
+                            "重新生成",
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            modifier = Modifier.clickable { showAiMore = false; onRegenerate() }
+                        )
+                        Text(
+                            "删除",
+                            color = AccentRose,
+                            fontSize = 12.sp,
+                            modifier = Modifier.clickable { showAiMore = false; onDelete() }
+                        )
+                    }
+                }
             }
         }
     }

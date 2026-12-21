@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -68,7 +69,15 @@ private fun splitBlocks(src: String): List<MdBlock> {
     return out
 }
 
-private fun parseInlineMd(raw: String, accent: Color): AnnotatedString {
+private fun parseInlineMd(
+    raw: String,
+    textColor: Color,
+    codeFg: Color,
+    codeBg: Color,
+    boldWeightInt: Int
+): AnnotatedString {
+    val boldWeight = toComposeFontWeight(boldWeightInt)
+    val boldShadow = weightBoostShadow(boldWeightInt, textColor)
     return buildAnnotatedString {
         raw.lines().forEachIndexed { lineIdx, rawLine ->
             if (lineIdx > 0) append('\n')
@@ -82,8 +91,15 @@ private fun parseInlineMd(raw: String, accent: Color): AnnotatedString {
                 trimmed.startsWith("- ") || trimmed.startsWith("* ") -> { line = "• " + trimmed.drop(2) }
             }
             if (headingScale > 0) {
-                val sz = when (headingScale) { 1 -> 17.sp; 2 -> 15.5.sp; else -> 14.5.sp }
-                withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = sz, color = accent)) {
+                val sz = when (headingScale) { 1 -> 18.sp; 2 -> 16.5.sp; else -> 15.5.sp }
+                withStyle(
+                    SpanStyle(
+                        fontWeight = boldWeight,
+                        fontSize = sz,
+                        color = textColor,
+                        shadow = boldShadow
+                    )
+                ) {
                     append(line.replace("**", ""))
                 }
                 return@forEachIndexed
@@ -94,7 +110,13 @@ private fun parseInlineMd(raw: String, accent: Color): AnnotatedString {
                     line.startsWith("**", i) -> {
                         val end = line.indexOf("**", i + 2)
                         if (end > i + 2) {
-                            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                            withStyle(
+                                SpanStyle(
+                                    fontWeight = boldWeight,
+                                    color = textColor,
+                                    shadow = boldShadow
+                                )
+                            ) {
                                 append(line.substring(i + 2, end))
                             }
                             i = end + 2
@@ -105,7 +127,15 @@ private fun parseInlineMd(raw: String, accent: Color): AnnotatedString {
                     line[i] == '`' -> {
                         val end = line.indexOf('`', i + 1)
                         if (end > i + 1) {
-                            withStyle(SpanStyle(fontFamily = FontFamily.Monospace, color = Color(0xFF7DD3FC), background = Color(0xFF1E293B))) {
+                            withStyle(
+                                SpanStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    color = codeFg,
+                                    background = codeBg,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            ) {
                                 append(" ${line.substring(i + 1, end)} ")
                             }
                             i = end + 1
@@ -140,35 +170,44 @@ internal fun AiMarkdownView(
 ) {
     val ctx = LocalContext.current
     val blocks = splitBlocks(text)
+    val bodyW = aiBodyFontWeight
+    val boldW = aiBoldFontWeight
+    val bodyColor = TextPrimary
+    val bodyShadow = weightBoostShadow(bodyW, bodyColor)
+    val codeBgColor = if (aiIsDarkTheme) Color(0xFF1E1F20) else Color(0xFFF4F6F8)
+    val codeHeaderBg = if (aiIsDarkTheme) Color(0xFF282A2C) else Color(0xFFE9EEF6)
+    val codeTextColor = if (aiIsDarkTheme) Color(0xFFE3E3E3) else Color(0xFF1F1F1F)
+
     SelectionContainer {
-        Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             blocks.forEach { block ->
                 if (block.isCode) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFF060B14))
-                            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(codeBgColor)
+                            .border(1.dp, BorderDark, RoundedCornerShape(12.dp))
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(Color(0xFF0F172A))
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                                .background(codeHeaderBg)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = block.lang.ifBlank { "code" },
-                                color = Color(0xFF94A3B8),
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
+                                color = TextSecondary,
+                                fontSize = 11.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium
                             )
                             Text(
                                 text = "复制代码",
-                                color = AccentCyan,
-                                fontSize = 11.sp,
+                                color = AccentBlue,
+                                fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.clickable {
                                     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -181,23 +220,33 @@ internal fun AiMarkdownView(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState())
-                                .padding(10.dp)
+                                .padding(12.dp)
                         ) {
                             Text(
                                 text = block.text,
-                                color = Color(0xFFE2E8F0),
-                                fontSize = 12.sp,
-                                lineHeight = 18.sp,
+                                color = codeTextColor,
+                                fontSize = 12.5.sp,
+                                lineHeight = 19.sp,
                                 fontFamily = FontFamily.Monospace
                             )
                         }
                     }
                 } else {
                     Text(
-                        text = parseInlineMd(block.text, AccentCyan),
-                        color = TextPrimary,
-                        fontSize = 14.5.sp,
-                        lineHeight = 22.sp
+                        text = parseInlineMd(
+                            raw = block.text,
+                            textColor = bodyColor,
+                            codeFg = InlineCodeFg,
+                            codeBg = InlineCodeBg,
+                            boldWeightInt = boldW
+                        ),
+                        style = TextStyle(
+                            color = bodyColor,
+                            fontSize = 15.5.sp,
+                            lineHeight = 24.5.sp,
+                            fontWeight = toComposeFontWeight(bodyW),
+                            shadow = bodyShadow
+                        )
                     )
                 }
             }

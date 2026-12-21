@@ -19,9 +19,15 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -33,22 +39,61 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 
 internal var aiIsDarkTheme by mutableStateOf(false)
-internal val BgDark: Color get() = if (aiIsDarkTheme) Color(0xFF212121) else Color(0xFFFFFFFF)
-internal val SurfaceDark: Color get() = if (aiIsDarkTheme) Color(0xFF171717) else Color(0xFFFFFFFF)
-internal val CardDark: Color get() = if (aiIsDarkTheme) Color(0xFF2F2F2F) else Color(0xFFF4F4F4)
-internal val BorderDark: Color get() = if (aiIsDarkTheme) Color(0xFF24324F) else Color(0xFFCBD5E1)
-internal val AccentCyan: Color get() = if (aiIsDarkTheme) Color(0xFF38BDF8) else Color(0xFF0284C7)
-internal val AccentBlue = Color(0xFF2563EB)
+internal var aiBodyFontWeight by mutableIntStateOf(500)
+internal var aiBoldFontWeight by mutableIntStateOf(900)
+
+internal fun toComposeFontWeight(w: Int): FontWeight = when (w.coerceIn(300, 900)) {
+    in 0..349 -> FontWeight.Light
+    in 350..449 -> FontWeight.Normal
+    in 450..549 -> FontWeight.Medium
+    in 550..649 -> FontWeight.SemiBold
+    in 650..749 -> FontWeight.Bold
+    in 750..849 -> FontWeight.ExtraBold
+    else -> FontWeight.Black
+}
+
+internal fun weightBoostShadow(weight: Int, textColor: Color): Shadow? {
+    return when {
+        weight >= 900 -> Shadow(color = textColor.copy(alpha = 0.88f), offset = Offset(1.05f, 0.35f), blurRadius = 0.35f)
+        weight >= 800 -> Shadow(color = textColor.copy(alpha = 0.68f), offset = Offset(0.70f, 0.20f), blurRadius = 0.25f)
+        weight >= 600 && weight < 700 -> Shadow(color = textColor.copy(alpha = 0.45f), offset = Offset(0.45f, 0f), blurRadius = 0.20f)
+        weight >= 500 && weight < 600 -> Shadow(color = textColor.copy(alpha = 0.32f), offset = Offset(0.32f, 0f), blurRadius = 0.15f)
+        else -> null
+    }
+}
+
+internal fun fontWeightLabel(w: Int): String = when (w) {
+    300 -> "300 细"
+    400 -> "400 常规"
+    500 -> "500 偏粗"
+    600 -> "600 半粗"
+    700 -> "700 粗"
+    800 -> "800 特粗"
+    900 -> "900 超粗黑"
+    else -> "$w"
+}
+
+internal val BgDark: Color get() = if (aiIsDarkTheme) Color(0xFF131314) else Color(0xFFFFFFFF)
+internal val SurfaceDark: Color get() = if (aiIsDarkTheme) Color(0xFF1E1F20) else Color(0xFFFFFFFF)
+internal val CardDark: Color get() = if (aiIsDarkTheme) Color(0xFF282A2C) else Color(0xFFF0F4F9)
+internal val BorderDark: Color get() = if (aiIsDarkTheme) Color(0xFF333537) else Color(0xFFE3E7EE)
+internal val AccentCyan: Color get() = if (aiIsDarkTheme) Color(0xFF8AB4F8) else Color(0xFF1A73E8)
+internal val AccentBlue = Color(0xFF1A73E8)
 internal val AccentTeal = Color(0xFF0D9488)
 internal val AccentAmber = Color(0xFFD97706)
 internal val AccentRose = Color(0xFFE11D48)
-internal val TextPrimary: Color get() = if (aiIsDarkTheme) Color(0xFFF8FAFC) else Color(0xFF0F172A)
-internal val TextSecondary: Color get() = if (aiIsDarkTheme) Color(0xFF94A3B8) else Color(0xFF475569)
-internal val ChipIdleBg: Color get() = if (aiIsDarkTheme) Color(0xFF1E293B) else Color(0xFF334155)
-internal val ActiveCardBg: Color get() = if (aiIsDarkTheme) Color(0xFF172542) else Color(0xFFE0F2FE)
-internal val ReasoningBg: Color get() = if (aiIsDarkTheme) Color(0xFF0E172A) else Color(0xFFF5F3FF)
-internal val ReasoningBorder: Color get() = if (aiIsDarkTheme) Color(0xFF312E81) else Color(0xFFC4B5FD)
-internal val ReasoningTitle: Color get() = if (aiIsDarkTheme) Color(0xFFA78BFA) else Color(0xFF6D28D9)
+internal val TextPrimary: Color get() = if (aiIsDarkTheme) Color(0xFFE3E3E3) else Color(0xFF1F1F1F)
+internal val TextSecondary: Color get() = if (aiIsDarkTheme) Color(0xFF9AA0A6) else Color(0xFF5F6368)
+internal val ChipIdleBg: Color get() = if (aiIsDarkTheme) Color(0xFF282A2C) else Color(0xFF3C4043)
+internal val ActiveCardBg: Color get() = if (aiIsDarkTheme) Color(0xFF1F2D42) else Color(0xFFE8F0FE)
+internal val ReasoningBg: Color get() = if (aiIsDarkTheme) Color(0xFF1E1F20) else Color(0xFFF3F6FC)
+internal val ReasoningBorder: Color get() = if (aiIsDarkTheme) Color(0xFF3C4043) else Color(0xFFD2E3FC)
+internal val ReasoningTitle: Color get() = if (aiIsDarkTheme) Color(0xFFA8C7FA) else Color(0xFF1967D2)
+internal val GeminiPillBg: Color get() = if (aiIsDarkTheme) Color(0xFF1E1F20) else Color(0xFFFFFFFF)
+internal val GeminiSendBg: Color get() = if (aiIsDarkTheme) Color(0xFF004A77) else Color(0xFFC2E7FF)
+internal val GeminiSendFg: Color get() = if (aiIsDarkTheme) Color(0xFFC2E7FF) else Color(0xFF001D35)
+internal val InlineCodeBg: Color get() = if (aiIsDarkTheme) Color(0xFF2B2D30) else Color(0xFFF0F2F5)
+internal val InlineCodeFg: Color get() = if (aiIsDarkTheme) Color(0xFFE3E3E3) else Color(0xFF3C4043)
 
 @Composable
 internal fun ProviderManagerDialog(
@@ -738,6 +783,7 @@ internal fun ParamsTuningDialog(
     onNewSession: () -> Unit,
     onRequestAllPermissions: () -> Unit,
     onLiveFontScale: (Int) -> Unit,
+    onLiveFontWeight: (Int, Int) -> Unit,
     onSave: (AiGlobalSettings) -> Unit
 ) {
     var temp by remember { mutableStateOf(settings.temperature) }
@@ -749,6 +795,8 @@ internal fun ParamsTuningDialog(
     var effort by remember { mutableStateOf(settings.reasoningEffort) }
     var dark by remember { mutableStateOf(settings.darkMode) }
     var fontPct by remember { mutableIntStateOf(settings.fontScalePct.coerceIn(50, 150)) }
+    var bodyWeight by remember { mutableIntStateOf(settings.bodyFontWeight.coerceIn(300, 800)) }
+    var boldWeight by remember { mutableIntStateOf(settings.boldFontWeight.coerceIn(600, 900)) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -800,6 +848,74 @@ internal fun ParamsTuningDialog(
                     SmallChipButton("+5%", Color(0xFF334155)) {
                         fontPct = (fontPct + 5).coerceIn(50, 150)
                         onLiveFontScale(fontPct)
+                    }
+                }
+
+                Spacer(Modifier.height(4.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(CardDark)
+                        .border(1.dp, BorderDark, RoundedCornerShape(12.dp))
+                        .padding(10.dp)
+                ) {
+                    val previewColor = TextPrimary
+                    Text(
+                        text = buildAnnotatedString {
+                            append("实时预览：普通正文效果，")
+                            withStyle(
+                                SpanStyle(
+                                    fontWeight = toComposeFontWeight(boldWeight),
+                                    color = previewColor,
+                                    shadow = weightBoostShadow(boldWeight, previewColor)
+                                )
+                            ) {
+                                append("加粗重点文字效果")
+                            }
+                            append("。")
+                        },
+                        style = TextStyle(
+                            color = previewColor,
+                            fontSize = 14.5.sp,
+                            lineHeight = 22.sp,
+                            fontWeight = toComposeFontWeight(bodyWeight),
+                            shadow = weightBoostShadow(bodyWeight, previewColor)
+                        )
+                    )
+                }
+
+                Text("正文字体粗细：${fontWeightLabel(bodyWeight)}（实时生效）", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(300, 400, 500, 600, 700, 800).forEach { w ->
+                        SmallChipButton(
+                            text = fontWeightLabel(w),
+                            bg = if (bodyWeight == w) AccentBlue else Color(0xFF334155)
+                        ) {
+                            bodyWeight = w
+                            aiBodyFontWeight = w
+                            onLiveFontWeight(bodyWeight, boldWeight)
+                        }
+                    }
+                }
+
+                Text("加粗字体粗细：${fontWeightLabel(boldWeight)}（实时生效）", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(600, 700, 800, 900).forEach { w ->
+                        SmallChipButton(
+                            text = fontWeightLabel(w),
+                            bg = if (boldWeight == w) Color(0xFF7C3AED) else Color(0xFF334155)
+                        ) {
+                            boldWeight = w
+                            aiBoldFontWeight = w
+                            onLiveFontWeight(bodyWeight, boldWeight)
+                        }
                     }
                 }
                 HorizontalDivider(color = BorderDark)
@@ -891,7 +1007,9 @@ internal fun ParamsTuningDialog(
                             thinkingEnabled = thinking,
                             reasoningEffort = if (thinking && effort == "none") "medium" else effort,
                             darkMode = dark,
-                            fontScalePct = fontPct
+                            fontScalePct = fontPct,
+                            bodyFontWeight = bodyWeight,
+                            boldFontWeight = boldWeight
                         )
                     )
                     onDismiss()
