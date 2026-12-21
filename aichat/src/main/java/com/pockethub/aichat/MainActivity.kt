@@ -605,7 +605,7 @@ internal fun AiChatRootScreen() {
                             Spacer(Modifier.width(8.dp))
                             Column {
                                 Text("AI软件", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                Text("v1.7.1 · 云端高精度语音", color = TextSecondary, fontSize = 10.sp)
+                                Text("v1.7.2 · 链接直达", color = TextSecondary, fontSize = 10.sp)
                             }
                         }
                         SmallChipButton("＋ 新对话", AccentBlue) {
@@ -1624,32 +1624,31 @@ private fun ChatMessageCard(
                         )
                     }
                 }
-            } else if (showReasoningDetails && msg.reasoning.isNotBlank()) {
+            }
+            // 思考完毕后自动去掉「已思考 100%」，只显示干净正文；需要看详情可在底部「···」按需点开
+            if (!isActivelyThinking && expandReasoning && msg.reasoning.isNotBlank()) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 8.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(ReasoningBg)
-                        .clickable { expandReasoning = !expandReasoning }
+                        .clickable { expandReasoning = false }
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
-                    val secStr = if (msg.thinkingMs > 0) String.format(" · %.1fs", msg.thinkingMs / 1000.0) else ""
                     Text(
-                        text = (if (expandReasoning) "▾ " else "▸ ") + "已思考 100%$secStr",
+                        text = "▾ 思考过程（点此收起）",
                         color = ReasoningTitle,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
-                    if (expandReasoning) {
-                        Spacer(Modifier.height(5.dp))
-                        Text(
-                            msg.reasoning,
-                            color = TextSecondary,
-                            fontSize = 12.5.sp,
-                            lineHeight = 18.5.sp
-                        )
-                    }
+                    Spacer(Modifier.height(5.dp))
+                    Text(
+                        msg.reasoning,
+                        color = TextSecondary,
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.5.sp
+                    )
                 }
             }
 
@@ -1690,6 +1689,17 @@ private fun ChatMessageCard(
                     }
 
                     if (showAiMore) {
+                        if (showReasoningDetails && msg.reasoning.isNotBlank()) {
+                            Text(
+                                if (expandReasoning) "隐藏思考" else "查看思考",
+                                color = ReasoningTitle,
+                                fontSize = 12.sp,
+                                modifier = Modifier.clickable {
+                                    expandReasoning = !expandReasoning
+                                    showAiMore = false
+                                }
+                            )
+                        }
                         Text(
                             "重新生成",
                             color = TextSecondary,
