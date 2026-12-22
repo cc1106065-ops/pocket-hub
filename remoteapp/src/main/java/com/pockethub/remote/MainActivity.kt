@@ -102,6 +102,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         RemoteControlServer.initContext(this)
         RemoteControlServer.start()
         RemoteStreamServer.start()
+        RetroAiRelayServer.start()
         CloudSyncManager.init(this)
         BackgroundShakeService.ensureStarted(this)
 

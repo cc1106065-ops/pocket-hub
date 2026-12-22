@@ -2028,8 +2028,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 103;
-        private const string CURRENT_VERSION_NAME = "4.0.3";
+        private const int CURRENT_VERSION_CODE = 105;
+        private const string CURRENT_VERSION_NAME = "4.0.5";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -2132,6 +2132,7 @@ namespace PocketHubInput
             private volatile bool senderStarted = false;
             public volatile bool StreamActive = false;
             public volatile string StreamMode = "fast";
+            public volatile int StreamFps = 30;
             public volatile bool PadTouchActive = false;
             public volatile bool Alive = true;
 
@@ -3366,6 +3367,10 @@ namespace PocketHubInput
             otaHttpThread.IsBackground = true;
             otaHttpThread.Start();
 
+            Thread aiRelayThread = new Thread(RetroAiRelayServerWorker);
+            aiRelayThread.IsBackground = true;
+            aiRelayThread.Start();
+
             Thread revMicThread = new Thread(ReverseMicServerWorker);
             revMicThread.IsBackground = true;
             revMicThread.Start();
@@ -3851,6 +3856,37 @@ namespace PocketHubInput
                 if (!appRunning) break;
                 if (connCount >= 6) continue;
                 HashSet<string> localIps = GetLocalLanIps();
+                // 优先极速直连三台固定静态 IP 手机（华为 .202 / OPPO .200 / 联想A278t .201）
+                string[] fixedPhones = new string[] { "192.168.5.202", "192.168.5.200", "192.168.5.201" };
+                for (int fp = 0; fp < fixedPhones.Length && appRunning; fp++)
+                {
+                    string fip = fixedPhones[fp];
+                    if (localIps.Contains(fip)) continue;
+                    bool alreadyConn = false;
+                    lock (sessionsLock)
+                    {
+                        alreadyConn = phoneSessions.ContainsKey(fip) || connectingIps.Contains(fip);
+                    }
+                    if (!alreadyConn)
+                    {
+                        try
+                        {
+                            TcpClient fc = new TcpClient();
+                            IAsyncResult far = fc.BeginConnect(fip, DEFAULT_TCP_PORT, null, null);
+                            if (far.AsyncWaitHandle.WaitOne(180))
+                            {
+                                fc.EndConnect(far);
+                                fc.Close();
+                                EnsurePhoneConnection(fip, DEFAULT_TCP_PORT);
+                            }
+                            else
+                            {
+                                try { fc.Close(); } catch { }
+                            }
+                        }
+                        catch { }
+                    }
+                }
                 List<string> prefixes = GetLanSubnetPrefixes();
                 // 把历史连过的其他路由器网段也加入发现列表（兼容多路由器 8 个 Wi-Fi 切换）
                 lock (sessionsLock)
@@ -3965,6 +4001,406 @@ namespace PocketHubInput
             }
             val = neg ? -acc : acc;
             return true;
+        }
+
+        // =========================================================================
+        // 内置 8787 极简AI 免 Termux 局域网 HTTPS 中转桥 + 真流式 SSE + OTA 代理 + 24h 剪贴板
+        // =========================================================================
+        private readonly object aiClipLock = new object();
+        private readonly List<KeyValuePair<long, string>> aiClipList = new List<KeyValuePair<long, string>>();
+
+        private void RetroAiRelayServerWorker()
+        {
+            TcpListener listener = null;
+            try
+            {
+                try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls; } catch { }
+                listener = new TcpListener(IPAddress.Any, 8787);
+                listener.Start();
+                while (appRunning)
+                {
+                    TcpClient client = listener.AcceptTcpClient();
+                    TcpClient captured = client;
+                    Thread t = new Thread(new ThreadStart(delegate { HandleRetroAiRelayClient(captured); }));
+                    t.IsBackground = true;
+                    t.Start();
+                }
+            }
+            catch { }
+            finally
+            {
+                try { if (listener != null) listener.Stop(); } catch { }
+            }
+        }
+
+        private static string ReadHttpLineAscii(Stream s)
+        {
+            MemoryStream ms = new MemoryStream();
+            int prev = -1;
+            while (true)
+            {
+                int b = s.ReadByte();
+                if (b < 0)
+                {
+                    if (ms.Length == 0) return null;
+                    return Encoding.ASCII.GetString(ms.ToArray());
+                }
+                if (b == '\n')
+                {
+                    byte[] arr = ms.ToArray();
+                    int len = (prev == '\r' && arr.Length > 0) ? arr.Length - 1 : arr.Length;
+                    return Encoding.ASCII.GetString(arr, 0, len);
+                }
+                ms.WriteByte((byte)b);
+                prev = b;
+            }
+        }
+
+        private static byte[] ReadExactBytes(Stream s, int count)
+        {
+            if (count <= 0) return new byte[0];
+            byte[] buf = new byte[count];
+            int off = 0;
+            while (off < count)
+            {
+                int n = s.Read(buf, off, count - off);
+                if (n <= 0) break;
+                off += n;
+            }
+            if (off == count) return buf;
+            byte[] trimmed = new byte[off];
+            Buffer.BlockCopy(buf, 0, trimmed, 0, off);
+            return trimmed;
+        }
+
+        private static void WriteRelaySimple(Stream ns, int statusCode, string contentType, byte[] body)
+        {
+            string reason = (statusCode == 200) ? "OK" : ((statusCode == 502) ? "Bad Gateway" : "Status");
+            string hdr = "HTTP/1.1 " + statusCode + " " + reason + "\r\n" +
+                "Content-Type: " + contentType + "\r\n" +
+                "Content-Length: " + body.Length + "\r\n" +
+                "Connection: close\r\n\r\n";
+            byte[] hb = Encoding.ASCII.GetBytes(hdr);
+            ns.Write(hb, 0, hb.Length);
+            if (body.Length > 0) ns.Write(body, 0, body.Length);
+            ns.Flush();
+        }
+
+        private static string ResolveRelayUpstream(string reqPath, string targetHdr)
+        {
+            if (!string.IsNullOrEmpty(targetHdr))
+            {
+                string t = targetHdr.Trim();
+                if (t.StartsWith("http://") || t.StartsWith("https://")) return t;
+            }
+            string baseUrl = "https://openminds.one/v1";
+            if (reqPath.StartsWith("/v1/"))
+            {
+                return baseUrl.EndsWith("/v1") ? (baseUrl.Substring(0, baseUrl.Length - 3) + reqPath) : (baseUrl + reqPath);
+            }
+            if (reqPath == "/models" || reqPath.StartsWith("/models?")) return baseUrl + reqPath;
+            if (reqPath.StartsWith("/chat/completions") || reqPath.StartsWith("/responses")) return baseUrl + reqPath;
+            return baseUrl + "/responses";
+        }
+
+        private static string EscapeJsonStr(string s)
+        {
+            if (s == null) return "";
+            return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t");
+        }
+
+        private void HandleRetroAiRelayClient(TcpClient client)
+        {
+            try
+            {
+                client.ReceiveTimeout = 180000;
+                client.SendTimeout = 180000;
+                using (NetworkStream ns = client.GetStream())
+                {
+                    BufferedStream bs = new BufferedStream(ns, 16384);
+                    string reqLine = ReadHttpLineAscii(bs);
+                    if (string.IsNullOrEmpty(reqLine)) return;
+                    string[] parts = reqLine.Trim().Split(' ');
+                    if (parts.Length < 2) return;
+                    string method = parts[0].ToUpperInvariant();
+                    string path = parts[1];
+
+                    Dictionary<string, string> headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    while (true)
+                    {
+                        string line = ReadHttpLineAscii(bs);
+                        if (string.IsNullOrEmpty(line)) break;
+                        int idx = line.IndexOf(':');
+                        if (idx > 0)
+                        {
+                            headers[line.Substring(0, idx).Trim()] = line.Substring(idx + 1).Trim();
+                        }
+                    }
+
+                    string expectHdr;
+                    if (headers.TryGetValue("Expect", out expectHdr) && expectHdr.ToLowerInvariant().Contains("100-continue"))
+                    {
+                        byte[] cont = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+                        ns.Write(cont, 0, cont.Length);
+                        ns.Flush();
+                    }
+
+                    int contentLen = 0;
+                    string clStr;
+                    if (headers.TryGetValue("Content-Length", out clStr)) int.TryParse(clStr, out contentLen);
+                    byte[] body = (method == "POST" && contentLen > 0) ? ReadExactBytes(bs, contentLen) : new byte[0];
+
+                    long nowMs = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+                    lock (aiClipLock)
+                    {
+                        long cutoff = nowMs - 24L * 3600L * 1000L;
+                        for (int i = aiClipList.Count - 1; i >= 0; i--)
+                        {
+                            if (aiClipList[i].Key < cutoff) aiClipList.RemoveAt(i);
+                        }
+                    }
+
+                    if (method == "GET")
+                    {
+                        if (path.StartsWith("/retro_version.json"))
+                        {
+                            ProxyRelayOtaFile(ns, "retro_version.json", "application/json; charset=utf-8");
+                            return;
+                        }
+                        if (path.StartsWith("/ota_apk"))
+                        {
+                            string fname = "RetroAi-Android2.3.apk";
+                            string lp = path.ToLowerInvariant();
+                            if (lp.Contains("target=retroclock")) fname = "RetroClock-Android2.3.apk";
+                            else if (lp.Contains("target=retroupdater")) fname = "RetroUpdater-Android2.3.apk";
+                            ProxyRelayOtaFile(ns, fname, "application/vnd.android.package-archive");
+                            return;
+                        }
+                        if (path.StartsWith("/clip"))
+                        {
+                            StringBuilder sb = new StringBuilder("[");
+                            lock (aiClipLock)
+                            {
+                                for (int i = 0; i < aiClipList.Count; i++)
+                                {
+                                    if (i > 0) sb.Append(",");
+                                    sb.Append("{\"id\":\"").Append(aiClipList[i].Key).Append("\",\"text\":\"")
+                                      .Append(EscapeJsonStr(aiClipList[i].Value)).Append("\",\"ts\":")
+                                      .Append((aiClipList[i].Key / 1000.0).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture))
+                                      .Append("}");
+                                }
+                            }
+                            sb.Append("]");
+                            WriteRelaySimple(ns, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(sb.ToString()));
+                            return;
+                        }
+                        string targetHdrGet = null;
+                        headers.TryGetValue("X-Target-Url", out targetHdrGet);
+                        if (path.StartsWith("/v1/models") || path.StartsWith("/models") || !string.IsNullOrEmpty(targetHdrGet))
+                        {
+                            ProxyRelayUpstream(ns, "GET", ResolveRelayUpstream(path, targetHdrGet), headers, null);
+                            return;
+                        }
+                        StringBuilder html = new StringBuilder();
+                        html.Append("<!doctype html><html><head><meta charset=\"utf-8\"><title>极客中枢(电脑端) 8787 剪贴板</title>");
+                        html.Append("<style>body{background:#0f172a;color:#e2e8f0;font-family:sans-serif;max-width:640px;margin:20px auto;padding:0 14px;}");
+                        html.Append("textarea{width:100%;height:90px;background:#1e293b;color:#fff;border:1px solid #334155;border-radius:8px;padding:10px;}");
+                        html.Append("button{background:#0d9488;color:#fff;border:none;border-radius:8px;padding:9px 16px;margin-top:8px;cursor:pointer;}");
+                        html.Append(".c{background:#1e293b;padding:10px;border-radius:8px;margin-top:8px;word-break:break-all;}</style></head><body>");
+                        html.Append("<h3>极客中枢(电脑端) 内置免Termux中转 (:8787)</h3>");
+                        html.Append("<textarea id=\"t\" placeholder=\"粘贴密钥/文字，小破手机点「剪贴板」自动同步...\"></textarea>");
+                        html.Append("<button onclick=\"fetch('/clip',{method:'POST',body:t.value}).then(()=>location.reload())\">上传到剪贴板</button>");
+                        lock (aiClipLock)
+                        {
+                            for (int i = 0; i < aiClipList.Count; i++)
+                            {
+                                string safe = aiClipList[i].Value.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+                                html.Append("<div class='c'>").Append(safe).Append("</div>");
+                            }
+                        }
+                        html.Append("</body></html>");
+                        WriteRelaySimple(ns, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(html.ToString()));
+                        return;
+                    }
+
+                    if (method == "POST")
+                    {
+                        if (path.StartsWith("/clip"))
+                        {
+                            string txt = Encoding.UTF8.GetString(body).Trim();
+                            if (!string.IsNullOrEmpty(txt))
+                            {
+                                lock (aiClipLock)
+                                {
+                                    aiClipList.Insert(0, new KeyValuePair<long, string>(nowMs, txt));
+                                    if (aiClipList.Count > 40) aiClipList.RemoveRange(40, aiClipList.Count - 40);
+                                }
+                            }
+                            WriteRelaySimple(ns, 200, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes("OK"));
+                            return;
+                        }
+                        string authHdr = "";
+                        headers.TryGetValue("Authorization", out authHdr);
+                        if (authHdr == null) authHdr = "";
+                        string targetHdrPost = null;
+                        headers.TryGetValue("X-Target-Url", out targetHdrPost);
+                        string targetUrl;
+                        if (path.StartsWith("/voice"))
+                        {
+                            targetUrl = authHdr.Contains("gsk_")
+                                ? "https://api.groq.com/openai/v1/audio/transcriptions"
+                                : "https://api.siliconflow.cn/v1/audio/transcriptions";
+                        }
+                        else
+                        {
+                            targetUrl = ResolveRelayUpstream(path, targetHdrPost);
+                        }
+                        ProxyRelayUpstream(ns, "POST", targetUrl, headers, body);
+                        return;
+                    }
+
+                    WriteRelaySimple(ns, 404, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes("Not Found"));
+                }
+            }
+            catch { }
+            finally
+            {
+                try { client.Close(); } catch { }
+            }
+        }
+
+        private static void ProxyRelayOtaFile(Stream ns, string filename, string contentType)
+        {
+            string[] mirrors = new string[] { "https://gh-proxy.com/", "https://ghfast.top/", "" };
+            string baseGh = "https://github.com/cc1106065-ops/pocket-hub/releases/latest/download/";
+            string lastErr = "unknown";
+            for (int i = 0; i < mirrors.Length; i++)
+            {
+                try
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(mirrors[i] + baseGh + filename);
+                    req.Method = "GET";
+                    req.Timeout = 60000;
+                    req.ReadWriteTimeout = 60000;
+                    req.UserAgent = "PocketHub-RetroAi-Relay/4.0.10";
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (Stream rs = resp.GetResponseStream())
+                    {
+                        StringBuilder hdr = new StringBuilder();
+                        hdr.Append("HTTP/1.1 200 OK\r\n");
+                        hdr.Append("Content-Type: ").Append(contentType).Append("\r\n");
+                        if (resp.ContentLength >= 0) hdr.Append("Content-Length: ").Append(resp.ContentLength).Append("\r\n");
+                        hdr.Append("Connection: close\r\n\r\n");
+                        byte[] hb = Encoding.ASCII.GetBytes(hdr.ToString());
+                        ns.Write(hb, 0, hb.Length);
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            ns.Write(buf, 0, n);
+                        }
+                        ns.Flush();
+                        return;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lastErr = ex.Message;
+                }
+            }
+            WriteRelaySimple(ns, 502, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes("OTA proxy failed: " + lastErr));
+        }
+
+        private static void ProxyRelayUpstream(Stream ns, string method, string targetUrl, Dictionary<string, string> reqHeaders, byte[] body)
+        {
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(targetUrl);
+                req.Method = method;
+                req.Timeout = 180000;
+                req.ReadWriteTimeout = 180000;
+                req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36";
+                string acceptHdr = "application/json";
+                string tmpAcc;
+                if (reqHeaders.TryGetValue("Accept", out tmpAcc) && !string.IsNullOrEmpty(tmpAcc)) acceptHdr = tmpAcc;
+                req.Accept = acceptHdr;
+                string authHdr;
+                if (reqHeaders.TryGetValue("Authorization", out authHdr) && !string.IsNullOrEmpty(authHdr))
+                {
+                    req.Headers["Authorization"] = authHdr;
+                }
+                if (method == "POST")
+                {
+                    string ctype = "application/json";
+                    string tmpCt;
+                    if (reqHeaders.TryGetValue("Content-Type", out tmpCt) && !string.IsNullOrEmpty(tmpCt)) ctype = tmpCt;
+                    req.ContentType = ctype;
+                    if (body != null)
+                    {
+                        req.ContentLength = body.Length;
+                        using (Stream os = req.GetRequestStream())
+                        {
+                            os.Write(body, 0, body.Length);
+                        }
+                    }
+                }
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream rs = resp.GetResponseStream())
+                {
+                    int code = (int)resp.StatusCode;
+                    string rct = string.IsNullOrEmpty(resp.ContentType) ? "application/json" : resp.ContentType;
+                    bool isSse = rct.ToLowerInvariant().Contains("text/event-stream") || acceptHdr.ToLowerInvariant().Contains("text/event-stream");
+                    if (isSse && code >= 200 && code < 300)
+                    {
+                        string hdr = "HTTP/1.1 " + code + " OK\r\n" +
+                            "Content-Type: " + rct + "\r\n" +
+                            "Cache-Control: no-cache\r\n" +
+                            "Connection: close\r\n\r\n";
+                        byte[] hb = Encoding.ASCII.GetBytes(hdr);
+                        ns.Write(hb, 0, hb.Length);
+                        ns.Flush();
+                        byte[] buf = new byte[1024];
+                        int n;
+                        while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            ns.Write(buf, 0, n);
+                            ns.Flush();
+                        }
+                        return;
+                    }
+                    MemoryStream ms = new MemoryStream();
+                    byte[] rbuf = new byte[16384];
+                    int rn;
+                    while ((rn = rs.Read(rbuf, 0, rbuf.Length)) > 0) ms.Write(rbuf, 0, rn);
+                    WriteRelaySimple(ns, code, rct, ms.ToArray());
+                }
+            }
+            catch (WebException wex)
+            {
+                if (wex.Response is HttpWebResponse)
+                {
+                    using (HttpWebResponse er = (HttpWebResponse)wex.Response)
+                    using (Stream es = er.GetResponseStream())
+                    {
+                        MemoryStream ms = new MemoryStream();
+                        if (es != null)
+                        {
+                            byte[] eb = new byte[8192];
+                            int en;
+                            while ((en = es.Read(eb, 0, eb.Length)) > 0) ms.Write(eb, 0, en);
+                        }
+                        WriteRelaySimple(ns, (int)er.StatusCode, "application/json", ms.ToArray());
+                    }
+                }
+                else
+                {
+                    WriteRelaySimple(ns, 502, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(wex.Message));
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteRelaySimple(ns, 502, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(ex.Message));
+            }
         }
 
         // 内置 HTTP 8097 拉取服务：跨路由器 NAT / 流量穿透时，手机可主动拉取 version 与 APK，不依赖电脑反连手机 8088！
@@ -4757,7 +5193,15 @@ namespace PocketHubInput
                     {
                         bool act = obj.ContainsKey("active") && Convert.ToBoolean(obj["active"]);
                         string md = obj.ContainsKey("mode") ? Convert.ToString(obj["mode"]) : "fast";
+                        int reqFps = 30;
+                        if (obj.ContainsKey("fps"))
+                        {
+                            try { reqFps = Convert.ToInt32(obj["fps"]); } catch { reqFps = 30; }
+                        }
+                        if (reqFps < 10) reqFps = 10;
+                        if (reqFps > 60) reqFps = 60;
                         session.StreamMode = string.IsNullOrEmpty(md) ? "fast" : md;
+                        session.StreamFps = reqFps;
                         session.StreamActive = act;
                         if (act)
                         {
@@ -4937,21 +5381,67 @@ namespace PocketHubInput
             }
         }
 
-        private List<PhoneSession> GetActiveStreamingSessions(out string bestMode)
+        private static bool IsSameLanSubnet(string remoteIp, List<string> localIps)
+        {
+            if (string.IsNullOrEmpty(remoteIp) || localIps == null) return false;
+            int lastDot = remoteIp.LastIndexOf('.');
+            if (lastDot <= 0) return false;
+            string prefix = remoteIp.Substring(0, lastDot + 1);
+            for (int i = 0; i < localIps.Count; i++)
+            {
+                if (localIps[i] != null && localIps[i].StartsWith(prefix)) return true;
+            }
+            return false;
+        }
+
+        private static long ComputeFastBitmapHash(Bitmap bmp)
+        {
+            Rectangle rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+            BitmapData bd = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            try
+            {
+                long h = 1469598103934665603L;
+                int stride = bd.Stride;
+                int stepY = Math.Max(8, bmp.Height / 32);
+                int stepX = Math.Max(8, bmp.Width / 40);
+                for (int y = 0; y < bmp.Height; y += stepY)
+                {
+                    int rowOff = y * stride;
+                    for (int x = 0; x < bmp.Width; x += stepX)
+                    {
+                        int px = Marshal.ReadInt32(bd.Scan0, rowOff + (x << 2));
+                        h = (h ^ (uint)px) * 1099511628211L;
+                    }
+                }
+                return h;
+            }
+            finally
+            {
+                bmp.UnlockBits(bd);
+            }
+        }
+
+        private List<PhoneSession> GetActiveStreamingSessions(out string bestMode, out int bestFps, out bool anySameLan)
         {
             List<PhoneSession> streaming = new List<PhoneSession>();
-            bestMode = "fast";
+            bestMode = "720p";
+            bestFps = 30;
+            anySameLan = false;
             int bestRank = -1;
+            int maxFps = 0;
+            List<string> localIps = GetLocalLanIps();
             List<PhoneSession> all = GetActiveSessionsSnapshot();
             for (int i = 0; i < all.Count; i++)
             {
                 PhoneSession s = all[i];
                 if (!s.Alive || !s.StreamActive) continue;
                 streaming.Add(s);
-                string md = s.StreamMode ?? "fast";
+                if (IsSameLanSubnet(s.Ip, localIps)) anySameLan = true;
+                string md = s.StreamMode ?? "720p";
                 int rank = 1;
-                if (md == "1080p") rank = 4;
-                else if (md == "720p" || md == "balanced" || md == "game") rank = 3;
+                if (md == "1080p") rank = 5;
+                else if (md == "720p" || md == "balanced" || md == "game") rank = 4;
+                else if (md == "480p") rank = 3;
                 else if (md == "360p" || md == "fast") rank = 2;
                 else if (md == "240p") rank = 1;
                 if (rank > bestRank)
@@ -4959,7 +5449,11 @@ namespace PocketHubInput
                     bestRank = rank;
                     bestMode = md;
                 }
+                int sf = s.StreamFps;
+                if (sf < 10) sf = 30;
+                if (sf > maxFps) maxFps = sf;
             }
+            if (maxFps > 0) bestFps = maxFps;
             return streaming;
         }
 
@@ -4996,7 +5490,9 @@ namespace PocketHubInput
             while (appRunning)
             {
                 string initialMode;
-                List<PhoneSession> initialTargets = GetActiveStreamingSessions(out initialMode);
+                int initialFps;
+                bool initialLan;
+                List<PhoneSession> initialTargets = GetActiveStreamingSessions(out initialMode, out initialFps, out initialLan);
                 if (initialTargets.Count == 0)
                 {
                     Thread.Sleep(120);
@@ -5033,11 +5529,21 @@ namespace PocketHubInput
                     int nextSlot = 0;
                     long seqCounter = 0;
                     Stopwatch sw = new Stopwatch();
+                    Stopwatch idleSw = Stopwatch.StartNew();
+                    long lastFrameHash = 0;
+                    int lastSentCurX = -1;
+                    int lastSentCurY = -1;
+                    int lastSentCurShape = -1;
+                    int lastSentW = 0;
+                    int lastSentH = 0;
+                    long lastSentMs = 0;
 
                     while (appRunning)
                     {
                         string mode;
-                        List<PhoneSession> targets = GetActiveStreamingSessions(out mode);
+                        int reqFps;
+                        bool sameLan;
+                        List<PhoneSession> targets = GetActiveStreamingSessions(out mode, out reqFps, out sameLan);
                         if (targets.Count == 0) break;
 
                         for (int tIdx = 0; tIdx < targets.Count; tIdx++)
@@ -5054,28 +5560,37 @@ namespace PocketHubInput
                         int curX; int curY;
                         Win32Input.GetNormalizedCursor(out curX, out curY);
                         int curShape = Win32Input.GetCursorShapeCode() & 0x0F;
-                        // 局域网直连全程锁定清晰分辨率与画质：取消滑动/移动鼠标时暴降分辨率导致文字一滑就糊的问题
+                        // 同一局域网 Wi-Fi 下按用户所选分辨率与帧率（20/30/40/50帧）高速直连；外网自动降帧省流
+                        int effectiveFps = sameLan ? reqFps : Math.Min(reqFps, 20);
+                        if (effectiveFps < 10) effectiveFps = 20;
+                        if (effectiveFps > 60) effectiveFps = 60;
+
                         int maxW = 1280;
-                        long quality = 68L;
+                        long quality = sameLan ? 68L : 54L;
                         if (mode == "1080p")
                         {
                             maxW = 1920;
-                            quality = 75L;
+                            quality = sameLan ? 72L : 56L;
                         }
                         else if (mode == "720p" || mode == "balanced" || mode == "game")
                         {
                             maxW = 1280;
-                            quality = 68L;
+                            quality = sameLan ? 68L : 54L;
+                        }
+                        else if (mode == "480p")
+                        {
+                            maxW = 854;
+                            quality = sameLan ? 66L : 52L;
                         }
                         else if (mode == "360p" || mode == "fast")
                         {
-                            maxW = 854;
-                            quality = 58L;
+                            maxW = 640;
+                            quality = sameLan ? 60L : 48L;
                         }
                         else if (mode == "240p")
                         {
-                            maxW = 540;
-                            quality = 50L;
+                            maxW = 480;
+                            quality = 46L;
                         }
 
                         Rectangle bounds = Screen.PrimaryScreen.Bounds;
@@ -5151,6 +5666,28 @@ namespace PocketHubInput
                                 if (hdcScreen != IntPtr.Zero) Win32Input.ReleaseDC(IntPtr.Zero, hdcScreen);
                             }
 
+                            long nowIdleMs = idleSw.ElapsedMilliseconds;
+                            long frameHash = ComputeFastBitmapHash(slotBmps[slotIdx]);
+                            bool unchanged = (frameHash == lastFrameHash
+                                && outW == lastSentW && outH == lastSentH
+                                && curX == lastSentCurX && curY == lastSentCurY && curShape == lastSentCurShape
+                                && (nowIdleMs - lastSentMs) < 900);
+                            if (unchanged)
+                            {
+                                Interlocked.Exchange(ref slotBusy[slotIdx], 0);
+                                int targetWait = Math.Max(18, 1000 / effectiveFps);
+                                int elIdle = (int)sw.ElapsedMilliseconds;
+                                if (elIdle < targetWait) Thread.Sleep(targetWait - elIdle);
+                                continue;
+                            }
+                            lastFrameHash = frameHash;
+                            lastSentW = outW;
+                            lastSentH = outH;
+                            lastSentCurX = curX;
+                            lastSentCurY = curY;
+                            lastSentCurShape = curShape;
+                            lastSentMs = nowIdleMs;
+
                             int capIdx = slotIdx;
                             int capW = outW;
                             int capH = outH;
@@ -5178,7 +5715,9 @@ namespace PocketHubInput
                                     Buffer.BlockCopy(lms.GetBuffer(), 0, copy, 0, jLen);
 
                                     string unusedMode;
-                                    List<PhoneSession> fanout = GetActiveStreamingSessions(out unusedMode);
+                                    int unusedFps;
+                                    bool unusedLan;
+                                    List<PhoneSession> fanout = GetActiveStreamingSessions(out unusedMode, out unusedFps, out unusedLan);
                                     for (int f = 0; f < fanout.Count; f++)
                                     {
                                         fanout[f].PushStreamFrame(copy, jLen, capW, capH, capEncX, capEncY, capSeq);
@@ -5196,8 +5735,9 @@ namespace PocketHubInput
                             Interlocked.Exchange(ref slotBusy[slotIdx], 0);
                         }
 
+                        int targetInterval = Math.Max(16, 1000 / effectiveFps);
                         int elapsed = (int)sw.ElapsedMilliseconds;
-                        if (elapsed < 16) Thread.Sleep(16 - elapsed);
+                        if (elapsed < targetInterval) Thread.Sleep(targetInterval - elapsed);
                     }
                 }
                 catch { Thread.Sleep(300); }

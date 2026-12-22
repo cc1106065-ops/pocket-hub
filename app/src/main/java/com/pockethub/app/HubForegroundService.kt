@@ -38,6 +38,7 @@ class HubForegroundService : Service() {
         fileServer = FileHubServer(applicationContext)
         glueEngine = GlueAutomationEngine(applicationContext)
         PcInputSyncServer.start()
+        RetroAiRelayServer.start()
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PocketHub::KeepAlive").apply {
@@ -121,6 +122,7 @@ class HubForegroundService : Service() {
         val bat = NetworkUtils.getBatteryStatus(this)
         val active = mutableListOf<String>()
         if (cfg.apiEnabled) active.add("AI+剪贴板:${cfg.apiPort}")
+        if (RetroAiRelayServer.isRunning()) active.add("极简AI中转:8787")
         if (cfg.glueEnabled) active.add("胶水")
         if (cfg.fileEnabled) active.add("文件库:${cfg.filePort}")
         val summary = "${active.joinToString(" | ").ifEmpty { "待命" }} · $ip · ${bat.tempC}°C"
@@ -144,6 +146,7 @@ class HubForegroundService : Service() {
         apiServer?.stop()
         fileServer?.stop()
         glueEngine?.stop()
+        RetroAiRelayServer.stop()
         runCatching { wakeLock?.release() }
         runCatching { wifiLock?.release() }
         instance = null

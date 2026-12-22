@@ -357,39 +357,84 @@ public class MainActivity extends Activity {
         });
     }
 
+    private static final String[] FIXED_LAN_RELAYS = new String[] {
+        "http://192.168.5.14:8787",
+        "http://192.168.5.202:8787",
+        "http://192.168.5.200:8787"
+    };
+    private volatile String cachedActiveRelay = "";
+    private volatile long cachedRelayOkAtMs = 0L;
+
+    private boolean isUrlReachableQuick(String targetUrl, int timeoutMs) {
+        if (targetUrl == null || targetUrl.trim().length() == 0) return false;
+        HttpURLConnection conn = null;
+        try {
+            String probeUrl = targetUrl.endsWith("/") ? targetUrl : (targetUrl + "/");
+            URL u = new URL(probeUrl);
+            conn = (HttpURLConnection) u.openConnection();
+            if (conn instanceof HttpsURLConnection && compatSsl != null) {
+                ((HttpsURLConnection) conn).setSSLSocketFactory(compatSsl);
+            }
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            int code = conn.getResponseCode();
+            return (code > 0 && code < 500);
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /**
+     * 固定 IP 局域网直连优先（用户填写 -> 电脑 .14 -> 华为 .202 -> OPPO .200）；
+     * 若所有局域网中转都直连不上（如外出切数据流量），返回空串自动回退直连上游。
+     */
+    private String resolveSmartRelayUrl(boolean forceProbe) {
+        long now = System.currentTimeMillis();
+        if (!forceProbe && cachedActiveRelay.length() > 0 && (now - cachedRelayOkAtMs) < 3500L) {
+            return cachedActiveRelay;
+        }
+        String prefRelay = prefs.getString("relay_url", "").trim().replaceAll("/+$", "");
+        java.util.ArrayList<String> candidates = new java.util.ArrayList<String>();
+        if (prefRelay.length() > 0) candidates.add(prefRelay);
+        for (int i = 0; i < FIXED_LAN_RELAYS.length; i++) {
+            if (!candidates.contains(FIXED_LAN_RELAYS[i])) {
+                candidates.add(FIXED_LAN_RELAYS[i]);
+            }
+        }
+        for (int i = 0; i < candidates.size(); i++) {
+            String cand = candidates.get(i);
+            if (isUrlReachableQuick(cand, 600)) {
+                cachedActiveRelay = cand;
+                cachedRelayOkAtMs = System.currentTimeMillis();
+                return cand;
+            }
+        }
+        cachedActiveRelay = "";
+        return "";
+    }
+
     private void probeConnectionStatus() {
         if (!connProbeBusy.compareAndSet(false, true)) return;
-        final String relay = prefs.getString("relay_url", "").trim();
         final String base = prefs.getString("base_url", DEFAULT_BASE_URL).trim();
-        final String target = relay.length() > 0 ? relay : base;
-        if (target.length() == 0) {
-            connProbeBusy.set(false);
-            updateStatusLight(false, false);
-            return;
-        }
         new Thread(new Runnable() {
             @Override
             public void run() {
                 boolean ok = false;
-                HttpURLConnection conn = null;
                 try {
-                    String probeUrl = target.endsWith("/") ? target : (target + "/");
-                    URL u = new URL(probeUrl);
-                    conn = (HttpURLConnection) u.openConnection();
-                    if (conn instanceof HttpsURLConnection && compatSsl != null) {
-                        ((HttpsURLConnection) conn).setSSLSocketFactory(compatSsl);
+                    String activeRelay = resolveSmartRelayUrl(true);
+                    if (activeRelay.length() > 0) {
+                        ok = true;
+                    } else if (base.length() > 0) {
+                        ok = isUrlReachableQuick(base, 900);
                     }
-                    conn.setRequestMethod("GET");
-                    conn.setConnectTimeout(800);
-                    conn.setReadTimeout(800);
-                    int code = conn.getResponseCode();
-                    ok = (code > 0 && code < 500);
                 } catch (Throwable ignored) {
                     ok = false;
                 } finally {
-                    if (conn != null) {
-                        try { conn.disconnect(); } catch (Throwable ignored) {}
-                    }
                     connProbeBusy.set(false);
                 }
                 updateStatusLight(ok, false);
@@ -738,9 +783,7 @@ public class MainActivity extends Activity {
     }
 
     private String getVoiceBtnIdleLabel() {
-        int sec = getRecDurationSec();
-        int lv = getMicSensitivityLevel();
-        return sec > 0 ? ("点击说话 (补录前" + sec + "秒 · 敏" + lv + "档)") : ("点击说话 (敏" + lv + "档)");
+        return "点击说话";
     }
 
     private void showRecDurationPickerDialog() {
@@ -1514,7 +1557,7 @@ public class MainActivity extends Activity {
                 }
 
                 final String voiceKey = prefs.getString("voice_key", BuildSecrets.DEFAULT_VOICE_KEY).trim();
-                final String relay = prefs.getString("relay_url", "").trim();
+                final String relay = resolveSmartRelayUrl(false);
                 final boolean isGroqKey = voiceKey.startsWith("gsk_");
                 final String endpoint = relay.length() > 0
                         ? (relay.replaceAll("/+$", "") + "/voice")
@@ -1677,7 +1720,7 @@ public class MainActivity extends Activity {
 
     private String callAiApi(String apiKey) throws Exception {
         String protocol = prefs.getString("api_protocol", DEFAULT_PROTOCOL);
-        String relay = prefs.getString("relay_url", "").trim().replaceAll("/+$", "");
+        String relay = resolveSmartRelayUrl(false);
         String baseUrl = prefs.getString("base_url", DEFAULT_BASE_URL).trim();
         if (baseUrl.length() == 0) baseUrl = DEFAULT_BASE_URL;
 
@@ -2265,7 +2308,7 @@ public class MainActivity extends Activity {
 
         // 1. 连接与协议
         addSectionHeader(box, "连接与 API 协议");
-        final EditText edRelay = addField(box, "局域网中转地址（安卓2.3推荐）", prefs.getString("relay_url", ""), "http://192.168.5.22:8787");
+        final EditText edRelay = addField(box, "局域网中转地址（留空自动直连 .14/.202/.200）", prefs.getString("relay_url", ""), "http://192.168.5.14:8787");
         final EditText edBase = addField(box, "API 链接 (Base URL)", prefs.getString("base_url", DEFAULT_BASE_URL), DEFAULT_BASE_URL);
 
         TextView tvProtoLbl = new TextView(this);
@@ -3093,7 +3136,7 @@ public class MainActivity extends Activity {
     }
 
     private void syncClipFromRelayAsync(final Runnable onDone) {
-        final String relay = prefs.getString("relay_url", "").trim();
+        final String relay = cachedActiveRelay.length() > 0 ? cachedActiveRelay : prefs.getString("relay_url", "").trim();
         if (relay.length() == 0) {
             if (onDone != null) mainHandler.post(onDone);
             return;
@@ -3121,7 +3164,7 @@ public class MainActivity extends Activity {
     }
 
     private void pushClipToRelayAsync(final String text) {
-        final String relay = prefs.getString("relay_url", "").trim();
+        final String relay = cachedActiveRelay.length() > 0 ? cachedActiveRelay : prefs.getString("relay_url", "").trim();
         if (relay.length() == 0 || text == null || text.trim().length() == 0) return;
         new Thread(new Runnable() {
             @Override public void run() {
@@ -3255,7 +3298,7 @@ public class MainActivity extends Activity {
             if (!silent) Toast.makeText(this, "正在检查/下载更新中...", Toast.LENGTH_SHORT).show();
             return;
         }
-        final String relay = prefs.getString("relay_url", "").trim().replaceAll("/+$", "");
+        final String relay = cachedActiveRelay.length() > 0 ? cachedActiveRelay : prefs.getString("relay_url", "http://192.168.5.14:8787").trim().replaceAll("/+$", "");
         if (relay.length() == 0) {
             if (!silent) {
                 Toast.makeText(this, "请先填好局域网中转地址（如 http://192.168.5.18:8787）再检查更新", Toast.LENGTH_LONG).show();

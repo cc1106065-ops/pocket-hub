@@ -505,9 +505,10 @@ internal object RemoteControlServer {
         broadcastLine("{\"type\":\"mouse_btn\",\"btn\":\"$btn\",\"action\":\"$action\"}")
     }
 
-    fun sendStreamCmd(active: Boolean, mode: String) {
+    fun sendStreamCmd(active: Boolean, mode: String, fps: Int = 30) {
         if (clients.isEmpty()) return
-        broadcastLine("{\"type\":\"stream_cmd\",\"active\":$active,\"mode\":\"$mode\"}")
+        val f = fps.coerceIn(10, 60)
+        broadcastLine("{\"type\":\"stream_cmd\",\"active\":$active,\"mode\":\"$mode\",\"fps\":$f}")
     }
 
     fun sendSysCmd(cmd: String) {
@@ -580,10 +581,12 @@ internal object RemoteControlServer {
             if (!running.get()) break
             if (clients.isNotEmpty()) continue
             val prefs = appCtx?.getSharedPreferences("remote_hub_prefs", Context.MODE_PRIVATE) ?: continue
-            val pcIp = prefs.getString("last_pc_ip", "")?.trim() ?: ""
+            val savedPcIp = prefs.getString("last_pc_ip", "")?.trim() ?: ""
+            val pcIp = if (savedPcIp.isNotEmpty()) savedPcIp else "192.168.5.14"
             val rport = prefs.getInt("last_pc_rport", 8098)
-            // 1. 优先尝试同路由器低延迟局域网线路
+            // 1. 优先尝试固定局域网电脑直连（192.168.5.14 / 上次局域网 IP），直连不上再自动切数据流量
             if (tryReverseConnect(pcIp, rport, true)) continue
+            if (pcIp != "192.168.5.14" && tryReverseConnect("192.168.5.14", rport, true)) continue
             // 2. 不在同路由网段时，自动切走流量/系统默认路由（支持移动数据/公网穿透/异地组网）
             val wanAddr = prefs.getString("wan_pc_addr", "")?.trim() ?: ""
             if (wanAddr.isNotEmpty()) {

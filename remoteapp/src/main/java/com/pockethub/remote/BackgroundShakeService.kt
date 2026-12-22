@@ -57,6 +57,7 @@ class BackgroundShakeService : Service(), SensorEventListener {
     override fun onCreate() {
         super.onCreate()
         ensureForeground()
+        RetroAiRelayServer.start()
         runCatching {
             sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
             accelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -68,11 +69,13 @@ class BackgroundShakeService : Service(), SensorEventListener {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureForeground()
+        RetroAiRelayServer.start()
         return START_STICKY
     }
 
     override fun onDestroy() {
         runCatching { sensorManager?.unregisterListener(this) }
+        RetroAiRelayServer.stop()
         super.onDestroy()
     }
 
@@ -123,8 +126,8 @@ class BackgroundShakeService : Service(), SensorEventListener {
             // 使用系统内置单色小图标，避免老安卓(EMUI 5/8)因 adaptive-icon 触发 RemoteServiceException 闪退
             val notif = builder
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
-                .setContentTitle("极速远控后台就绪")
-                .setContentText("在其他软件中重甩一下手机，立刻切回原界面")
+                .setContentTitle("极速远控 · AI中转(:8787)运行中")
+                .setContentText("后台重甩唤醒 + 极简AI免Termux中转已就绪")
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .build()
