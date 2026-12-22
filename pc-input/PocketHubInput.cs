@@ -5429,7 +5429,7 @@ namespace PocketHubInput
             anySameLan = false;
             int bestRank = -1;
             int maxFps = 0;
-            List<string> localIps = GetLocalLanIps();
+            List<string> localIps = new List<string>(GetLocalLanIps());
             List<PhoneSession> all = GetActiveSessionsSnapshot();
             for (int i = 0; i < all.Count; i++)
             {
