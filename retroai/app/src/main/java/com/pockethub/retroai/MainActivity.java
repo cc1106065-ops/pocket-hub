@@ -2082,7 +2082,7 @@ public class MainActivity extends Activity {
 
     private static boolean isWhisperHallucination(String txt) {
         if (txt == null) return true;
-        String clean = txt.replaceAll("[\s。，,！？!?.…~～「」『』【】()（）]", "").toLowerCase(Locale.US);
+        String clean = txt.replaceAll("[\\s。，,！？!?.…~～「」『』【】()（）]", "").toLowerCase(Locale.US);
         if (clean.length() == 0) return true;
         String[] bad = new String[] {
                 "感谢观看", "谢谢观看", "感谢收看", "谢谢收看", "感谢您的观看", "谢谢大家观看",

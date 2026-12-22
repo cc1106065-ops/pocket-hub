@@ -63,6 +63,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -213,6 +216,14 @@ internal fun SunflowerRemoteView(
             }
         )
     }
+    var targetFps by remember {
+        mutableIntStateOf(
+            when (val saved = prefs.getInt("rd_target_fps", 30)) {
+                15, 30, 50, 60 -> saved
+                else -> 30
+            }
+        )
+    }
     var cursorScale by remember { mutableFloatStateOf(prefs.getFloat("rd_cursor_scale", 0.55f).coerceIn(0.35f, 1.4f)) }
     var pointerMode by remember { mutableStateOf(prefs.getBoolean("rd_pointer_mode", true)) }
     var isLandscape by remember { mutableStateOf(prefs.getBoolean("rd_landscape", false)) }
@@ -269,14 +280,25 @@ internal fun SunflowerRemoteView(
         }
     }
 
-    DisposableEffect(Unit) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
         // 向日葵控屏模式永久锁定横屏（支持左横/右横重力自动旋转）
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         val sListener: () -> Unit = { statusTick += 1 }
         RemoteControlServer.addStatusListener(sListener)
-        RemoteControlServer.sendStreamCmd(true, qualityMode)
+        RemoteControlServer.sendStreamCmd(true, qualityMode, targetFps)
+        val lcObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                // 从后台切回时立刻踢掉半开旧流并重发拉流指令，彻底根治后台回来画面卡死不动！
+                RemoteStreamServer.kickReconnect()
+                RemoteControlServer.sendStreamCmd(true, qualityMode, targetFps)
+                statusTick += 1
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(lcObserver)
         onDispose {
-            RemoteControlServer.sendStreamCmd(false, qualityMode)
+            lifecycleOwner.lifecycle.removeObserver(lcObserver)
+            RemoteControlServer.sendStreamCmd(false, qualityMode, targetFps)
             RemoteControlServer.removeStatusListener(sListener)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
@@ -294,14 +316,22 @@ internal fun SunflowerRemoteView(
         pointerMode = prefs.getBoolean("rd_pointer_mode", true)
     }
 
-    // 仅在连接状态或画质切换时下发 stream_cmd，不再每 2 秒狂发
-    LaunchedEffect(isConnected, qualityMode) {
+    // 连接状态、画质或帧率切换时下发 stream_cmd；同时带 3 秒卡死自愈看门狗
+    LaunchedEffect(isConnected, qualityMode, targetFps) {
         if (isConnected) {
-            RemoteControlServer.sendStreamCmd(true, qualityMode)
+            RemoteControlServer.sendStreamCmd(true, qualityMode, targetFps)
             if (!localCurInitialized) {
                 localCurX = RemoteStreamServer.cursorNormXState.floatValue.coerceIn(0f, 1f)
                 localCurY = RemoteStreamServer.cursorNormYState.floatValue.coerceIn(0f, 1f)
                 localCurInitialized = true
+            }
+            while (isConnected) {
+                delay(1_800L)
+                val lastMs = RemoteStreamServer.lastFrameAtMs
+                if (lastMs > 0L && (System.currentTimeMillis() - lastMs) > 3_200L) {
+                    RemoteStreamServer.kickReconnect()
+                    RemoteControlServer.sendStreamCmd(true, qualityMode, targetFps)
+                }
             }
         }
     }
@@ -614,8 +644,8 @@ internal fun SunflowerRemoteView(
                     }
                 }
         ) {
-            // 纯 GPU Draw-Phase 渲染：只重绘 Canvas，不触发任何外层 Composable 重组，稳跑 60 FPS！
-            val hasFrame = RemoteStreamServer.latestImageState.value != null
+            // 纯 GPU Draw-Phase 渲染：外层仅读 hasFrameState（只变一次），彻底杜绝每帧触发整棵 Compose 树重组导致的卡顿与光标 1 秒延迟！
+            val hasFrame = RemoteStreamServer.hasFrameState.value
             if (hasFrame) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     if (abs(size.width - lastCanvasW) > 4f || abs(size.height - lastCanvasH) > 4f) {
@@ -1029,7 +1059,7 @@ internal fun SunflowerRemoteView(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("画面分辨率（四档 60 帧）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                    Text("画面分辨率（四档）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         listOf("1080p" to "1080P", "720p" to "720P", "360p" to "360P", "240p" to "240P").forEach { (k, label) ->
                             val sel = qualityMode == k
@@ -1042,13 +1072,37 @@ internal fun SunflowerRemoteView(
                                     .clickable {
                                         qualityMode = k
                                         prefs.edit().putString("rd_quality_mode", k).apply()
-                                        RemoteControlServer.sendStreamCmd(true, k)
+                                        RemoteControlServer.sendStreamCmd(true, k, targetFps)
                                         showBriefTip("已切换清晰度：$label")
                                     }
                                     .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (sel) p.cyan else p.textMain)
+                            }
+                        }
+                    }
+
+                    Text("画面帧率（四档 · 同 Wi-Fi 直连）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.green)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        listOf(15 to "15帧", 30 to "30帧", 50 to "50帧", 60 to "60帧").forEach { (fpsVal, label) ->
+                            val sel = targetFps == fpsVal
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (sel) p.green.copy(alpha = 0.22f) else p.cardInner)
+                                    .border(1.dp, if (sel) p.green else p.border, RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        targetFps = fpsVal
+                                        prefs.edit().putInt("rd_target_fps", fpsVal).apply()
+                                        RemoteControlServer.sendStreamCmd(true, qualityMode, fpsVal)
+                                        showBriefTip("已切换帧率：$label")
+                                    }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (sel) p.green else p.textMain)
                             }
                         }
                     }

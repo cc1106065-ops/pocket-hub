@@ -1225,7 +1225,7 @@ internal fun TouchpadSyncView(
                             showQuickMenu = false
                             toggleIme()
                         }
-                        QuickMenuBtn("🖥 切换控屏 (或摇一摇)", Color(0xFF34D399)) {
+                        QuickMenuBtn("🖥 向日葵远控屏", Color(0xFF34D399)) {
                             showQuickMenu = false
                             onSwitchToSunflower()
                         }

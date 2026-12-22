@@ -2028,8 +2028,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 105;
-        private const string CURRENT_VERSION_NAME = "4.0.5";
+        private const int CURRENT_VERSION_CODE = 106;
+        private const string CURRENT_VERSION_NAME = "4.0.6";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -5304,7 +5304,7 @@ namespace PocketHubInput
                     {
                         sc = new TcpClient();
                         sc.NoDelay = true;
-                        sc.SendBufferSize = 524288;
+                        sc.SendBufferSize = 131072;
                         sc.ReceiveBufferSize = 4096;
                         sc.SendTimeout = 3000;
                         sc.ReceiveTimeout = 2500;
@@ -5351,7 +5351,7 @@ namespace PocketHubInput
                                 if (ack < 0) throw new IOException("Stream closed");
                                 inFlight--;
                             }
-                            if (inFlight >= 3)
+                            if (inFlight >= 1)
                             {
                                 int ack = ns.ReadByte();
                                 if (ack < 0) throw new IOException("Stream closed");
@@ -5537,6 +5537,7 @@ namespace PocketHubInput
                     int lastSentW = 0;
                     int lastSentH = 0;
                     long lastSentMs = 0;
+                    int motionStreak = 0;
 
                     while (appRunning)
                     {
@@ -5655,7 +5656,7 @@ namespace PocketHubInput
                                     hdcRam = gSrc.GetHdc();
                                     Win32Input.BitBlt(hdcRam, 0, 0, bounds.Width, bounds.Height, hdcScreen, bounds.Left, bounds.Top, SRCCOPY);
                                     hdcDst = slotGs[slotIdx].GetHdc();
-                                    Win32Input.SetStretchBltMode(hdcDst, 4);
+                                    Win32Input.SetStretchBltMode(hdcDst, 3);
                                     Win32Input.StretchBlt(hdcDst, 0, 0, outW, outH, hdcRam, 0, 0, bounds.Width, bounds.Height, SRCCOPY);
                                 }
                             }
@@ -5674,11 +5675,24 @@ namespace PocketHubInput
                                 && (nowIdleMs - lastSentMs) < 900);
                             if (unchanged)
                             {
+                                motionStreak = 0;
                                 Interlocked.Exchange(ref slotBusy[slotIdx], 0);
-                                int targetWait = Math.Max(18, 1000 / effectiveFps);
+                                int targetWait = Math.Max(16, 1000 / effectiveFps);
                                 int elIdle = (int)sw.ElapsedMilliseconds;
                                 if (elIdle < targetWait) Thread.Sleep(targetWait - elIdle);
                                 continue;
+                            }
+                            if (frameHash != lastFrameHash)
+                            {
+                                motionStreak = Math.Min(10, motionStreak + 1);
+                            }
+                            else
+                            {
+                                motionStreak = 0;
+                            }
+                            if (motionStreak >= 2)
+                            {
+                                quality = Math.Max(38L, quality - 18L);
                             }
                             lastFrameHash = frameHash;
                             lastSentW = outW;

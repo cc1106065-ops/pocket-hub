@@ -654,16 +654,27 @@ internal object RemoteStreamServer {
 
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
+    @Volatile private var activeStreamSocket: Socket? = null
+    @Volatile var lastFrameAtMs: Long = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // 直接供 Canvas 绘制阶段读取的 Compose State（零重组、纯 60 FPS GPU 绘制）
     val latestImageState = mutableStateOf<ImageBitmap?>(null)
+    val hasFrameState = mutableStateOf(false)
     val cursorNormXState = mutableFloatStateOf(0.5f)
     val cursorNormYState = mutableFloatStateOf(0.5f)
     val cursorShapeState = mutableIntStateOf(0)
     val currentFpsState = mutableIntStateOf(0)
     val streamWidthState = mutableIntStateOf(16)
     val streamHeightState = mutableIntStateOf(9)
+
+    fun kickReconnect() {
+        val old = activeStreamSocket
+        activeStreamSocket = null
+        if (old != null) {
+            runCatching { old.close() }
+        }
+    }
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -691,6 +702,11 @@ internal object RemoteStreamServer {
     )
 
     private fun handleStream(sock: Socket) {
+        val prev = activeStreamSocket
+        activeStreamSocket = sock
+        if (prev != null && prev !== sock) {
+            runCatching { prev.close() }
+        }
         val mailLock = Object()
         var latestPending: PendingFrame? = null
         val streamAlive = AtomicBoolean(true)
@@ -735,8 +751,10 @@ internal object RemoteStreamServer {
                         fpsCount = 0
                         fpsStart = now
                     }
+                    lastFrameAtMs = System.currentTimeMillis()
                     mainHandler.post {
                         latestImageState.value = imgBmp
+                        if (!hasFrameState.value) hasFrameState.value = true
                         cursorNormXState.floatValue = nx
                         cursorNormYState.floatValue = ny
                         cursorShapeState.intValue = curShape
@@ -758,8 +776,8 @@ internal object RemoteStreamServer {
         Thread({
             runCatching {
                 sock.tcpNoDelay = true
-                sock.receiveBufferSize = 512 * 1024
-                sock.soTimeout = 10_000
+                sock.receiveBufferSize = 256 * 1024
+                sock.soTimeout = 4_000
                 val dis = DataInputStream(sock.getInputStream())
                 val os = sock.getOutputStream()
                 while (running.get() && !sock.isClosed) {
