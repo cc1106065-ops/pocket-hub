@@ -175,6 +175,8 @@ public class MainActivity extends Activity {
     private LinearLayout chatContainer;
     private Button btnVoiceCancel;
     private Button btnVoice;
+    private LinearLayout queueBannerBar;
+    private TextView tvQueueBanner;
 
     private final List<String[]> history = new ArrayList<String[]>();
     private String currentSessionId = "";
@@ -188,7 +190,13 @@ public class MainActivity extends Activity {
             mainHandler.postDelayed(this, 1000L);
         }
     };
-    private boolean isBusy = false;
+    private volatile boolean isAiReplying = false;
+    private volatile boolean isTranscribing = false;
+    private volatile boolean aiCancelRequested = false;
+    private volatile int activeAiSeq = 0;
+    private volatile HttpURLConnection activeAiConn = null;
+    private volatile String currentPartialReply = "";
+    private final java.util.LinkedList<String> pendingNextQueue = new java.util.LinkedList<String>();
     private volatile boolean serverRunning = true;
     private ServerSocket configServer;
 
@@ -238,6 +246,7 @@ public class MainActivity extends Activity {
     // 思考进度动画
     private TextView activeThinkingView = null;
     private int thinkPct = 10;
+    private long thinkStartMs = 0L;
     private boolean thinkingActive = false;
 
     private final Runnable thinkTicker = new Runnable() {
@@ -246,10 +255,14 @@ public class MainActivity extends Activity {
             if (!thinkingActive || activeThinkingView == null) return;
             if (thinkPct < 96) {
                 thinkPct += (thinkPct < 55 ? 6 : (thinkPct < 82 ? 3 : 1));
-                if (thinkPct > 98) thinkPct = 98;
+                if (thinkPct > 96) thinkPct = 96;
+                activeThinkingView.setText("思考中 " + thinkPct + "% ...");
+                mainHandler.postDelayed(this, 260L);
+            } else {
+                long sec = Math.max(1L, (System.currentTimeMillis() - thinkStartMs) / 1000L);
+                activeThinkingView.setText("思考中（已等待 " + sec + "s）...");
+                mainHandler.postDelayed(this, 500L);
             }
-            activeThinkingView.setText("思考中 " + thinkPct + "% ...");
-            mainHandler.postDelayed(this, 260L);
         }
     };
 
@@ -611,7 +624,50 @@ public class MainActivity extends Activity {
 
         root.addView(liveTuneBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 底部纯语音大横框：待机时整条语音大按钮，录音中自动切为「停止」+「发送」双按钮
+        // 下一条预判排队提示条（AI 回复中预录/预发的下一问会显示在这里）
+        queueBannerBar = new LinearLayout(this);
+        queueBannerBar.setOrientation(LinearLayout.HORIZONTAL);
+        queueBannerBar.setBackgroundColor(Color.parseColor("#FEF3C7"));
+        queueBannerBar.setPadding(dp(10), dp(6), dp(8), dp(6));
+        queueBannerBar.setGravity(Gravity.CENTER_VERTICAL);
+        queueBannerBar.setVisibility(View.GONE);
+
+        tvQueueBanner = new TextView(this);
+        tvQueueBanner.setTextColor(Color.parseColor("#92400E"));
+        tvQueueBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvQueueBanner.setSingleLine(true);
+        tvQueueBanner.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!isAiReplying && !pendingNextQueue.isEmpty()) {
+                    String nextPrompt = pendingNextQueue.removeFirst();
+                    refreshQueueBanner();
+                    sendPrompt(nextPrompt);
+                }
+            }
+        });
+        queueBannerBar.addView(tvQueueBanner, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button btnQueueClear = new Button(this);
+        btnQueueClear.setText("清空");
+        btnQueueClear.setTextColor(Color.parseColor("#92400E"));
+        btnQueueClear.setBackgroundDrawable(makeRoundedBg("#FDE68A", "#F59E0B", 5));
+        btnQueueClear.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        btnQueueClear.setPadding(dp(8), dp(2), dp(8), dp(2));
+        btnQueueClear.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pendingNextQueue.clear();
+                refreshQueueBanner();
+                Toast.makeText(MainActivity.this, "已清空待发队列", Toast.LENGTH_SHORT).show();
+            }
+        });
+        LinearLayout.LayoutParams lpQClr = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26));
+        lpQClr.leftMargin = dp(6);
+        queueBannerBar.addView(btnQueueClear, lpQClr);
+        root.addView(queueBannerBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 底部纯语音大横框：待机「点击说话」；录音「停止」+「发送」；AI回复中「停止回复」+「下一条说话」
         LinearLayout bottomBar = new LinearLayout(this);
         bottomBarView = bottomBar;
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
@@ -629,7 +685,11 @@ public class MainActivity extends Activity {
         btnVoiceCancel.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                cancelVoiceRecord();
+                if (isRecording.get()) {
+                    cancelVoiceRecord();
+                } else if (isAiReplying) {
+                    stopAiReply(false);
+                }
             }
         });
         LinearLayout.LayoutParams lpCancel = new LinearLayout.LayoutParams(0, dp(46), 1f);
@@ -906,9 +966,7 @@ public class MainActivity extends Activity {
                     } else {
                         stopPreRollStandby();
                     }
-                    if (!isRecording.get() && !isBusy && btnVoice != null) {
-                        btnVoice.setText(getVoiceBtnIdleLabel());
-                    }
+                    refreshBottomVoiceBar();
                     dialog.dismiss();
                     Toast.makeText(MainActivity.this, "已设为：" + REC_DURATION_LABELS[which], Toast.LENGTH_SHORT).show();
                 }
@@ -1064,7 +1122,7 @@ public class MainActivity extends Activity {
         if (scrollChat != null) scrollChat.setBackgroundColor(Color.parseColor(getBgPageHex()));
         if (chatContainer == null) return;
         int prevScrollY = scrollChat != null ? scrollChat.getScrollY() : 0;
-        if (history.size() > 0 && !isBusy) {
+        if (history.size() > 0 && !isAiReplying) {
             chatContainer.removeAllViews();
             for (int i = 0; i < history.size(); i++) {
                 String[] pair = history.get(i);
@@ -1397,6 +1455,7 @@ public class MainActivity extends Activity {
     }
 
     private void loadSessionObject(JSONObject obj) {
+        stopAiReply(true);
         history.clear();
         chatContainer.removeAllViews();
         currentSessionId = obj.optString("id", "s_" + System.currentTimeMillis());
@@ -1415,6 +1474,7 @@ public class MainActivity extends Activity {
     }
 
     private void startNewConversation() {
+        stopAiReply(true);
         saveCurrentSession();
         history.clear();
         chatContainer.removeAllViews();
@@ -1455,6 +1515,7 @@ public class MainActivity extends Activity {
             .setNeutralButton("清空历史", new DialogInterface.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
+                    stopAiReply(true);
                     writeAllSessions(new JSONArray());
                     history.clear();
                     chatContainer.removeAllViews();
@@ -1534,9 +1595,99 @@ public class MainActivity extends Activity {
         return tv;
     }
 
+    private void refreshQueueBanner() {
+        if (queueBannerBar == null || tvQueueBanner == null) return;
+        if (pendingNextQueue.isEmpty()) {
+            queueBannerBar.setVisibility(View.GONE);
+            return;
+        }
+        String first = pendingNextQueue.getFirst();
+        String preview = first.replace('\n', ' ').trim();
+        if (preview.length() > 16) preview = preview.substring(0, 16) + "...";
+        tvQueueBanner.setText("下一条待发(" + pendingNextQueue.size() + ")：" + preview);
+        queueBannerBar.setVisibility(View.VISIBLE);
+    }
+
+    private void refreshBottomVoiceBar() {
+        if (btnVoice == null || btnVoiceCancel == null) return;
+        if (isRecording.get()) {
+            btnVoiceCancel.setText("停止");
+            btnVoiceCancel.setBackgroundDrawable(makeRoundedBg("#64748B", "#475569", 8));
+            btnVoiceCancel.setVisibility(View.VISIBLE);
+            btnVoice.setBackgroundDrawable(makeRoundedBg("#2563EB", "#1D4ED8", 8));
+            long sec = Math.max(0L, (System.currentTimeMillis() - recStartMs) / 1000L);
+            btnVoice.setText("发送 (" + sec + "s)");
+        } else if (isTranscribing) {
+            if (isAiReplying) {
+                btnVoiceCancel.setText("停止回复");
+                btnVoiceCancel.setBackgroundDrawable(makeRoundedBg("#DC2626", "#B91C1C", 8));
+                btnVoiceCancel.setVisibility(View.VISIBLE);
+            } else {
+                btnVoiceCancel.setVisibility(View.GONE);
+            }
+            btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 8));
+            btnVoice.setText("识别中...");
+        } else if (isAiReplying) {
+            btnVoiceCancel.setText("停止回复");
+            btnVoiceCancel.setBackgroundDrawable(makeRoundedBg("#DC2626", "#B91C1C", 8));
+            btnVoiceCancel.setVisibility(View.VISIBLE);
+            btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 8));
+            btnVoice.setText("下一条说话");
+        } else {
+            btnVoiceCancel.setVisibility(View.GONE);
+            btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 8));
+            btnVoice.setText(getVoiceBtnIdleLabel());
+        }
+    }
+
+    private void stopAiReply(boolean clearQueue) {
+        if (clearQueue) {
+            pendingNextQueue.clear();
+            refreshQueueBanner();
+        }
+        if (!isAiReplying) return;
+        aiCancelRequested = true;
+        activeAiSeq++;
+        final HttpURLConnection connToClose = activeAiConn;
+        activeAiConn = null;
+        if (connToClose != null) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try { connToClose.disconnect(); } catch (Throwable ignored) {}
+                }
+            }, "RetroAi-Abort").start();
+        }
+        thinkingActive = false;
+        mainHandler.removeCallbacks(thinkTicker);
+        String partial = currentPartialReply != null ? currentPartialReply.trim() : "";
+        if (activeThinkingView != null) {
+            if (partial.length() > 0) {
+                activeThinkingView.setText(formatRichText(partial + "\n\n（已停止回复）"));
+                applyBubbleFontStyle(activeThinkingView);
+                history.add(new String[]{"assistant", partial});
+                saveCurrentSession();
+            } else {
+                activeThinkingView.setText("（已停止回复）");
+                applyBubbleFontStyle(activeThinkingView);
+            }
+            activeThinkingView = null;
+        }
+        currentPartialReply = "";
+        isAiReplying = false;
+        refreshBottomVoiceBar();
+        if (!clearQueue && !pendingNextQueue.isEmpty()) {
+            String nextPrompt = pendingNextQueue.removeFirst();
+            refreshQueueBanner();
+            sendPrompt(nextPrompt);
+        } else if (!clearQueue) {
+            Toast.makeText(this, "已停止当前回复", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void toggleVoiceRecord() {
-        if (isBusy) {
-            Toast.makeText(this, "AI 正在回复中，请稍候", Toast.LENGTH_SHORT).show();
+        if (isTranscribing) {
+            Toast.makeText(this, "语音识别中，请稍候", Toast.LENGTH_SHORT).show();
             return;
         }
         if (isRecording.get()) {
@@ -1570,9 +1721,7 @@ public class MainActivity extends Activity {
         fallbackAudioFile = null;
         isRecording.set(true);
         recStartMs = System.currentTimeMillis();
-        if (btnVoiceCancel != null) btnVoiceCancel.setVisibility(View.VISIBLE);
-        btnVoice.setBackgroundDrawable(makeRoundedBg("#2563EB", "#1D4ED8", 8));
-        btnVoice.setText("发送 (0s)");
+        refreshBottomVoiceBar();
         mainHandler.postDelayed(recTicker, 250L);
 
         if (canUseHotPreRoll) {
@@ -1748,9 +1897,7 @@ public class MainActivity extends Activity {
         isRecording.set(false);
         recUsedPreRoll = false;
         mainHandler.removeCallbacks(recTicker);
-        if (btnVoiceCancel != null) btnVoiceCancel.setVisibility(View.GONE);
-        btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 8));
-        btnVoice.setText(getVoiceBtnIdleLabel());
+        refreshBottomVoiceBar();
         final Thread t = recThread;
         recThread = null;
         new Thread(new Runnable() {
@@ -1773,10 +1920,8 @@ public class MainActivity extends Activity {
         isRecording.set(false);
         recUsedPreRoll = false;
         mainHandler.removeCallbacks(recTicker);
-        if (btnVoiceCancel != null) btnVoiceCancel.setVisibility(View.GONE);
-        btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 8));
-        btnVoice.setText("识别中...");
-        isBusy = true;
+        isTranscribing = true;
+        refreshBottomVoiceBar();
 
         final Thread t = recThread;
         recThread = null;
@@ -1823,8 +1968,8 @@ public class MainActivity extends Activity {
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
-                            isBusy = false;
-                            btnVoice.setText(getVoiceBtnIdleLabel());
+                            isTranscribing = false;
+                            refreshBottomVoiceBar();
                             Toast.makeText(MainActivity.this, elapsedMs < 600 ? "录音太短，请再说一次" : "未采到麦克风数据", Toast.LENGTH_LONG).show();
                             if (elapsedMs >= 600) addSystemTip(tipMsg);
                         }
@@ -1846,8 +1991,8 @@ public class MainActivity extends Activity {
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
-                            isBusy = false;
-                            btnVoice.setText(getVoiceBtnIdleLabel());
+                            isTranscribing = false;
+                            refreshBottomVoiceBar();
                             if (text.length() > 0) {
                                 sendPrompt(text);
                             } else {
@@ -1859,8 +2004,8 @@ public class MainActivity extends Activity {
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
-                            isBusy = false;
-                            btnVoice.setText(getVoiceBtnIdleLabel());
+                            isTranscribing = false;
+                            refreshBottomVoiceBar();
                             addSystemTip("语音失败：" + friendlyNetErr(e));
                         }
                     });
@@ -1916,19 +2061,29 @@ public class MainActivity extends Activity {
     }
 
     private void sendPrompt(final String userText) {
-        if (isBusy) return;
+        if (userText == null || userText.trim().length() == 0) return;
+        final String cleanText = userText.trim();
+        if (isAiReplying) {
+            pendingNextQueue.addLast(cleanText);
+            refreshQueueBanner();
+            Toast.makeText(this, "已排队下一条，回复完自动发（点「停止回复」可立即发）", Toast.LENGTH_SHORT).show();
+            return;
+        }
         final String apiKey = prefs.getString("api_key", BuildSecrets.DEFAULT_AI_KEY).trim();
         if (apiKey.length() == 0) {
             Toast.makeText(this, "请先在「设置」里填入 API Key", Toast.LENGTH_LONG).show();
             showSettingsDialog();
             return;
         }
-        isBusy = true;
-        if (btnVoice != null) btnVoice.setText("AI 回复中...");
+        isAiReplying = true;
+        aiCancelRequested = false;
+        currentPartialReply = "";
+        final int mySeq = ++activeAiSeq;
+        refreshBottomVoiceBar();
         autoScrollEnabled = true;
-        addBubble(userText, true);
+        addBubble(cleanText, true);
         scrollToBottomForce();
-        history.add(new String[]{"user", userText});
+        history.add(new String[]{"user", cleanText});
         saveCurrentSession();
         int maxMsgs = Math.max(2, prefs.getInt("context_turns", 12) * 2 + 1);
         while (history.size() > maxMsgs) {
@@ -1937,6 +2092,7 @@ public class MainActivity extends Activity {
 
         activeThinkingView = addBubble("思考中 10% ...", false);
         thinkPct = 10;
+        thinkStartMs = System.currentTimeMillis();
         thinkingActive = true;
         mainHandler.postDelayed(thinkTicker, 260L);
 
@@ -1944,10 +2100,11 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 try {
-                    final String reply = callAiApi(apiKey);
+                    final String reply = callAiApi(apiKey, mySeq);
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
+                            if (mySeq != activeAiSeq) return;
                             thinkingActive = false;
                             mainHandler.removeCallbacks(thinkTicker);
                             if (activeThinkingView != null) {
@@ -1958,24 +2115,35 @@ public class MainActivity extends Activity {
                             history.add(new String[]{"assistant", reply});
                             saveCurrentSession();
                             updateStatusLight(true, false);
-                            isBusy = false;
-                            if (btnVoice != null) btnVoice.setText(getVoiceBtnIdleLabel());
+                            currentPartialReply = "";
+                            isAiReplying = false;
+                            refreshBottomVoiceBar();
                             scrollToBottom();
+                            if (!pendingNextQueue.isEmpty()) {
+                                String nextPrompt = pendingNextQueue.removeFirst();
+                                refreshQueueBanner();
+                                sendPrompt(nextPrompt);
+                            }
                         }
                     });
                 } catch (final Throwable e) {
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
+                            if (mySeq != activeAiSeq) return;
                             thinkingActive = false;
                             mainHandler.removeCallbacks(thinkTicker);
                             if (activeThinkingView != null) {
                                 activeThinkingView.setText("请求失败：" + friendlyNetErr(e));
                                 activeThinkingView = null;
                             }
-                            isBusy = false;
-                            if (btnVoice != null) btnVoice.setText(getVoiceBtnIdleLabel());
+                            currentPartialReply = "";
+                            isAiReplying = false;
+                            refreshBottomVoiceBar();
                             scrollToBottom();
+                            if (!pendingNextQueue.isEmpty()) {
+                                Toast.makeText(MainActivity.this, "上一条失败，点上方黄条可立即发待发问题", Toast.LENGTH_SHORT).show();
+                            }
                         }
                     });
                 }
@@ -1994,7 +2162,7 @@ public class MainActivity extends Activity {
         return clean + "/v1" + suffix;
     }
 
-    private String callAiApi(String apiKey) throws Exception {
+    private String callAiApi(String apiKey, final int mySeq) throws Exception {
         String protocol = prefs.getString("api_protocol", DEFAULT_PROTOCOL);
         String relay = resolveSmartRelayUrl(false);
         String baseUrl = prefs.getString("base_url", DEFAULT_BASE_URL).trim();
@@ -2097,6 +2265,7 @@ public class MainActivity extends Activity {
 
         String endpoint = relay.length() > 0 ? (relay + relayPath) : upstreamUrl;
         HttpURLConnection conn = openConn(endpoint);
+        activeAiConn = conn;
         conn.setRequestMethod("POST");
         conn.setConnectTimeout(20000);
         conn.setReadTimeout(180000);
@@ -2109,6 +2278,8 @@ public class MainActivity extends Activity {
             conn.setRequestProperty("X-Target-Url", upstreamUrl);
         }
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        conn.setRequestProperty("Accept-Encoding", "identity");
+        conn.setRequestProperty("Connection", "close");
 
         byte[] outBytes = req.toString().getBytes("UTF-8");
         OutputStream os = conn.getOutputStream();
@@ -2125,7 +2296,7 @@ public class MainActivity extends Activity {
 
         String respType = conn.getContentType();
         boolean isSse = respType != null && respType.toLowerCase(Locale.US).contains("text/event-stream");
-        BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
+        BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"), 256);
         StringBuilder rawAll = new StringBuilder();
         StringBuilder sseAnswer = new StringBuilder();
         StringBuilder sseReason = new StringBuilder();
@@ -2135,6 +2306,7 @@ public class MainActivity extends Activity {
 
         String line;
         while ((line = br.readLine()) != null) {
+            if (aiCancelRequested || mySeq != activeAiSeq) break;
             String trimmed = line.trim();
             if (!sawSseLine) {
                 if (trimmed.startsWith("data:") || trimmed.startsWith("event:")) {
@@ -2147,15 +2319,23 @@ public class MainActivity extends Activity {
             }
             if (!trimmed.startsWith("data:")) continue;
             String payload = trimmed.substring(5).trim();
-            if (payload.length() == 0 || "[DONE]".equals(payload)) continue;
+            if (payload.length() == 0) continue;
+            if ("[DONE]".equals(payload)) break;
             try {
                 JSONObject ev = new JSONObject(payload);
                 String evType = ev.optString("type", "");
                 boolean updated = false;
+                boolean streamFinished = false;
                 if ("response.output_text.delta".equals(evType)) {
                     String d = ev.optString("delta", "");
                     if (d.length() > 0) {
                         sseAnswer.append(d);
+                        updated = true;
+                    }
+                } else if ("response.output_text.done".equals(evType)) {
+                    String fullT = ev.optString("text", "");
+                    if (sseAnswer.length() == 0 && fullT.length() > 0) {
+                        sseAnswer.append(fullT);
                         updated = true;
                     }
                 } else if ("response.reasoning_summary_text.delta".equals(evType)
@@ -2170,11 +2350,21 @@ public class MainActivity extends Activity {
                     if (respObj != null) {
                         sseFallbackFull = parseAiReplyText(respObj.toString(), showReasoning);
                     }
+                    streamFinished = true;
+                } else if ("response.failed".equals(evType) || "error".equals(evType)) {
+                    String errMsg = ev.optString("message", "");
+                    JSONObject errObj = ev.optJSONObject("error");
+                    if (errObj != null && errMsg.length() == 0) errMsg = errObj.optString("message", "");
+                    if (errMsg.length() > 0 && sseAnswer.length() == 0) {
+                        sseFallbackFull = "接口返回错误：" + errMsg;
+                    }
+                    streamFinished = true;
                 } else {
                     // 兼容 OpenAI /chat/completions SSE (choices[0].delta)
                     JSONArray choices = ev.optJSONArray("choices");
                     if (choices != null && choices.length() > 0) {
-                        JSONObject delta = choices.getJSONObject(0).optJSONObject("delta");
+                        JSONObject c0 = choices.getJSONObject(0);
+                        JSONObject delta = c0.optJSONObject("delta");
                         if (delta != null) {
                             String rc = delta.optString("reasoning_content", "");
                             if (rc.length() > 0) {
@@ -2190,29 +2380,51 @@ public class MainActivity extends Activity {
                     }
                 }
                 if (updated) {
+                    final String liveTxtNow = composeLiveReply(sseReason.toString(), sseAnswer.toString(), showReasoning);
+                    final boolean hasVisibleText = liveTxtNow.trim().length() > 0;
+                    if (mySeq == activeAiSeq && hasVisibleText) {
+                        currentPartialReply = liveTxtNow;
+                    }
                     long now = System.currentTimeMillis();
-                    if (now - lastStreamUiMs >= 120L) {
+                    if (lastStreamUiMs == 0L || now - lastStreamUiMs >= 100L) {
                         lastStreamUiMs = now;
-                        final String liveTxt = composeLiveReply(sseReason.toString(), sseAnswer.toString(), showReasoning);
-                        if (liveTxt.length() > 0) {
+                        if (hasVisibleText) {
                             mainHandler.post(new Runnable() {
                                 @Override
                                 public void run() {
+                                    if (mySeq != activeAiSeq) return;
                                     thinkingActive = false;
                                     mainHandler.removeCallbacks(thinkTicker);
                                     if (activeThinkingView != null) {
-                                        activeThinkingView.setText(liveTxt);
+                                        activeThinkingView.setText(liveTxtNow);
+                                        activeThinkingView.requestLayout();
+                                        activeThinkingView.invalidate();
                                         scrollToBottom();
+                                    }
+                                }
+                            });
+                        } else if (!showReasoning && sseReason.length() > 0) {
+                            final int rLen = sseReason.length();
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (mySeq != activeAiSeq) return;
+                                    thinkingActive = false;
+                                    mainHandler.removeCallbacks(thinkTicker);
+                                    if (activeThinkingView != null) {
+                                        activeThinkingView.setText("深度思考中（已推演 " + rLen + " 字）...");
                                     }
                                 }
                             });
                         }
                     }
                 }
+                if (streamFinished) break;
             } catch (Throwable ignored) {}
         }
-        br.close();
-        conn.disconnect();
+        try { br.close(); } catch (Throwable ignored) {}
+        if (activeAiConn == conn) activeAiConn = null;
+        try { conn.disconnect(); } catch (Throwable ignored) {}
 
         if (sawSseLine) {
             String composed = composeLiveReply(sseReason.toString(), sseAnswer.toString(), showReasoning);
@@ -2561,7 +2773,7 @@ public class MainActivity extends Activity {
         final int[] selMicSens = new int[] { getMicSensitivityLevel() };
 
         // 0. 软件自动更新
-        addSectionHeader(box, "软件自动更新与工具（当前 v4.0.11）");
+        addSectionHeader(box, "软件自动更新与工具（当前 v4.0.12）");
         Button btnOpenClip = makeSmallBtn("打开网页剪贴板同步", "#475569");
         btnOpenClip.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -2945,9 +3157,7 @@ public class MainActivity extends Activity {
                     } else {
                         stopPreRollStandby();
                     }
-                    if (!isRecording.get() && !isBusy && btnVoice != null) {
-                        btnVoice.setText(getVoiceBtnIdleLabel());
-                    }
+                    refreshBottomVoiceBar();
                     refreshAllBubbleStyles();
                     Toast.makeText(MainActivity.this, "设置已保存并立即生效", Toast.LENGTH_SHORT).show();
                 }
