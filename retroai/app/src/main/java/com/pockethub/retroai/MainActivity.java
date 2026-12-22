@@ -308,10 +308,16 @@ public class MainActivity extends Activity {
     private int preRollFilled = 0;
     private volatile int preRollSampleRate = 16000;
     private volatile boolean recUsedPreRoll = false;
+    private volatile boolean isTailDelaying = false;
+    private Runnable pendingTailStop = null;
 
-    private static final int[] REC_DURATION_OPTIONS = new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    private static final int[] REC_DURATION_OPTIONS = new int[] {0, 1, 2, 3};
     private static final String[] REC_DURATION_LABELS = new String[] {
-            "关闭预录", "补录前1秒", "补录前2秒", "补录前3秒", "补录前4秒", "补录前5秒", "补录前6秒", "补录前7秒", "补录前8秒", "补录前9秒", "补录前10秒"
+            "关闭预录", "预录前1秒", "预录前2秒", "预录前3秒"
+    };
+    private static final int[] REC_TAIL_OPTIONS = new int[] {0, 1, 2};
+    private static final String[] REC_TAIL_LABELS = new String[] {
+            "关闭延录", "延录后1秒", "延录后2秒"
     };
     private static final String[][] REC_ENGINE_OPTIONS = new String[][] {
             {"0", "自动兼容"},
@@ -422,6 +428,16 @@ public class MainActivity extends Activity {
                 ed.putInt("rec_engine_mode", 0);
             }
             ed.putBoolean("voice_v420_migrated", true);
+            ed.commit();
+        }
+        // v4.0.21 一次性迁移：默认开启预录前1秒 + 停止后尾音延录1秒，防丢开头和结尾字
+        if (!prefs.getBoolean("voice_v421_migrated", false)) {
+            SharedPreferences.Editor ed = prefs.edit();
+            if (prefs.getInt("rec_duration_sec", 0) <= 0) {
+                ed.putInt("rec_duration_sec", 1);
+            }
+            ed.putInt("rec_tail_delay_sec", 1);
+            ed.putBoolean("voice_v421_migrated", true);
             ed.commit();
         }
         mainHandler = new Handler(Looper.getMainLooper());
@@ -1952,9 +1968,16 @@ public class MainActivity extends Activity {
     }
 
     private int getRecDurationSec() {
-        int sec = prefs.getInt("rec_duration_sec", 0);
+        int sec = prefs.getInt("rec_duration_sec", 1);
         if (sec < 0) sec = 0;
-        if (sec > 10) sec = 10;
+        if (sec > 3) sec = 3;
+        return sec;
+    }
+
+    private int getRecTailDelaySec() {
+        int sec = prefs.getInt("rec_tail_delay_sec", 1);
+        if (sec < 0) sec = 0;
+        if (sec > 2) sec = 2;
         return sec;
     }
 
@@ -3007,9 +3030,14 @@ public class MainActivity extends Activity {
                 setBtnWeight(btnVoiceStopKeep, 0.8f);
             }
             setBtnWeight(btnVoice, 1.4f);
-            btnVoice.setBackgroundDrawable(makeRoundedBg("#2563EB", "#1D4ED8", 8));
-            long sec = Math.max(0L, (System.currentTimeMillis() - recStartMs) / 1000L);
-            btnVoice.setText("发送 (" + sec + "s)");
+            if (isTailDelaying) {
+                btnVoice.setBackgroundDrawable(makeRoundedBg("#D97706", "#B45309", 8));
+                btnVoice.setText("收尾多录" + getRecTailDelaySec() + "s...");
+            } else {
+                btnVoice.setBackgroundDrawable(makeRoundedBg("#2563EB", "#1D4ED8", 8));
+                long sec = Math.max(0L, (System.currentTimeMillis() - recStartMs) / 1000L);
+                btnVoice.setText("发送 (" + sec + "s)");
+            }
         } else if (isTranscribing) {
             if (btnCamera != null) btnCamera.setVisibility(View.GONE);
             if (btnStagedSend != null) btnStagedSend.setVisibility(View.GONE);
@@ -3336,6 +3364,11 @@ public class MainActivity extends Activity {
     }
 
     private void cancelVoiceRecord() {
+        if (pendingTailStop != null) {
+            mainHandler.removeCallbacks(pendingTailStop);
+            pendingTailStop = null;
+        }
+        isTailDelaying = false;
         if (!isRecording.get()) return;
         isRecording.set(false);
         recUsedPreRoll = false;
@@ -3360,6 +3393,32 @@ public class MainActivity extends Activity {
     }
 
     private void stopVoiceAndTranscribe(final boolean autoSend) {
+        int tailSec = getRecTailDelaySec();
+        if (autoSend && tailSec > 0 && isRecording.get() && !isTailDelaying) {
+            isTailDelaying = true;
+            refreshBottomVoiceBar();
+            pendingTailStop = new Runnable() {
+                @Override
+                public void run() {
+                    isTailDelaying = false;
+                    pendingTailStop = null;
+                    if (isRecording.get()) {
+                        stopVoiceAndTranscribeNow(true);
+                    }
+                }
+            };
+            mainHandler.postDelayed(pendingTailStop, tailSec * 1000L);
+            return;
+        }
+        if (pendingTailStop != null) {
+            mainHandler.removeCallbacks(pendingTailStop);
+            pendingTailStop = null;
+        }
+        isTailDelaying = false;
+        stopVoiceAndTranscribeNow(autoSend);
+    }
+
+    private void stopVoiceAndTranscribeNow(final boolean autoSend) {
         final long elapsedMs = System.currentTimeMillis() - recStartMs;
         isRecording.set(false);
         recUsedPreRoll = false;
@@ -4282,6 +4341,7 @@ public class MainActivity extends Activity {
         final String[] selEffort = new String[] { prefs.getString("effort", DEFAULT_EFFORT) };
         // 外观参数统一通过「回主界面实时调参栏」所见即所得调整并实时保存
         final int[] selRecDur = new int[] { getRecDurationSec() };
+        final int[] selRecTail = new int[] { getRecTailDelaySec() };
         final int[] selRecEngine = new int[] { getRecEngineMode() };
         final int[] selSttMode = new int[] { getSttMode() };
         final int[] selMicSens = new int[] { getMicSensitivityLevel() };
@@ -4492,7 +4552,7 @@ public class MainActivity extends Activity {
         final EditText edMaxTokens = addField(box, "单次最大输出 Tokens (512 ~ 16384)", String.valueOf(prefs.getInt("max_tokens", 4096)), "4096");
 
         // 4.5 语音定时录音（1~10秒可选）与旧机录音引擎
-        addSectionHeader(box, "语音预录补发（常驻热待机，补录点击前 N 秒）");
+        addSectionHeader(box, "语音预录与尾音延录（防丢开头与结尾）");
         TextView tvRecDurLbl = new TextView(this);
         tvRecDurLbl.setText("打开界面后常驻静默预录，点击说话时自动把前 N 秒一起发给 AI（不会自动截断）");
         tvRecDurLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
@@ -4522,6 +4582,34 @@ public class MainActivity extends Activity {
         }
         hsvRecDur.addView(recDurRow);
         box.addView(hsvRecDur);
+
+        TextView tvRecTailLbl = new TextView(this);
+        tvRecTailLbl.setText("尾音延录（点击发送后多录 N 秒再发，不影响播报延迟）");
+        tvRecTailLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvRecTailLbl.setPadding(0, dp(6), 0, dp(2));
+        box.addView(tvRecTailLbl);
+
+        final Button[] recTailBtns = new Button[REC_TAIL_OPTIONS.length];
+        LinearLayout recTailRow = new LinearLayout(this);
+        recTailRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < REC_TAIL_OPTIONS.length; i++) {
+            final int idx = i;
+            Button b = makeSmallBtn(REC_TAIL_LABELS[i], REC_TAIL_OPTIONS[i] == selRecTail[0] ? "#0D9488" : "#334155");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    selRecTail[0] = REC_TAIL_OPTIONS[idx];
+                    for (int k = 0; k < recTailBtns.length; k++) {
+                        recTailBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#0D9488" : "#334155"));
+                    }
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) lp.leftMargin = dp(4);
+            recTailRow.addView(b, lp);
+            recTailBtns[i] = b;
+        }
+        box.addView(recTailRow);
 
         TextView tvMicSensLbl = new TextView(this);
         tvMicSensLbl.setText("麦克风灵敏度（5 档可调：1档极低 ~ 5档极高）");
@@ -4824,6 +4912,7 @@ public class MainActivity extends Activity {
                         .putInt("context_turns", ctxVal)
                         .putInt("max_tokens", maxTokVal)
                         .putInt("rec_duration_sec", selRecDur[0])
+                        .putInt("rec_tail_delay_sec", selRecTail[0])
                         .putInt("rec_engine_mode", selRecEngine[0])
                         .putInt("stt_mode", selSttMode[0])
                         .putInt("mic_sensitivity_level", selMicSens[0])
@@ -5425,6 +5514,11 @@ public class MainActivity extends Activity {
 
     private void releaseAllForegroundResources() {
         // 离开前台/返回主屏时 0 延迟强释放全部麦克风 + 摄像头句柄与后台轮询，绝不占用极速远控等其他软件
+        if (pendingTailStop != null) {
+            mainHandler.removeCallbacks(pendingTailStop);
+            pendingTailStop = null;
+        }
+        isTailDelaying = false;
         if (isRecording.get()) {
             isRecording.set(false);
             recUsedPreRoll = false;
