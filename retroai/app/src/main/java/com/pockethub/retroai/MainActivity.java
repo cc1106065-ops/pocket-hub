@@ -27,6 +27,7 @@ import android.text.style.RelativeSizeSpan;
 import android.text.style.StyleSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -109,6 +110,44 @@ public class MainActivity extends Activity {
             {"2", "全加粗"}
     };
 
+    // 10 档背景色（纯白 -> 柔白 -> 微灰 -> 暖纸 -> 淡蓝灰 -> 浅绿 -> 中灰 -> 深暗灰）: {名称, 页面背景, AI气泡背景, 气泡边框}
+    private static final String[][] BG_COLOR_PRESETS = new String[][] {
+            {"纯白", "#FFFFFF", "#F8FAFC", "#E2E8F0"},
+            {"柔白", "#F3F4F6", "#FFFFFF", "#E2E8F0"},
+            {"微灰1", "#E5E7EB", "#F9FAFB", "#CBD5E1"},
+            {"微灰2", "#D1D5DB", "#F3F4F6", "#9CA3AF"},
+            {"暖纸白", "#F5F0E6", "#FAF7F0", "#DDD3C0"},
+            {"护眼米", "#EDE7D9", "#F7F3EA", "#D6CCB8"},
+            {"淡蓝灰", "#E2E8F0", "#F1F5F9", "#CBD5E1"},
+            {"浅绿纸", "#E6EFE6", "#F2F7F2", "#C5D8C5"},
+            {"中灰", "#CBD5E1", "#E2E8F0", "#94A3B8"},
+            {"深暗灰", "#181C24", "#222834", "#334155"}
+    };
+
+    // 普通正文颜色（8 档手动可选）
+    private static final String[][] BODY_COLOR_OPTIONS = new String[][] {
+            {"纯黑", "#000000"},
+            {"炭黑", "#111827"},
+            {"深灰", "#334155"},
+            {"中灰", "#475569"},
+            {"深蓝", "#1E3A8A"},
+            {"深棕", "#451A03"},
+            {"深绿", "#14532D"},
+            {"纯白", "#FFFFFF"}
+    };
+
+    // 加粗重点字颜色（8 档手动可选）
+    private static final String[][] BOLD_COLOR_OPTIONS = new String[][] {
+            {"纯黑", "#000000"},
+            {"亮蓝", "#1D4ED8"},
+            {"深红", "#B91C1C"},
+            {"橙棕", "#C2410C"},
+            {"深紫", "#6D28D9"},
+            {"墨绿", "#047857"},
+            {"金黄", "#FBBF24"},
+            {"纯白", "#FFFFFF"}
+    };
+
     private static final String[][] ASSISTANT_PRESETS = new String[][] {
             {"通用", "你是一位博学、清晰、高效的中文 AI 助手。回答直接给重点，结构清晰，不废话。"},
             {"代码", "你是资深全栈与移动端架构师。给出可直接运行的完整代码，注重边界条件、性能和零语法错误。"},
@@ -122,9 +161,12 @@ public class MainActivity extends Activity {
     private Handler mainHandler;
     private SSLSocketFactory compatSsl;
 
+    private LinearLayout rootLayout;
     private View statusDotView;
     private TextView tvTitle;
     private ScrollView scrollChat;
+    private volatile boolean autoScrollEnabled = true;
+    private float lastTouchY = 0f;
     private LinearLayout chatContainer;
     private Button btnVoiceCancel;
     private Button btnVoice;
@@ -132,12 +174,13 @@ public class MainActivity extends Activity {
     private final List<String[]> history = new ArrayList<String[]>();
     private String currentSessionId = "";
     private volatile boolean connOnline = false;
+    private final AtomicBoolean connProbeBusy = new AtomicBoolean(false);
     private final Runnable connProbeTicker = new Runnable() {
         @Override
         public void run() {
             if (!serverRunning) return;
             probeConnectionStatus();
-            mainHandler.postDelayed(this, 15000L);
+            mainHandler.postDelayed(this, 1000L);
         }
     };
     private boolean isBusy = false;
@@ -225,7 +268,7 @@ public class MainActivity extends Activity {
         buildUi();
         if (!restoreLatestSession()) {
             currentSessionId = "s_" + System.currentTimeMillis();
-            addSystemTip("极简AI v4.0.8 已就绪（支持常驻预录补发前N秒 · 点一下开录，说完点「发送」）");
+            addSystemTip("极简AI v4.0.9 已就绪（支持10档护眼背景、正文/加粗色独立调、手滑暂停自动滚）");
         }
         startLanConfigServer();
         mainHandler.postDelayed(connProbeTicker, 400L);
@@ -315,10 +358,12 @@ public class MainActivity extends Activity {
     }
 
     private void probeConnectionStatus() {
+        if (!connProbeBusy.compareAndSet(false, true)) return;
         final String relay = prefs.getString("relay_url", "").trim();
         final String base = prefs.getString("base_url", DEFAULT_BASE_URL).trim();
         final String target = relay.length() > 0 ? relay : base;
         if (target.length() == 0) {
+            connProbeBusy.set(false);
             updateStatusLight(false, false);
             return;
         }
@@ -335,8 +380,8 @@ public class MainActivity extends Activity {
                         ((HttpsURLConnection) conn).setSSLSocketFactory(compatSsl);
                     }
                     conn.setRequestMethod("GET");
-                    conn.setConnectTimeout(2500);
-                    conn.setReadTimeout(2500);
+                    conn.setConnectTimeout(800);
+                    conn.setReadTimeout(800);
                     int code = conn.getResponseCode();
                     ok = (code > 0 && code < 500);
                 } catch (Throwable ignored) {
@@ -345,6 +390,7 @@ public class MainActivity extends Activity {
                     if (conn != null) {
                         try { conn.disconnect(); } catch (Throwable ignored) {}
                     }
+                    connProbeBusy.set(false);
                 }
                 updateStatusLight(ok, false);
             }
@@ -353,8 +399,9 @@ public class MainActivity extends Activity {
 
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
+        rootLayout = root;
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor("#F8FAFC"));
+        root.setBackgroundColor(Color.parseColor(getBgPageHex()));
 
         // 顶部白底极简栏：左上角红绿灯 + 模型名，右上角仅留「对话」「设置」两个按钮
         LinearLayout topBar = new LinearLayout(this);
@@ -420,9 +467,35 @@ public class MainActivity extends Activity {
         topDivider.setBackgroundColor(Color.parseColor("#E2E8F0"));
         root.addView(topDivider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
 
-        // 中部白色聊天区
+        // 中部聊天区（支持手动上滑暂停自动滚、滑回底部自动恢复跟随）
         scrollChat = new ScrollView(this);
-        scrollChat.setBackgroundColor(Color.parseColor("#F8FAFC"));
+        scrollChat.setBackgroundColor(Color.parseColor(getBgPageHex()));
+        scrollChat.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                int act = event.getAction();
+                if (act == MotionEvent.ACTION_DOWN) {
+                    lastTouchY = event.getY();
+                } else if (act == MotionEvent.ACTION_MOVE) {
+                    float dy = event.getY() - lastTouchY;
+                    lastTouchY = event.getY();
+                    if (dy > 4f) {
+                        // 手指向下拉（画面往上翻看旧内容）-> 立即暂停自动滚到底
+                        autoScrollEnabled = false;
+                    } else if (dy < -4f) {
+                        // 手指往上滑（往底部看）-> 如果已经接近底部则自动恢复跟随
+                        if (isScrollNearBottom()) {
+                            autoScrollEnabled = true;
+                        }
+                    }
+                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                    if (isScrollNearBottom()) {
+                        autoScrollEnabled = true;
+                    }
+                }
+                return false;
+            }
+        });
         chatContainer = new LinearLayout(this);
         chatContainer.setOrientation(LinearLayout.VERTICAL);
         chatContainer.setPadding(dp(8), dp(8), dp(8), dp(10));
@@ -545,6 +618,50 @@ public class MainActivity extends Activity {
         return m;
     }
 
+    private int getBgColorIdx() {
+        int idx = prefs.getInt("bg_color_idx", 1);
+        if (idx < 0 || idx >= BG_COLOR_PRESETS.length) idx = 1;
+        return idx;
+    }
+
+    private String getBgPageHex() {
+        return BG_COLOR_PRESETS[getBgColorIdx()][1];
+    }
+
+    private String getBgBubbleHex() {
+        return BG_COLOR_PRESETS[getBgColorIdx()][2];
+    }
+
+    private String getBgBorderHex() {
+        return BG_COLOR_PRESETS[getBgColorIdx()][3];
+    }
+
+    private int getBodyColorIdx() {
+        int idx = prefs.getInt("body_color_idx", 1);
+        if (idx < 0 || idx >= BODY_COLOR_OPTIONS.length) idx = 1;
+        return idx;
+    }
+
+    private String getBodyColorHex() {
+        return BODY_COLOR_OPTIONS[getBodyColorIdx()][1];
+    }
+
+    private int getBoldColorIdx() {
+        int idx = prefs.getInt("bold_color_idx", 0);
+        if (idx < 0 || idx >= BOLD_COLOR_OPTIONS.length) idx = 0;
+        return idx;
+    }
+
+    private String getBoldColorHex() {
+        return BOLD_COLOR_OPTIONS[getBoldColorIdx()][1];
+    }
+
+    private boolean isScrollNearBottom() {
+        if (scrollChat == null || chatContainer == null) return true;
+        int diff = chatContainer.getBottom() - (scrollChat.getHeight() + scrollChat.getScrollY());
+        return diff <= dp(42);
+    }
+
     private int getRecDurationSec() {
         int sec = prefs.getInt("rec_duration_sec", 5);
         if (sec < 0) sec = 0;
@@ -566,21 +683,56 @@ public class MainActivity extends Activity {
     }
 
     private byte[] applyMicGain(byte[] pcm, int level) {
-        if (pcm == null || pcm.length < 2) return pcm;
+        if (pcm == null || pcm.length < 4) return pcm;
         int idx = Math.max(0, Math.min(4, level - 1));
-        float gain = MIC_SENS_GAINS[idx];
-        if (Math.abs(gain - 1.0f) < 0.01f) return pcm;
-        byte[] out = new byte[pcm.length];
-        int len = pcm.length & ~1;
-        for (int i = 0; i < len; i += 2) {
-            int lo = pcm[i] & 0xFF;
-            int hi = pcm[i + 1];
-            int sample = (hi << 8) | lo;
-            int scaled = (int) (sample * gain);
-            if (scaled > 32767) scaled = 32767;
-            else if (scaled < -32768) scaled = -32768;
-            out[i] = (byte) (scaled & 0xFF);
-            out[i + 1] = (byte) ((scaled >> 8) & 0xFF);
+        float sensMult = MIC_SENS_GAINS[idx];
+        int nSamples = pcm.length / 2;
+        float[] filt = new float[nSamples];
+
+        // 1. 高通滤波：去除旧机麦克风直流偏置与 50Hz 低频底噪嗡嗡声
+        float prevX = 0f;
+        float prevY = 0f;
+        float maxAbs = 1f;
+        for (int i = 0; i < nSamples; i++) {
+            int lo = pcm[i * 2] & 0xFF;
+            int hi = pcm[i * 2 + 1];
+            float x = (float) ((short) ((hi << 8) | lo));
+            float y = 0.96f * (prevY + x - prevX);
+            prevX = x;
+            prevY = y;
+            filt[i] = y;
+            float a = Math.abs(y);
+            if (a > maxAbs) maxAbs = a;
+        }
+
+        // 2. 智能自动增益 (AGC) + 5 档灵敏度联合防爆音缩放
+        // 目标峰值随灵敏度档位提升，但严格限幅防削波失真
+        float targetPeak = 14000f + idx * 3200f; // 1档:14000 .. 5档:26800
+        float autoGain = targetPeak / maxAbs;
+        float maxAllowedGain = 1.6f * sensMult;
+        float finalGain = Math.min(autoGain, maxAllowedGain);
+        if (finalGain < 0.35f) finalGain = 0.35f;
+
+        // 3. 轻度噪声门限 + 软限幅输出 16-bit PCM
+        float noiseFloor = (idx >= 3) ? 90f : 140f;
+        byte[] out = new byte[nSamples * 2];
+        for (int i = 0; i < nSamples; i++) {
+            float v = filt[i];
+            if (Math.abs(v) < noiseFloor) {
+                v *= 0.2f;
+            }
+            float s = v * finalGain;
+            // 软限幅避免爆音破音影响 Whisper 识别
+            if (s > 26000f) {
+                s = 26000f + (s - 26000f) * 0.25f;
+            } else if (s < -26000f) {
+                s = -26000f + (s + 26000f) * 0.25f;
+            }
+            int iv = (int) s;
+            if (iv > 32767) iv = 32767;
+            else if (iv < -32768) iv = -32768;
+            out[i * 2] = (byte) (iv & 0xFF);
+            out[i * 2 + 1] = (byte) ((iv >> 8) & 0xFF);
         }
         return out;
     }
@@ -780,6 +932,8 @@ public class MainActivity extends Activity {
     }
 
     private void refreshAllBubbleStyles() {
+        if (rootLayout != null) rootLayout.setBackgroundColor(Color.parseColor(getBgPageHex()));
+        if (scrollChat != null) scrollChat.setBackgroundColor(Color.parseColor(getBgPageHex()));
         if (chatContainer == null) return;
         if (history.size() > 0 && !isBusy) {
             chatContainer.removeAllViews();
@@ -798,10 +952,10 @@ public class MainActivity extends Activity {
     }
 
     private CharSequence formatRichText(String raw) {
-        return formatRichTextWithStyle(raw, getFontScalePct(), getBoldFontScalePct(), getBoldWeightMode());
+        return formatRichTextWithStyle(raw, getFontScalePct(), getBoldFontScalePct(), getBoldWeightMode(), getBoldColorHex());
     }
 
-    private CharSequence formatRichTextWithStyle(String raw, int bodyPct, int boldPct, int boldWeight) {
+    private CharSequence formatRichTextWithStyle(String raw, int bodyPct, int boldPct, int boldWeight, String boldColorHex) {
         if (raw == null || raw.indexOf("**") < 0) return raw;
         SpannableStringBuilder ssb = new SpannableStringBuilder();
         int idx = 0;
@@ -831,10 +985,8 @@ public class MainActivity extends Activity {
                 if (boldWeight >= 1) {
                     ssb.setSpan(new StyleSpan(Typeface.BOLD), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 }
-                if (boldWeight >= 2) {
-                    ssb.setSpan(new ForegroundColorSpan(Color.parseColor("#000000")), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                } else if (boldWeight == 1) {
-                    ssb.setSpan(new ForegroundColorSpan(Color.parseColor("#1E293B")), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                if (boldColorHex != null && boldColorHex.length() > 0) {
+                    ssb.setSpan(new ForegroundColorSpan(Color.parseColor(boldColorHex)), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 }
             }
             idx = end + 2;
@@ -1001,6 +1153,19 @@ public class MainActivity extends Activity {
     }
 
     private void scrollToBottom() {
+        if (!autoScrollEnabled) return;
+        scrollChat.post(new Runnable() {
+            @Override
+            public void run() {
+                if (autoScrollEnabled) {
+                    scrollChat.fullScroll(View.FOCUS_DOWN);
+                }
+            }
+        });
+    }
+
+    private void scrollToBottomForce() {
+        autoScrollEnabled = true;
         scrollChat.post(new Runnable() {
             @Override
             public void run() {
@@ -1024,10 +1189,10 @@ public class MainActivity extends Activity {
         tv.setTag("bubble");
         tv.setText(isUser ? text : formatRichText(text));
         applyBubbleFontStyle(tv);
-        tv.setTextColor(isUser ? Color.WHITE : Color.parseColor("#334155"));
+        tv.setTextColor(isUser ? Color.WHITE : Color.parseColor(getBodyColorHex()));
         tv.setBackgroundDrawable(isUser
                 ? makeRoundedBg("#2563EB", "#1D4ED8", 10)
-                : makeRoundedBg("#FFFFFF", "#E2E8F0", 10));
+                : makeRoundedBg(getBgBubbleHex(), getBgBorderHex(), 10));
         tv.setPadding(dp(10), dp(8), dp(10), dp(8));
         tv.setLineSpacing(dp(3), 1.0f);
 
@@ -1103,7 +1268,7 @@ public class MainActivity extends Activity {
         }
 
         final int engineMode = getRecEngineMode();
-        final boolean preferMediaRecorder = (engineMode == 1) || (engineMode == 0 && Build.VERSION.SDK_INT <= 10);
+        final boolean preferMediaRecorder = (engineMode == 1);
 
         recThread = new Thread(new Runnable() {
             @Override
@@ -1403,8 +1568,18 @@ public class MainActivity extends Activity {
         DataOutputStream dos = new DataOutputStream(conn.getOutputStream());
         dos.writeBytes("--" + boundary + "\r\n");
         dos.writeBytes("Content-Disposition: form-data; name=\"model\"\r\n\r\n");
-        String vModel = voiceKey.startsWith("gsk_") ? "whisper-large-v3-turbo" : "FunAudioLLM/SenseVoiceSmall";
+        boolean isGroq = voiceKey.startsWith("gsk_");
+        String vModel = isGroq ? "whisper-large-v3-turbo" : "FunAudioLLM/SenseVoiceSmall";
         dos.write(vModel.getBytes("UTF-8"));
+        if (isGroq) {
+            dos.writeBytes("\r\n--" + boundary + "\r\n");
+            dos.writeBytes("Content-Disposition: form-data; name=\"language\"\r\n\r\nzh");
+            dos.writeBytes("\r\n--" + boundary + "\r\n");
+            dos.writeBytes("Content-Disposition: form-data; name=\"temperature\"\r\n\r\n0");
+            dos.writeBytes("\r\n--" + boundary + "\r\n");
+            dos.writeBytes("Content-Disposition: form-data; name=\"prompt\"\r\n\r\n");
+            dos.write("以下是普通话日常中文语音对话，请使用简体中文准确转写，不要输出无意义英文或乱码。".getBytes("UTF-8"));
+        }
         dos.writeBytes("\r\n--" + boundary + "\r\n");
         dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"" + fileName + "\"\r\n");
         dos.writeBytes("Content-Type: " + mimeType + "\r\n\r\n");
@@ -1436,7 +1611,9 @@ public class MainActivity extends Activity {
         }
         isBusy = true;
         if (btnVoice != null) btnVoice.setText("AI 回复中...");
+        autoScrollEnabled = true;
         addBubble(userText, true);
+        scrollToBottomForce();
         history.add(new String[]{"user", userText});
         saveCurrentSession();
         int maxMsgs = Math.max(2, prefs.getInt("context_turns", 12) * 2 + 1);
@@ -2065,12 +2242,15 @@ public class MainActivity extends Activity {
         final int[] selWeightMode = new int[] { getFontWeightMode() };
         final int[] selBoldPct = new int[] { getBoldFontScalePct() };
         final int[] selBoldWeight = new int[] { getBoldWeightMode() };
+        final int[] selBgIdx = new int[] { getBgColorIdx() };
+        final int[] selBodyColorIdx = new int[] { getBodyColorIdx() };
+        final int[] selBoldColorIdx = new int[] { getBoldColorIdx() };
         final int[] selRecDur = new int[] { getRecDurationSec() };
         final int[] selRecEngine = new int[] { getRecEngineMode() };
         final int[] selMicSens = new int[] { getMicSensitivityLevel() };
 
         // 0. 软件自动更新
-        addSectionHeader(box, "软件自动更新与工具（当前 v4.0.8）");
+        addSectionHeader(box, "软件自动更新与工具（当前 v4.0.9）");
         Button btnOpenClip = makeSmallBtn("打开网页剪贴板同步", "#475569");
         btnOpenClip.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -2387,7 +2567,9 @@ public class MainActivity extends Activity {
             public void run() {
                 tvFontPctLbl.setText("① 普通正文大小：" + selFontPct[0] + "%");
                 tvBoldPctLbl.setText("② 加粗重点字大小：" + selBoldPct[0] + "%");
-                tvFontPreview.setText(formatRichTextWithStyle("预览：普通正文效果，**加粗重点字效果**。", selFontPct[0], selBoldPct[0], selBoldWeight[0]));
+                tvFontPreview.setText(formatRichTextWithStyle("预览：普通正文效果，**加粗重点字效果**。", selFontPct[0], selBoldPct[0], selBoldWeight[0], BOLD_COLOR_OPTIONS[selBoldColorIdx[0]][1]));
+                tvFontPreview.setTextColor(Color.parseColor(BODY_COLOR_OPTIONS[selBodyColorIdx[0]][1]));
+                tvFontPreview.setBackgroundDrawable(makeRoundedBg(BG_COLOR_PRESETS[selBgIdx[0]][2], BG_COLOR_PRESETS[selBgIdx[0]][3], 8));
                 tvFontPreview.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.0f * (selFontPct[0] / 100.0f));
                 if (selWeightMode[0] == 2) {
                     tvFontPreview.setTypeface(Typeface.DEFAULT_BOLD);
@@ -2505,6 +2687,102 @@ public class MainActivity extends Activity {
         }
         box.addView(boldWRow);
 
+        // ③ 10 档护眼背景色（纯白 -> 柔白 -> 微灰 -> 暖纸 -> 中灰 -> 深暗灰）
+        TextView tvBgLbl = new TextView(this);
+        tvBgLbl.setText("③ 背景颜色（10 档可选：纯白 / 柔白 / 微灰 / 暖纸 / 深灰）");
+        tvBgLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvBgLbl.setPadding(0, dp(8), 0, dp(2));
+        box.addView(tvBgLbl);
+
+        HorizontalScrollView hsvBg = new HorizontalScrollView(this);
+        LinearLayout bgRow = new LinearLayout(this);
+        bgRow.setOrientation(LinearLayout.HORIZONTAL);
+        final Button[] bgBtns = new Button[BG_COLOR_PRESETS.length];
+        for (int i = 0; i < BG_COLOR_PRESETS.length; i++) {
+            final int idx = i;
+            Button b = makeSmallBtn(BG_COLOR_PRESETS[i][0], selBgIdx[0] == i ? "#2563EB" : "#475569");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    selBgIdx[0] = idx;
+                    for (int k = 0; k < bgBtns.length; k++) {
+                        bgBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#2563EB" : "#475569"));
+                    }
+                    updatePreview.run();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) lp.leftMargin = dp(4);
+            bgRow.addView(b, lp);
+            bgBtns[i] = b;
+        }
+        hsvBg.addView(bgRow);
+        box.addView(hsvBg);
+
+        // ④ 普通正文颜色（8 档手动可选）
+        TextView tvBodyColLbl = new TextView(this);
+        tvBodyColLbl.setText("④ 普通正文颜色");
+        tvBodyColLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvBodyColLbl.setPadding(0, dp(8), 0, dp(2));
+        box.addView(tvBodyColLbl);
+
+        HorizontalScrollView hsvBodyCol = new HorizontalScrollView(this);
+        LinearLayout bodyColRow = new LinearLayout(this);
+        bodyColRow.setOrientation(LinearLayout.HORIZONTAL);
+        final Button[] bodyColBtns = new Button[BODY_COLOR_OPTIONS.length];
+        for (int i = 0; i < BODY_COLOR_OPTIONS.length; i++) {
+            final int idx = i;
+            Button b = makeSmallBtn(BODY_COLOR_OPTIONS[i][0], selBodyColorIdx[0] == i ? "#1A73E8" : "#475569");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    selBodyColorIdx[0] = idx;
+                    for (int k = 0; k < bodyColBtns.length; k++) {
+                        bodyColBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#1A73E8" : "#475569"));
+                    }
+                    updatePreview.run();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) lp.leftMargin = dp(4);
+            bodyColRow.addView(b, lp);
+            bodyColBtns[i] = b;
+        }
+        hsvBodyCol.addView(bodyColRow);
+        box.addView(hsvBodyCol);
+
+        // ⑤ 加粗重点字颜色（8 档手动可选）
+        TextView tvBoldColLbl = new TextView(this);
+        tvBoldColLbl.setText("⑤ 加粗重点字颜色");
+        tvBoldColLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvBoldColLbl.setPadding(0, dp(8), 0, dp(2));
+        box.addView(tvBoldColLbl);
+
+        HorizontalScrollView hsvBoldCol = new HorizontalScrollView(this);
+        LinearLayout boldColRow = new LinearLayout(this);
+        boldColRow.setOrientation(LinearLayout.HORIZONTAL);
+        final Button[] boldColBtns = new Button[BOLD_COLOR_OPTIONS.length];
+        for (int i = 0; i < BOLD_COLOR_OPTIONS.length; i++) {
+            final int idx = i;
+            Button b = makeSmallBtn(BOLD_COLOR_OPTIONS[i][0], selBoldColorIdx[0] == i ? "#0D9488" : "#475569");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    selBoldColorIdx[0] = idx;
+                    for (int k = 0; k < boldColBtns.length; k++) {
+                        boldColBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#0D9488" : "#475569"));
+                    }
+                    updatePreview.run();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) lp.leftMargin = dp(4);
+            boldColRow.addView(b, lp);
+            boldColBtns[i] = b;
+        }
+        hsvBoldCol.addView(boldColRow);
+        box.addView(hsvBoldCol);
+
         sv.addView(box);
         new AlertDialog.Builder(this)
             .setTitle("极简AI 完整设置")
@@ -2537,6 +2815,9 @@ public class MainActivity extends Activity {
                         .putInt("font_weight_mode", selWeightMode[0])
                         .putInt("bold_font_scale_pct", selBoldPct[0])
                         .putInt("bold_weight_mode", selBoldWeight[0])
+                        .putInt("bg_color_idx", selBgIdx[0])
+                        .putInt("body_color_idx", selBodyColorIdx[0])
+                        .putInt("bold_color_idx", selBoldColorIdx[0])
                         .putInt("rec_duration_sec", selRecDur[0])
                         .putInt("rec_engine_mode", selRecEngine[0])
                         .putInt("mic_sensitivity_level", selMicSens[0])
