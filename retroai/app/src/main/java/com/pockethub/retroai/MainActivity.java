@@ -1138,8 +1138,7 @@ public class MainActivity extends Activity {
                 if (trimmed.startsWith("data:") || trimmed.startsWith("event:")) {
                     sawSseLine = true;
                 } else {
-                    if (rawAll.length() > 0) rawAll.append('
-');
+                    if (rawAll.length() > 0) rawAll.append('\n');
                     rawAll.append(line);
                     continue;
                 }
@@ -1226,12 +1225,8 @@ public class MainActivity extends Activity {
         String r = reason == null ? "" : reason.trim();
         String a = answer == null ? "" : answer;
         if (showReasoning && r.length() > 0) {
-            if (a.length() > 0) return "【思考过程】
-" + r + "
-
-" + a;
-            return "【思考中】
-" + r;
+            if (a.length() > 0) return "【思考过程】\n" + r + "\n\n" + a;
+            return "【思考中】\n" + r;
         }
         return a;
     }
