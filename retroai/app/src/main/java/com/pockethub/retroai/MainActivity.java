@@ -9,6 +9,7 @@ import android.content.pm.PackageInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioFormat;
@@ -22,6 +23,8 @@ import android.text.ClipboardManager;
 import android.text.InputType;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
+import android.text.TextPaint;
+import android.text.style.CharacterStyle;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.RelativeSizeSpan;
 import android.text.style.StyleSpan;
@@ -104,12 +107,6 @@ public class MainActivity extends Activity {
             {"GEMINI", "Gemini原生"}
     };
 
-    private static final String[][] FONT_WEIGHT_OPTIONS = new String[][] {
-            {"0", "不加粗"},
-            {"1", "偏粗"},
-            {"2", "全加粗"}
-    };
-
     // 10 档背景色（纯白 -> 柔白 -> 微灰 -> 暖纸 -> 淡蓝灰 -> 浅绿 -> 中灰 -> 深暗灰）: {名称, 页面背景, AI气泡背景, 气泡边框}
     private static final String[][] BG_COLOR_PRESETS = new String[][] {
             {"纯白", "#FFFFFF", "#F8FAFC", "#E2E8F0"},
@@ -162,6 +159,14 @@ public class MainActivity extends Activity {
     private SSLSocketFactory compatSsl;
 
     private LinearLayout rootLayout;
+    private LinearLayout bottomBarView;
+    private LinearLayout liveTuneBar;
+    private TextView tvLiveTuneTitle;
+    private LinearLayout liveTuneControlsBox;
+    private LinearLayout liveTuneTabsRow;
+    private int liveTuneMode = -1; // 0=背景, 1=正文大小, 2=正文粗细, 3=正文颜色, 4=加粗大小, 5=加粗粗细, 6=加粗颜色
+    private int[] liveBackupVals = null;
+    private boolean liveHasSampleBubble = false;
     private View statusDotView;
     private TextView tvTitle;
     private ScrollView scrollChat;
@@ -551,8 +556,64 @@ public class MainActivity extends Activity {
         botDivider.setBackgroundColor(Color.parseColor("#E2E8F0"));
         root.addView(botDivider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
 
+        // 主界面底部「实时外观调参栏」（默认隐藏，从「设置」点任意外观项后直接回主界面弹出，所见即所得）
+        liveTuneBar = new LinearLayout(this);
+        liveTuneBar.setOrientation(LinearLayout.VERTICAL);
+        liveTuneBar.setBackgroundColor(Color.WHITE);
+        liveTuneBar.setPadding(dp(8), dp(6), dp(8), dp(8));
+        liveTuneBar.setVisibility(View.GONE);
+
+        LinearLayout ltHeader = new LinearLayout(this);
+        ltHeader.setOrientation(LinearLayout.HORIZONTAL);
+        ltHeader.setGravity(Gravity.CENTER_VERTICAL);
+
+        tvLiveTuneTitle = new TextView(this);
+        tvLiveTuneTitle.setTextColor(Color.BLACK);
+        tvLiveTuneTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tvLiveTuneTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        tvLiveTuneTitle.setSingleLine(true);
+        ltHeader.addView(tvLiveTuneTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button btnLtSave = makeSmallBtn("保存", "#16A34A");
+        btnLtSave.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                saveLiveTuneCurrent();
+            }
+        });
+        LinearLayout.LayoutParams lpLtSave = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+        lpLtSave.leftMargin = dp(6);
+        ltHeader.addView(btnLtSave, lpLtSave);
+
+        Button btnLtClose = makeSmallBtn("退出", "#475569");
+        btnLtClose.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                closeLiveTuneBar(true);
+            }
+        });
+        LinearLayout.LayoutParams lpLtClose = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+        lpLtClose.leftMargin = dp(4);
+        ltHeader.addView(btnLtClose, lpLtClose);
+
+        liveTuneBar.addView(ltHeader, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        liveTuneControlsBox = new LinearLayout(this);
+        liveTuneControlsBox.setOrientation(LinearLayout.VERTICAL);
+        liveTuneControlsBox.setPadding(0, dp(5), 0, dp(5));
+        liveTuneBar.addView(liveTuneControlsBox, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        HorizontalScrollView hsvLtTabs = new HorizontalScrollView(this);
+        liveTuneTabsRow = new LinearLayout(this);
+        liveTuneTabsRow.setOrientation(LinearLayout.HORIZONTAL);
+        hsvLtTabs.addView(liveTuneTabsRow);
+        liveTuneBar.addView(hsvLtTabs, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        root.addView(liveTuneBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         // 底部纯语音大横框：待机时整条语音大按钮，录音中自动切为「停止」+「发送」双按钮
         LinearLayout bottomBar = new LinearLayout(this);
+        bottomBarView = bottomBar;
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
         bottomBar.setBackgroundColor(Color.WHITE);
         bottomBar.setPadding(dp(10), dp(8), dp(10), dp(8));
@@ -638,29 +699,67 @@ public class MainActivity extends Activity {
     private int getFontScalePct() {
         int v = prefs.getInt("font_scale_pct", 100);
         if (v < 60) v = 60;
-        if (v > 150) v = 150;
+        if (v > 180) v = 180;
         return v;
     }
 
-    private int getFontWeightMode() {
-        int m = prefs.getInt("font_weight_mode", 0);
-        if (m < 0) m = 0;
-        if (m > 2) m = 2;
-        return m;
+    private int getBodyWeightPct() {
+        int v = prefs.getInt("body_weight_pct", -1);
+        if (v < 0) {
+            int oldM = prefs.getInt("font_weight_mode", 0);
+            v = oldM == 2 ? 180 : (oldM == 1 ? 140 : 100);
+        }
+        if (v < 100) v = 100;
+        if (v > 350) v = 350;
+        return v;
     }
 
     private int getBoldFontScalePct() {
         int v = prefs.getInt("bold_font_scale_pct", 110);
         if (v < 70) v = 70;
-        if (v > 160) v = 160;
+        if (v > 200) v = 200;
         return v;
     }
 
-    private int getBoldWeightMode() {
-        int m = prefs.getInt("bold_weight_mode", 2);
-        if (m < 0) m = 0;
-        if (m > 2) m = 2;
-        return m;
+    private int getBoldWeightPct() {
+        int v = prefs.getInt("bold_weight_pct", -1);
+        if (v < 0) {
+            int oldM = prefs.getInt("bold_weight_mode", 2);
+            v = oldM == 0 ? 100 : (oldM == 1 ? 160 : 200);
+        }
+        if (v < 100) v = 100;
+        if (v > 400) v = 400;
+        return v;
+    }
+
+    private static void applyWeightPctToPaint(Paint p, int weightPct) {
+        if (p == null) return;
+        p.setFakeBoldText(false);
+        if (weightPct <= 100) {
+            p.setStyle(Paint.Style.FILL);
+            p.setStrokeWidth(0f);
+        } else {
+            float extra = (weightPct - 100) / 100.0f;
+            float stroke = extra * p.getTextSize() * 0.032f;
+            p.setStyle(Paint.Style.FILL_AND_STROKE);
+            p.setStrokeWidth(stroke);
+        }
+    }
+
+    private static class BoldWeightSpan extends CharacterStyle {
+        private final int weightPct;
+        private final int color;
+
+        BoldWeightSpan(int weightPct, int color) {
+            this.weightPct = weightPct;
+            this.color = color;
+        }
+
+        @Override
+        public void updateDrawState(TextPaint tp) {
+            tp.setColor(color);
+            applyWeightPctToPaint(tp, weightPct);
+        }
     }
 
     private int getBgColorIdx() {
@@ -955,17 +1054,8 @@ public class MainActivity extends Activity {
     private void applyBubbleFontStyle(TextView tv) {
         float sp = 15.0f * (getFontScalePct() / 100.0f);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
-        int wm = getFontWeightMode();
-        if (wm == 2) {
-            tv.setTypeface(Typeface.DEFAULT_BOLD);
-            tv.getPaint().setFakeBoldText(true);
-        } else if (wm == 1) {
-            tv.setTypeface(Typeface.DEFAULT);
-            tv.getPaint().setFakeBoldText(true);
-        } else {
-            tv.setTypeface(Typeface.DEFAULT);
-            tv.getPaint().setFakeBoldText(false);
-        }
+        tv.setTypeface(Typeface.DEFAULT);
+        applyWeightPctToPaint(tv.getPaint(), getBodyWeightPct());
         tv.invalidate();
     }
 
@@ -973,12 +1063,24 @@ public class MainActivity extends Activity {
         if (rootLayout != null) rootLayout.setBackgroundColor(Color.parseColor(getBgPageHex()));
         if (scrollChat != null) scrollChat.setBackgroundColor(Color.parseColor(getBgPageHex()));
         if (chatContainer == null) return;
+        int prevScrollY = scrollChat != null ? scrollChat.getScrollY() : 0;
         if (history.size() > 0 && !isBusy) {
             chatContainer.removeAllViews();
             for (int i = 0; i < history.size(); i++) {
                 String[] pair = history.get(i);
                 addBubble(pair[1], "user".equals(pair[0]));
             }
+            if (scrollChat != null) {
+                final int sy = prevScrollY;
+                scrollChat.post(new Runnable() {
+                    @Override public void run() { scrollChat.scrollTo(0, sy); }
+                });
+            }
+            return;
+        }
+        if (liveHasSampleBubble && history.size() == 0) {
+            chatContainer.removeAllViews();
+            addBubble("这是实时样式预览：普通正文效果，以及 **加粗重点文字效果**。你可以直接在下方微调大小、粗细百分比和颜色，满意后点保存。", false);
             return;
         }
         for (int i = 0; i < chatContainer.getChildCount(); i++) {
@@ -990,15 +1092,16 @@ public class MainActivity extends Activity {
     }
 
     private CharSequence formatRichText(String raw) {
-        return formatRichTextWithStyle(raw, getFontScalePct(), getBoldFontScalePct(), getBoldWeightMode(), getBoldColorHex());
+        return formatRichTextWithStyle(raw, getFontScalePct(), getBoldFontScalePct(), getBoldWeightPct(), getBoldColorHex());
     }
 
-    private CharSequence formatRichTextWithStyle(String raw, int bodyPct, int boldPct, int boldWeight, String boldColorHex) {
+    private CharSequence formatRichTextWithStyle(String raw, int bodyPct, int boldPct, int boldWeightPct, String boldColorHex) {
         if (raw == null || raw.indexOf("**") < 0) return raw;
         SpannableStringBuilder ssb = new SpannableStringBuilder();
         int idx = 0;
         int len = raw.length();
         float relSize = (float) boldPct / Math.max(40f, (float) bodyPct);
+        int boldCol = (boldColorHex != null && boldColorHex.length() > 0) ? Color.parseColor(boldColorHex) : Color.BLACK;
         while (idx < len) {
             int start = raw.indexOf("**", idx);
             if (start < 0) {
@@ -1020,16 +1123,189 @@ public class MainActivity extends Activity {
                 if (Math.abs(relSize - 1.0f) > 0.02f) {
                     ssb.setSpan(new RelativeSizeSpan(relSize), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 }
-                if (boldWeight >= 1) {
-                    ssb.setSpan(new StyleSpan(Typeface.BOLD), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                }
-                if (boldColorHex != null && boldColorHex.length() > 0) {
-                    ssb.setSpan(new ForegroundColorSpan(Color.parseColor(boldColorHex)), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                }
+                ssb.setSpan(new BoldWeightSpan(boldWeightPct, boldCol), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
             idx = end + 2;
         }
         return ssb;
+    }
+
+    private static final String[] LIVE_TUNE_TAB_NAMES = new String[] {
+        "背景色", "正文大小", "正文粗细", "正文颜色", "加粗大小", "加粗粗细", "加粗颜色"
+    };
+
+    private void openLiveTuneBar(int mode) {
+        liveTuneMode = mode;
+        liveBackupVals = new int[] {
+            getBgColorIdx(), getFontScalePct(), getBodyWeightPct(),
+            getBodyColorIdx(), getBoldFontScalePct(), getBoldWeightPct(), getBoldColorIdx()
+        };
+        if (history.size() == 0) {
+            liveHasSampleBubble = true;
+            refreshAllBubbleStyles();
+        }
+        if (bottomBarView != null) bottomBarView.setVisibility(View.GONE);
+        if (liveTuneBar != null) liveTuneBar.setVisibility(View.VISIBLE);
+        renderLiveTuneBar();
+    }
+
+    private void saveLiveTuneCurrent() {
+        // 当前调整已实时写入 prefs，点「保存」即确认锁定当前值并更新撤销基准，留在主界面可继续点下面切其他项
+        liveBackupVals = new int[] {
+            getBgColorIdx(), getFontScalePct(), getBodyWeightPct(),
+            getBodyColorIdx(), getBoldFontScalePct(), getBoldWeightPct(), getBoldColorIdx()
+        };
+        Toast.makeText(this, "已保存！可继续点下方切换其他项，或点「退出」返回", Toast.LENGTH_SHORT).show();
+    }
+
+    private void closeLiveTuneBar(boolean keepSaved) {
+        if (!keepSaved && liveBackupVals != null && liveBackupVals.length == 7) {
+            prefs.edit()
+                .putInt("bg_color_idx", liveBackupVals[0])
+                .putInt("font_scale_pct", liveBackupVals[1])
+                .putInt("body_weight_pct", liveBackupVals[2])
+                .putInt("body_color_idx", liveBackupVals[3])
+                .putInt("bold_font_scale_pct", liveBackupVals[4])
+                .putInt("bold_weight_pct", liveBackupVals[5])
+                .putInt("bold_color_idx", liveBackupVals[6])
+                .commit();
+        }
+        liveTuneMode = -1;
+        if (liveHasSampleBubble && history.size() == 0) {
+            liveHasSampleBubble = false;
+            if (chatContainer != null) chatContainer.removeAllViews();
+        }
+        if (liveTuneBar != null) liveTuneBar.setVisibility(View.GONE);
+        if (bottomBarView != null) bottomBarView.setVisibility(View.VISIBLE);
+        refreshAllBubbleStyles();
+    }
+
+    private void renderLiveTuneBar() {
+        if (liveTuneBar == null || liveTuneControlsBox == null || liveTuneTabsRow == null) return;
+        liveTuneControlsBox.removeAllViews();
+        liveTuneTabsRow.removeAllViews();
+
+        // 底部 7 项快捷切换条（调完保存一个，直接点下一个想调的项）
+        for (int i = 0; i < LIVE_TUNE_TAB_NAMES.length; i++) {
+            final int tabIdx = i;
+            Button tb = makeSmallBtn(LIVE_TUNE_TAB_NAMES[i], liveTuneMode == i ? "#2563EB" : "#64748B");
+            tb.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    liveTuneMode = tabIdx;
+                    renderLiveTuneBar();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
+            if (i > 0) lp.leftMargin = dp(4);
+            liveTuneTabsRow.addView(tb, lp);
+        }
+
+        if (liveTuneMode == 0) {
+            int cur = getBgColorIdx();
+            tvLiveTuneTitle.setText("背景颜色：" + BG_COLOR_PRESETS[cur][0]);
+            HorizontalScrollView hsv = new HorizontalScrollView(this);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int i = 0; i < BG_COLOR_PRESETS.length; i++) {
+                final int idx = i;
+                Button b = makeSmallBtn(BG_COLOR_PRESETS[i][0], cur == i ? "#2563EB" : "#475569");
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        prefs.edit().putInt("bg_color_idx", idx).commit();
+                        refreshAllBubbleStyles();
+                        renderLiveTuneBar();
+                    }
+                });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+                if (i > 0) lp.leftMargin = dp(4);
+                row.addView(b, lp);
+            }
+            hsv.addView(row);
+            liveTuneControlsBox.addView(hsv);
+        } else if (liveTuneMode == 1) {
+            int cur = getFontScalePct();
+            tvLiveTuneTitle.setText("普通正文大小：" + cur + "%");
+            addLivePctStepperRow(liveTuneControlsBox, "font_scale_pct", cur, 60, 180, 100, new int[]{-10, -5, 0, 5, 10}, "#1A73E8");
+        } else if (liveTuneMode == 2) {
+            int cur = getBodyWeightPct();
+            tvLiveTuneTitle.setText("普通正文粗细：" + cur + "%");
+            addLivePctStepperRow(liveTuneControlsBox, "body_weight_pct", cur, 100, 350, 100, new int[]{-20, -10, 0, 10, 20}, "#7C3AED");
+        } else if (liveTuneMode == 3) {
+            int cur = getBodyColorIdx();
+            tvLiveTuneTitle.setText("普通正文颜色：" + BODY_COLOR_OPTIONS[cur][0]);
+            HorizontalScrollView hsv = new HorizontalScrollView(this);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int i = 0; i < BODY_COLOR_OPTIONS.length; i++) {
+                final int idx = i;
+                Button b = makeSmallBtn(BODY_COLOR_OPTIONS[i][0], cur == i ? "#1A73E8" : "#475569");
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        prefs.edit().putInt("body_color_idx", idx).commit();
+                        refreshAllBubbleStyles();
+                        renderLiveTuneBar();
+                    }
+                });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+                if (i > 0) lp.leftMargin = dp(4);
+                row.addView(b, lp);
+            }
+            hsv.addView(row);
+            liveTuneControlsBox.addView(hsv);
+        } else if (liveTuneMode == 4) {
+            int cur = getBoldFontScalePct();
+            tvLiveTuneTitle.setText("加粗重点字大小：" + cur + "%");
+            addLivePctStepperRow(liveTuneControlsBox, "bold_font_scale_pct", cur, 70, 200, 110, new int[]{-10, -5, 0, 5, 10}, "#0D9488");
+        } else if (liveTuneMode == 5) {
+            int cur = getBoldWeightPct();
+            tvLiveTuneTitle.setText("加粗重点字粗细：" + cur + "%");
+            addLivePctStepperRow(liveTuneControlsBox, "bold_weight_pct", cur, 100, 400, 180, new int[]{-20, -10, 0, 10, 20}, "#0F766E");
+        } else if (liveTuneMode == 6) {
+            int cur = getBoldColorIdx();
+            tvLiveTuneTitle.setText("加粗重点字颜色：" + BOLD_COLOR_OPTIONS[cur][0]);
+            HorizontalScrollView hsv = new HorizontalScrollView(this);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int i = 0; i < BOLD_COLOR_OPTIONS.length; i++) {
+                final int idx = i;
+                Button b = makeSmallBtn(BOLD_COLOR_OPTIONS[i][0], cur == i ? "#0D9488" : "#475569");
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        prefs.edit().putInt("bold_color_idx", idx).commit();
+                        refreshAllBubbleStyles();
+                        renderLiveTuneBar();
+                    }
+                });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+                if (i > 0) lp.leftMargin = dp(4);
+                row.addView(b, lp);
+            }
+            hsv.addView(row);
+            liveTuneControlsBox.addView(hsv);
+        }
+    }
+
+    private void addLivePctStepperRow(LinearLayout parent, final String prefKey, final int curVal, final int minVal, final int maxVal, final int defVal, int[] deltas, String accentHex) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < deltas.length; i++) {
+            final int d = deltas[i];
+            String lbl = d == 0 ? (defVal + "%") : (d > 0 ? ("+" + d + "%") : (d + "%"));
+            Button b = makeSmallBtn(lbl, d == 0 ? "#475569" : accentHex);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    int nv = (d == 0) ? defVal : Math.max(minVal, Math.min(maxVal, curVal + d));
+                    prefs.edit().putInt(prefKey, nv).commit();
+                    refreshAllBubbleStyles();
+                    renderLiveTuneBar();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) lp.leftMargin = dp(4);
+            row.addView(b, lp);
+        }
+        parent.addView(row);
     }
 
     private void refreshTitle() {
@@ -2251,8 +2527,8 @@ public class MainActivity extends Activity {
     private void addSectionHeader(LinearLayout parent, String title) {
         TextView tv = new TextView(this);
         tv.setText("── " + title + " ──");
-        tv.setTextColor(Color.parseColor("#60A5FA"));
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTextColor(Color.parseColor("#1D4ED8"));
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setPadding(0, dp(10), 0, dp(4));
         parent.addView(tv);
@@ -2270,25 +2546,22 @@ public class MainActivity extends Activity {
 
     private void showSettingsDialog() {
         ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(Color.WHITE);
         LinearLayout box = new LinearLayout(this);
+        box.setBackgroundColor(Color.WHITE);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(12), dp(8), dp(12), dp(8));
+        final AlertDialog[] settingsDlgHolder = new AlertDialog[1];
 
         final String[] selProtocol = new String[] { prefs.getString("api_protocol", DEFAULT_PROTOCOL) };
         final String[] selEffort = new String[] { prefs.getString("effort", DEFAULT_EFFORT) };
-        final int[] selFontPct = new int[] { getFontScalePct() };
-        final int[] selWeightMode = new int[] { getFontWeightMode() };
-        final int[] selBoldPct = new int[] { getBoldFontScalePct() };
-        final int[] selBoldWeight = new int[] { getBoldWeightMode() };
-        final int[] selBgIdx = new int[] { getBgColorIdx() };
-        final int[] selBodyColorIdx = new int[] { getBodyColorIdx() };
-        final int[] selBoldColorIdx = new int[] { getBoldColorIdx() };
+        // 外观参数统一通过「回主界面实时调参栏」所见即所得调整并实时保存
         final int[] selRecDur = new int[] { getRecDurationSec() };
         final int[] selRecEngine = new int[] { getRecEngineMode() };
         final int[] selMicSens = new int[] { getMicSensitivityLevel() };
 
         // 0. 软件自动更新
-        addSectionHeader(box, "软件自动更新与工具（当前 v4.0.9）");
+        addSectionHeader(box, "软件自动更新与工具（当前 v4.0.11）");
         Button btnOpenClip = makeSmallBtn("打开网页剪贴板同步", "#475569");
         btnOpenClip.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -2582,247 +2855,58 @@ public class MainActivity extends Activity {
 
         // 5. 字体大小与字体加粗
         addSectionHeader(box, "字体大小与加粗显示");
-        final TextView tvFontPreview = new TextView(this);
-        tvFontPreview.setText(formatRichText("预览：普通不加粗正文，**加粗重点文字**。"));
-        tvFontPreview.setTextColor(Color.parseColor("#334155"));
-        tvFontPreview.setBackgroundDrawable(makeRoundedBg("#FFFFFF", "#CBD5E1", 8));
-        tvFontPreview.setPadding(dp(8), dp(6), dp(8), dp(6));
-        box.addView(tvFontPreview);
+        TextView tvLiveHint = new TextView(this);
+        tvLiveHint.setText("点击下面任意一项，直接回到聊天主界面看实际列表实时调整并保存（粗细全部为百分比）：");
+        tvLiveHint.setTextColor(Color.BLACK);
+        tvLiveHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tvLiveHint.setPadding(0, dp(2), 0, dp(6));
+        box.addView(tvLiveHint);
 
-        final TextView tvFontPctLbl = new TextView(this);
-        tvFontPctLbl.setText("① 普通正文大小：" + selFontPct[0] + "%");
-        tvFontPctLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        tvFontPctLbl.setPadding(0, dp(6), 0, dp(2));
-        box.addView(tvFontPctLbl);
-
-        final TextView tvBoldPctLbl = new TextView(this);
-        tvBoldPctLbl.setText("② 加粗重点字大小：" + selBoldPct[0] + "%");
-        tvBoldPctLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        tvBoldPctLbl.setPadding(0, dp(8), 0, dp(2));
-
-        final Runnable updatePreview = new Runnable() {
-            @Override
-            public void run() {
-                tvFontPctLbl.setText("① 普通正文大小：" + selFontPct[0] + "%");
-                tvBoldPctLbl.setText("② 加粗重点字大小：" + selBoldPct[0] + "%");
-                tvFontPreview.setText(formatRichTextWithStyle("预览：普通正文效果，**加粗重点字效果**。", selFontPct[0], selBoldPct[0], selBoldWeight[0], BOLD_COLOR_OPTIONS[selBoldColorIdx[0]][1]));
-                tvFontPreview.setTextColor(Color.parseColor(BODY_COLOR_OPTIONS[selBodyColorIdx[0]][1]));
-                tvFontPreview.setBackgroundDrawable(makeRoundedBg(BG_COLOR_PRESETS[selBgIdx[0]][2], BG_COLOR_PRESETS[selBgIdx[0]][3], 8));
-                tvFontPreview.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.0f * (selFontPct[0] / 100.0f));
-                if (selWeightMode[0] == 2) {
-                    tvFontPreview.setTypeface(Typeface.DEFAULT_BOLD);
-                    tvFontPreview.getPaint().setFakeBoldText(true);
-                } else if (selWeightMode[0] == 1) {
-                    tvFontPreview.setTypeface(Typeface.DEFAULT);
-                    tvFontPreview.getPaint().setFakeBoldText(true);
-                } else {
-                    tvFontPreview.setTypeface(Typeface.DEFAULT);
-                    tvFontPreview.getPaint().setFakeBoldText(false);
-                }
-                tvFontPreview.invalidate();
-            }
+        final String[] liveEntryLabels = new String[] {
+            "① 调背景颜色（当前：" + BG_COLOR_PRESETS[getBgColorIdx()][0] + "）  ▶ 回主界面实时调",
+            "② 调普通正文大小（当前：" + getFontScalePct() + "%）  ▶ 回主界面实时调",
+            "③ 调普通正文粗细（当前：" + getBodyWeightPct() + "%）  ▶ 回主界面实时调",
+            "④ 调普通正文颜色（当前：" + BODY_COLOR_OPTIONS[getBodyColorIdx()][0] + "）  ▶ 回主界面实时调",
+            "⑤ 调加粗重点字大小（当前：" + getBoldFontScalePct() + "%）  ▶ 回主界面实时调",
+            "⑥ 调加粗重点字粗细（当前：" + getBoldWeightPct() + "%）  ▶ 回主界面实时调",
+            "⑦ 调加粗重点字颜色（当前：" + BOLD_COLOR_OPTIONS[getBoldColorIdx()][0] + "）  ▶ 回主界面实时调"
         };
-        updatePreview.run();
-
-        LinearLayout fontPctRow = new LinearLayout(this);
-        fontPctRow.setOrientation(LinearLayout.HORIZONTAL);
-        final int[] deltas = new int[] {-10, -5, 0, 5, 10};
-        final String[] dLabels = new String[] {"-10%", "-5%", "100%", "+5%", "+10%"};
-        for (int i = 0; i < deltas.length; i++) {
-            final int d = deltas[i];
-            Button b = makeSmallBtn(dLabels[i], d == 0 ? "#475569" : "#1A73E8");
+        final String[] liveEntryColors = new String[] {
+            "#2563EB", "#1A73E8", "#7C3AED", "#1E40AF", "#0D9488", "#0F766E", "#047857"
+        };
+        for (int i = 0; i < liveEntryLabels.length; i++) {
+            final int modeIdx = i;
+            Button b = makeSmallBtn(liveEntryLabels[i], liveEntryColors[i]);
+            b.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+            b.setPadding(dp(10), dp(8), dp(10), dp(8));
             b.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    if (d == 0) selFontPct[0] = 100;
-                    else selFontPct[0] = Math.max(60, Math.min(150, selFontPct[0] + d));
-                    updatePreview.run();
-                }
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) lp.leftMargin = dp(4);
-            fontPctRow.addView(b, lp);
-        }
-        box.addView(fontPctRow);
-
-        TextView tvWeightLbl = new TextView(this);
-        tvWeightLbl.setText("① 普通正文粗细");
-        tvWeightLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        tvWeightLbl.setPadding(0, dp(6), 0, dp(2));
-        box.addView(tvWeightLbl);
-
-        final Button[] weightBtns = new Button[FONT_WEIGHT_OPTIONS.length];
-        LinearLayout weightRow = new LinearLayout(this);
-        weightRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < FONT_WEIGHT_OPTIONS.length; i++) {
-            final int idx = i;
-            Button b = makeSmallBtn(FONT_WEIGHT_OPTIONS[i][1], selWeightMode[0] == i ? "#7C3AED" : "#334155");
-            b.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    selWeightMode[0] = idx;
-                    for (int k = 0; k < weightBtns.length; k++) {
-                        weightBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#7C3AED" : "#334155"));
+                    if (settingsDlgHolder[0] != null) {
+                        try { settingsDlgHolder[0].dismiss(); } catch (Throwable ignored) {}
                     }
-                    updatePreview.run();
+                    openLiveTuneBar(modeIdx);
                 }
             });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) lp.leftMargin = dp(4);
-            weightRow.addView(b, lp);
-            weightBtns[i] = b;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(5);
+            box.addView(b, lp);
         }
-        box.addView(weightRow);
-
-        box.addView(tvBoldPctLbl);
-        LinearLayout boldPctRow = new LinearLayout(this);
-        boldPctRow.setOrientation(LinearLayout.HORIZONTAL);
-        final String[] bLabels = new String[] {"-10%", "-5%", "110%", "+5%", "+10%"};
-        for (int i = 0; i < deltas.length; i++) {
-            final int d = deltas[i];
-            Button b = makeSmallBtn(bLabels[i], d == 0 ? "#475569" : "#0D9488");
-            b.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    if (d == 0) selBoldPct[0] = 110;
-                    else selBoldPct[0] = Math.max(70, Math.min(160, selBoldPct[0] + d));
-                    updatePreview.run();
-                }
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) lp.leftMargin = dp(4);
-            boldPctRow.addView(b, lp);
-        }
-        box.addView(boldPctRow);
-
-        TextView tvBoldWLbl = new TextView(this);
-        tvBoldWLbl.setText("② 加粗重点字粗细");
-        tvBoldWLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        tvBoldWLbl.setPadding(0, dp(6), 0, dp(2));
-        box.addView(tvBoldWLbl);
-
-        final String[] boldWLabels = new String[] {"不加粗", "标准加粗", "超粗黑亮"};
-        final Button[] boldWBtns = new Button[boldWLabels.length];
-        LinearLayout boldWRow = new LinearLayout(this);
-        boldWRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < boldWLabels.length; i++) {
-            final int idx = i;
-            Button b = makeSmallBtn(boldWLabels[i], selBoldWeight[0] == i ? "#0F766E" : "#334155");
-            b.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    selBoldWeight[0] = idx;
-                    for (int k = 0; k < boldWBtns.length; k++) {
-                        boldWBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#0F766E" : "#334155"));
-                    }
-                    updatePreview.run();
-                }
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) lp.leftMargin = dp(4);
-            boldWRow.addView(b, lp);
-            boldWBtns[i] = b;
-        }
-        box.addView(boldWRow);
-
-        // ③ 10 档护眼背景色（纯白 -> 柔白 -> 微灰 -> 暖纸 -> 中灰 -> 深暗灰）
-        TextView tvBgLbl = new TextView(this);
-        tvBgLbl.setText("③ 背景颜色（10 档可选：纯白 / 柔白 / 微灰 / 暖纸 / 深灰）");
-        tvBgLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        tvBgLbl.setPadding(0, dp(8), 0, dp(2));
-        box.addView(tvBgLbl);
-
-        HorizontalScrollView hsvBg = new HorizontalScrollView(this);
-        LinearLayout bgRow = new LinearLayout(this);
-        bgRow.setOrientation(LinearLayout.HORIZONTAL);
-        final Button[] bgBtns = new Button[BG_COLOR_PRESETS.length];
-        for (int i = 0; i < BG_COLOR_PRESETS.length; i++) {
-            final int idx = i;
-            Button b = makeSmallBtn(BG_COLOR_PRESETS[i][0], selBgIdx[0] == i ? "#2563EB" : "#475569");
-            b.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    selBgIdx[0] = idx;
-                    for (int k = 0; k < bgBtns.length; k++) {
-                        bgBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#2563EB" : "#475569"));
-                    }
-                    updatePreview.run();
-                }
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (i > 0) lp.leftMargin = dp(4);
-            bgRow.addView(b, lp);
-            bgBtns[i] = b;
-        }
-        hsvBg.addView(bgRow);
-        box.addView(hsvBg);
-
-        // ④ 普通正文颜色（8 档手动可选）
-        TextView tvBodyColLbl = new TextView(this);
-        tvBodyColLbl.setText("④ 普通正文颜色");
-        tvBodyColLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        tvBodyColLbl.setPadding(0, dp(8), 0, dp(2));
-        box.addView(tvBodyColLbl);
-
-        HorizontalScrollView hsvBodyCol = new HorizontalScrollView(this);
-        LinearLayout bodyColRow = new LinearLayout(this);
-        bodyColRow.setOrientation(LinearLayout.HORIZONTAL);
-        final Button[] bodyColBtns = new Button[BODY_COLOR_OPTIONS.length];
-        for (int i = 0; i < BODY_COLOR_OPTIONS.length; i++) {
-            final int idx = i;
-            Button b = makeSmallBtn(BODY_COLOR_OPTIONS[i][0], selBodyColorIdx[0] == i ? "#1A73E8" : "#475569");
-            b.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    selBodyColorIdx[0] = idx;
-                    for (int k = 0; k < bodyColBtns.length; k++) {
-                        bodyColBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#1A73E8" : "#475569"));
-                    }
-                    updatePreview.run();
-                }
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (i > 0) lp.leftMargin = dp(4);
-            bodyColRow.addView(b, lp);
-            bodyColBtns[i] = b;
-        }
-        hsvBodyCol.addView(bodyColRow);
-        box.addView(hsvBodyCol);
-
-        // ⑤ 加粗重点字颜色（8 档手动可选）
-        TextView tvBoldColLbl = new TextView(this);
-        tvBoldColLbl.setText("⑤ 加粗重点字颜色");
-        tvBoldColLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        tvBoldColLbl.setPadding(0, dp(8), 0, dp(2));
-        box.addView(tvBoldColLbl);
-
-        HorizontalScrollView hsvBoldCol = new HorizontalScrollView(this);
-        LinearLayout boldColRow = new LinearLayout(this);
-        boldColRow.setOrientation(LinearLayout.HORIZONTAL);
-        final Button[] boldColBtns = new Button[BOLD_COLOR_OPTIONS.length];
-        for (int i = 0; i < BOLD_COLOR_OPTIONS.length; i++) {
-            final int idx = i;
-            Button b = makeSmallBtn(BOLD_COLOR_OPTIONS[i][0], selBoldColorIdx[0] == i ? "#0D9488" : "#475569");
-            b.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    selBoldColorIdx[0] = idx;
-                    for (int k = 0; k < boldColBtns.length; k++) {
-                        boldColBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#0D9488" : "#475569"));
-                    }
-                    updatePreview.run();
-                }
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (i > 0) lp.leftMargin = dp(4);
-            boldColRow.addView(b, lp);
-            boldColBtns[i] = b;
-        }
-        hsvBoldCol.addView(boldColRow);
-        box.addView(hsvBoldCol);
 
         sv.addView(box);
-        new AlertDialog.Builder(this)
+        for (int ci = 0; ci < box.getChildCount(); ci++) {
+            View ch = box.getChildAt(ci);
+            if (ch instanceof CheckBox) {
+                ((CheckBox) ch).setTextColor(Color.BLACK);
+            } else if (ch instanceof TextView && !(ch instanceof Button) && !(ch instanceof EditText)) {
+                TextView tvCh = (TextView) ch;
+                if (tvCh.getCurrentTextColor() != Color.parseColor("#1D4ED8")) {
+                    tvCh.setTextColor(Color.BLACK);
+                    tvCh.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                }
+            }
+        }
+        settingsDlgHolder[0] = new AlertDialog.Builder(this)
             .setTitle("极简AI 完整设置")
             .setView(sv)
             .setPositiveButton("保存并生效", new DialogInterface.OnClickListener() {
@@ -2849,13 +2933,6 @@ public class MainActivity extends Activity {
                         .putFloat("top_p", topPVal)
                         .putInt("context_turns", ctxVal)
                         .putInt("max_tokens", maxTokVal)
-                        .putInt("font_scale_pct", selFontPct[0])
-                        .putInt("font_weight_mode", selWeightMode[0])
-                        .putInt("bold_font_scale_pct", selBoldPct[0])
-                        .putInt("bold_weight_mode", selBoldWeight[0])
-                        .putInt("bg_color_idx", selBgIdx[0])
-                        .putInt("body_color_idx", selBodyColorIdx[0])
-                        .putInt("bold_color_idx", selBoldColorIdx[0])
                         .putInt("rec_duration_sec", selRecDur[0])
                         .putInt("rec_engine_mode", selRecEngine[0])
                         .putInt("mic_sensitivity_level", selMicSens[0])
@@ -2904,13 +2981,17 @@ public class MainActivity extends Activity {
     private EditText addField(LinearLayout parent, String label, String val, String hint) {
         TextView tv = new TextView(this);
         tv.setText(label);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTextColor(Color.BLACK);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setPadding(0, dp(6), 0, dp(2));
         parent.addView(tv);
 
         EditText ed = new EditText(this);
         ed.setText(val);
         ed.setHint(hint);
+        ed.setTextColor(Color.BLACK);
+        ed.setHintTextColor(Color.parseColor("#64748B"));
         ed.setSingleLine(true);
         ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         parent.addView(ed);
