@@ -67,6 +67,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
     private LinearLayout floatingMenuPanel;
     private FloatingMenuDotView floatingDot;
     private TrafficLightDotView trafficLightDot;
+    private MicStatusDotView micStatusDot;
     private VoiceMicDotView voiceMicDot;
     private FloatingOtaBarView floatingOtaBar;
     private FrameLayout.LayoutParams dotLp;
@@ -300,19 +301,20 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
                 if (forceState) {
                     setFullTouchpadActive(toggleOrOpen);
                 } else {
-                    // 实体摇晃智能切换：远控 -> 影音；影音10秒内再摇 -> 全屏触摸板，超10秒再摇 -> 直接回主远控
+                    // 与华为端一致：甩1次 远控<->影音；1秒内连甩2次 进全屏电脑触摸板；触摸板内再甩回主远控
                     if (fullTouchpadActive) {
                         setFullTouchpadActive(false);
                         switchTab(TAB_TOUCHPAD);
                         Toast.makeText(MainActivity.this, "已甩动切至：主远控", Toast.LENGTH_SHORT).show();
                     } else if (activeTab == TAB_TOUCHPAD) {
                         switchTab(TAB_MEDIA);
-                        Toast.makeText(MainActivity.this, "影音遥控（2秒内连摇进全屏触摸板）", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this, "影音遥控（1秒内再甩进全屏触摸板）", Toast.LENGTH_SHORT).show();
                     } else {
                         long elapsed = SystemClock.uptimeMillis() - mediaEnteredAtMs;
-                        long limitMs = 2000L;
+                        long limitMs = 1000L;
                         if (elapsed <= limitMs) {
                             setFullTouchpadActive(true);
+                            Toast.makeText(MainActivity.this, "已连甩进入：全屏触摸板", Toast.LENGTH_SHORT).show();
                         } else {
                             switchTab(TAB_TOUCHPAD);
                             Toast.makeText(MainActivity.this, "已甩动返回：主远控", Toast.LENGTH_SHORT).show();
@@ -497,9 +499,11 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
                             switchTab(TAB_TOUCHPAD);
                         }
                         if (remoteView != null) remoteView.setLiveMicState(true, appName);
+                        if (micStatusDot != null) micStatusDot.setMicActive(true);
                         if (voiceMicDot != null) voiceMicDot.setVisibility(View.GONE);
                     } else {
                         if (remoteView != null) remoteView.setLiveMicState(false, "");
+                        if (micStatusDot != null) micStatusDot.setMicActive(false);
                         if (voiceMicDot != null) {
                             voiceMicDot.setVisibility(View.GONE);
                         }
@@ -540,6 +544,13 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
         root.addView(tabletCursorView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
+        // Top-Right Fixed Mic Status Indicator Dot (Gray = Released/Idle, Red = Recording/Active)
+        micStatusDot = new MicStatusDotView(this);
+        FrameLayout.LayoutParams micLedLp = new FrameLayout.LayoutParams(20, 20, Gravity.TOP | Gravity.RIGHT);
+        micLedLp.topMargin = 16;
+        micLedLp.rightMargin = 50;
+        root.addView(micStatusDot, micLedLp);
+
         // Floating non-touch-blocking OTA download progress overlay (touches pass straight through!)
         floatingOtaBar = new FloatingOtaBarView(this);
         floatingOtaBar.setVisibility(View.GONE);
@@ -574,6 +585,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
         applyWindowBrightness(currentBrightness);
         pokeActiveBrightness();
         if (remoteView != null) remoteView.startSensors();
+        if (micStatusDot != null) micStatusDot.setMicActive(remoteHub != null && remoteHub.isMicStreaming());
         uiHandler.removeCallbacks(livePowerTickRunnable);
         uiHandler.post(livePowerTickRunnable);
     }
@@ -584,6 +596,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
         uiHandler.removeCallbacks(idleDimRunnable);
         uiHandler.removeCallbacks(livePowerTickRunnable);
         if (remoteView != null) remoteView.stopSensors();
+        if (micStatusDot != null) micStatusDot.setMicActive(false);
         releaseKeepAwakeLock();
         super.onPause();
     }
@@ -784,6 +797,47 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
             glowPaint.setColor(connected ? 0x5522C55E : 0x55EF4444);
             canvas.drawCircle(cx, cy, r, glowPaint);
             corePaint.setColor(connected ? 0xFF22C55E : 0xFFEF4444);
+            canvas.drawCircle(cx, cy, r * 0.68f, corePaint);
+            canvas.drawCircle(cx, cy, r * 0.68f, rimPaint);
+        }
+    }
+
+    private final class MicStatusDotView extends View {
+        private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint corePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint rimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private boolean micActive = false;
+
+        MicStatusDotView(Context ctx) {
+            super(ctx);
+            glowPaint.setStyle(Paint.Style.FILL);
+            corePaint.setStyle(Paint.Style.FILL);
+            rimPaint.setStyle(Paint.Style.STROKE);
+            rimPaint.setStrokeWidth(1.4f);
+            rimPaint.setColor(0x99FFFFFF);
+        }
+
+        void setMicActive(boolean active) {
+            if (this.micActive != active) {
+                this.micActive = active;
+                postInvalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float cx = getWidth() * 0.5f;
+            float cy = getHeight() * 0.5f;
+            float r = Math.min(cx, cy) - 1.2f;
+            if (micActive) {
+                glowPaint.setColor(0x66EF4444);
+                canvas.drawCircle(cx, cy, r, glowPaint);
+                corePaint.setColor(0xFFEF4444);
+            } else {
+                glowPaint.setColor(0x3364748B);
+                canvas.drawCircle(cx, cy, r, glowPaint);
+                corePaint.setColor(0xFF94A3B8);
+            }
             canvas.drawCircle(cx, cy, r * 0.68f, corePaint);
             canvas.drawCircle(cx, cy, r * 0.68f, rimPaint);
         }

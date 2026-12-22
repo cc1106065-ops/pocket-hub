@@ -252,7 +252,7 @@ public final class RemoteControlView extends LinearLayout {
         manualBrightLevel = prefs.getInt("manual_bright_level", 4);
         if (manualBrightLevel < 0 || manualBrightLevel >= BRIGHT_VALS.length) manualBrightLevel = 4;
         screenInverted180 = prefs.getBoolean("screen_inverted_180", false);
-        shakeTouchpadEnabled = false;
+        shakeTouchpadEnabled = prefs.getBoolean("shake_touchpad_enabled_v2", true);
         shakeTouchpadLevel = prefs.getInt("shake_touchpad_level", 1);
         if (shakeTouchpadLevel < 0 || shakeTouchpadLevel >= SHAKE_TP_G.length) shakeTouchpadLevel = 1;
         tpSpeedLevel = prefs.getInt("tp_speed_level", 1);
@@ -835,7 +835,8 @@ public final class RemoteControlView extends LinearLayout {
                     }
                 }
             } else if (type == Sensor.TYPE_ACCELEROMETER && ev.values.length >= 3) {
-                if (now - lastAccelProcMs < 160L) return;
+                long accelStepMs = (forceShakeForTabletMode || shakeTouchpadEnabled) ? 35L : 160L;
+                if (now - lastAccelProcMs < accelStepMs) return;
                 lastAccelProcMs = now;
                 float ax = ev.values[0];
                 float ay = ev.values[1];
@@ -909,7 +910,7 @@ public final class RemoteControlView extends LinearLayout {
                                 if (magSq < (quietMs2 * quietMs2)) {
                                     if (shakeQuietSinceMs == 0L) {
                                         shakeQuietSinceMs = now;
-                                    } else if (now - shakeQuietSinceMs >= 90L) {
+                                    } else if (now - shakeQuietSinceMs >= 60L) {
                                         awaitingShakeRelease = false;
                                         shakeQuietSinceMs = 0L;
                                     }
@@ -920,7 +921,7 @@ public final class RemoteControlView extends LinearLayout {
                                     shakeQuietSinceMs = 0L;
                                 }
                             }
-                            if (!awaitingShakeRelease && magSq >= (thrMs2 * thrMs2) && (now - lastShakeTouchpadMs) >= 340L) {
+                            if (!awaitingShakeRelease && magSq >= (thrMs2 * thrMs2) && (now - lastShakeTouchpadMs) >= 260L) {
                                 lastShakeTouchpadMs = now;
                                 awaitingShakeRelease = true;
                                 shakeQuietSinceMs = 0L;
@@ -1040,8 +1041,8 @@ public final class RemoteControlView extends LinearLayout {
                     vibrateAction(false);
                     if (sensorBrightnessCb != null) sensorBrightnessCb.onToggleFullTouchpad(true, true);
                 } else if (which == 1) {
-                    shakeTouchpadEnabled = false;
-                    prefs.edit().putBoolean("shake_touchpad_enabled", false).commit();
+                    shakeTouchpadEnabled = !shakeTouchpadEnabled;
+                    prefs.edit().putBoolean("shake_touchpad_enabled_v2", shakeTouchpadEnabled).commit();
                     startSensors();
                     if (sensorBrightnessCb != null) sensorBrightnessCb.onTouchpadConfigChanged();
                     vibrateAction(false);
