@@ -11,6 +11,7 @@ import android.os.Build;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.hardware.Camera;
 import android.util.Base64;
 import android.view.SurfaceHolder;
@@ -32,7 +33,9 @@ import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextPaint;
 import android.text.style.CharacterStyle;
+import android.text.style.BackgroundColorSpan;
 import android.text.style.ForegroundColorSpan;
+import android.text.style.TypefaceSpan;
 import android.text.style.RelativeSizeSpan;
 import android.text.style.StyleSpan;
 import android.util.TypedValue;
@@ -176,6 +179,8 @@ public class MainActivity extends Activity {
     private int[] liveBackupVals = null;
     private boolean liveHasSampleBubble = false;
     private View statusDotView;
+    private View micDotView;
+    private LinearLayout topMicPill;
     private LinearLayout topFloatPill;
     private Button btnTopMenuToggle;
     private LinearLayout topMenuBar;
@@ -218,6 +223,14 @@ public class MainActivity extends Activity {
     private Button btnVoiceCancel;
     private Button btnVoiceStopKeep;
     private Button btnVoice;
+    private Button btnStagedSend;
+    private static final String[] STT_MODE_LABELS = new String[] { "停后再转(稳)", "1秒边说边显", "局域网流式" };
+    private volatile boolean liveAsrBusy = false;
+    private long lastLiveAsrMs = 0L;
+    private int lastLiveAsrBytes = 0;
+    private String liveAsrPreviewText = "";
+    private volatile int liveMicLevel = 0; // 0..3 for ASCII level meter
+    private volatile int lastClipPeak = 0;
     private LinearLayout photoBar;
     private TextView tvPhotoStatus;
     private SurfaceView camPreviewSurface;
@@ -339,8 +352,58 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             if (!isRecording.get()) return;
-            long sec = (System.currentTimeMillis() - recStartMs) / 1000L;
-            btnVoice.setText("发送 (" + sec + "s)");
+            long now = System.currentTimeMillis();
+            long sec = Math.max(0L, (now - recStartMs) / 1000L);
+            if (btnVoice != null) {
+                String meter = recUsedMediaRecorder ? ""
+                        : (liveMicLevel >= 3 ? " [|||]" : (liveMicLevel == 2 ? " [|| ]" : (liveMicLevel == 1 ? " [|  ]" : " [...]")));
+                btnVoice.setText("发送 " + sec + "s" + meter);
+            }
+            if (getSttMode() == 1 && !recUsedMediaRecorder && !liveAsrBusy && (now - lastLiveAsrMs) >= 1200L) {
+                byte[] snap = null;
+                synchronized (recLock) {
+                    if (pcmBuf != null && pcmBuf.size() >= lastLiveAsrBytes + 16000) {
+                        snap = pcmBuf.toByteArray();
+                        lastLiveAsrBytes = snap.length;
+                    }
+                }
+                if (snap != null && snap.length >= 16000) {
+                    liveAsrBusy = true;
+                    lastLiveAsrMs = now;
+                    final byte[] pcmSnap = snap;
+                    final int srSnap = recSampleRate;
+                    new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                byte[] gained = applyMicGain(pcmSnap, getMicSensitivityLevel());
+                                byte[] wav = pcmToWav(gained, srSnap);
+                                String vk = prefs.getString("voice_key", BuildSecrets.DEFAULT_VOICE_KEY).trim();
+                                String relay = resolveSmartRelayUrl(false);
+                                boolean isG = vk.startsWith("gsk_");
+                                String ep = relay.length() > 0
+                                        ? (relay.replaceAll("/+$", "") + "/voice")
+                                        : (isG ? "https://api.groq.com/openai/v1/audio/transcriptions"
+                                               : "https://api.siliconflow.cn/v1/audio/transcriptions");
+                                final String txt = uploadAudio(ep, vk, wav, "live.wav", "audio/wav");
+                                if (txt != null && txt.length() > 0 && isRecording.get()) {
+                                    mainHandler.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            if (!isRecording.get()) return;
+                                            liveAsrPreviewText = txt;
+                                            refreshDraftBar();
+                                        }
+                                    });
+                                }
+                            } catch (Throwable ignored) {
+                            } finally {
+                                liveAsrBusy = false;
+                            }
+                        }
+                    }, "RetroAi-LiveAsr").start();
+                }
+            }
             mainHandler.postDelayed(this, 250L);
         }
     };
@@ -349,6 +412,18 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        // v4.0.20 一次性迁移：关掉默认5秒静音预录(导致Whisper幻觉“感谢观看”)，默认切回自动兼容引擎
+        if (!prefs.getBoolean("voice_v420_migrated", false)) {
+            SharedPreferences.Editor ed = prefs.edit();
+            if (prefs.getInt("rec_duration_sec", 5) == 5) {
+                ed.putInt("rec_duration_sec", 0);
+            }
+            if (prefs.getInt("rec_engine_mode", 2) == 2) {
+                ed.putInt("rec_engine_mode", 0);
+            }
+            ed.putBoolean("voice_v420_migrated", true);
+            ed.commit();
+        }
         mainHandler = new Handler(Looper.getMainLooper());
         initCompatSsl();
         autoLoadLocalKeyIfEmpty();
@@ -451,6 +526,28 @@ public class MainActivity extends Activity {
     };
     private volatile String cachedActiveRelay = "";
     private volatile long cachedRelayOkAtMs = 0L;
+
+    private void updateMicDotLight() {
+        if (mainHandler == null) return;
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (micDotView == null) return;
+                boolean rec = isRecording.get();
+                GradientDrawable d = new GradientDrawable();
+                d.setShape(GradientDrawable.OVAL);
+                d.setColor(Color.parseColor(rec ? "#EF4444" : "#94A3B8"));
+                d.setStroke(dp(1), Color.parseColor(rec ? "#DC2626" : "#64748B"));
+                micDotView.setBackgroundDrawable(d);
+            }
+        });
+    }
+
+    private int getSttMode() {
+        int m = prefs.getInt("stt_mode", 0);
+        if (m < 0 || m > 2) m = 0;
+        return m;
+    }
 
     private boolean isUrlReachableQuick(String targetUrl, int timeoutMs) {
         if (targetUrl == null || targetUrl.trim().length() == 0) return false;
@@ -567,7 +664,7 @@ public class MainActivity extends Activity {
         });
         chatContainer = new LinearLayout(this);
         chatContainer.setOrientation(LinearLayout.VERTICAL);
-        chatContainer.setPadding(dp(8), dp(2), dp(8), dp(10));
+        chatContainer.setPadding(dp(8), dp(32), dp(8), dp(12));
         scrollChat.addView(chatContainer, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scrollChat, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -728,7 +825,7 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 pendingDraftText = "";
                 draftCollapsed = false;
-                refreshDraftBar();
+                refreshBottomVoiceBar();
                 Toast.makeText(MainActivity.this, "已删除草稿", Toast.LENGTH_SHORT).show();
             }
         });
@@ -749,7 +846,7 @@ public class MainActivity extends Activity {
                 String toSend = pendingDraftText != null ? pendingDraftText.trim() : "";
                 pendingDraftText = "";
                 draftCollapsed = false;
-                refreshDraftBar();
+                refreshBottomVoiceBar();
                 if (toSend.length() > 0) {
                     sendPrompt(toSend);
                 }
@@ -818,7 +915,7 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 pendingPhotosB64.clear();
-                refreshPhotoBar();
+                refreshBottomVoiceBar();
             }
         });
         LinearLayout.LayoutParams lpPClr = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26));
@@ -830,14 +927,14 @@ public class MainActivity extends Activity {
         LinearLayout bottomBar = new LinearLayout(this);
         bottomBarView = bottomBar;
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
-        bottomBar.setBackgroundColor(Color.WHITE);
-        bottomBar.setPadding(dp(6), dp(4), dp(6), dp(2));
+        bottomBar.setBackgroundColor(Color.parseColor("#F8FAFC"));
+        bottomBar.setPadding(dp(6), dp(5), dp(6), dp(4));
         bottomBar.setGravity(Gravity.CENTER_VERTICAL);
 
         btnCamera = new Button(this);
         btnCamera.setText("拍照");
         btnCamera.setTextColor(Color.WHITE);
-        btnCamera.setBackgroundDrawable(makeRoundedBg("#334155", "#1E293B", 8));
+        btnCamera.setBackgroundDrawable(makeRoundedBg("#334155", "#1E293B", 10));
         btnCamera.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         btnCamera.setTypeface(Typeface.DEFAULT_BOLD);
         btnCamera.setPadding(0, 0, 0, 0);
@@ -912,6 +1009,32 @@ public class MainActivity extends Activity {
         });
         bottomBar.addView(btnVoice, new LinearLayout.LayoutParams(0, dp(40), 4f));
 
+        btnStagedSend = new Button(this);
+        btnStagedSend.setText("直接发送");
+        btnStagedSend.setTextColor(Color.WHITE);
+        btnStagedSend.setBackgroundDrawable(makeRoundedBg("#2563EB", "#1D4ED8", 10));
+        btnStagedSend.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        btnStagedSend.setTypeface(Typeface.DEFAULT_BOLD);
+        btnStagedSend.setVisibility(View.GONE);
+        btnStagedSend.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String draft = pendingDraftText != null ? pendingDraftText.trim() : "";
+                boolean hasImg = !pendingPhotosB64.isEmpty();
+                if (draft.length() == 0 && !hasImg) {
+                    refreshBottomVoiceBar();
+                    return;
+                }
+                pendingDraftText = "";
+                draftCollapsed = false;
+                refreshBottomVoiceBar();
+                sendPrompt(draft.length() > 0 ? draft : "请看图并详细说明内容");
+            }
+        });
+        LinearLayout.LayoutParams lpStagedSend = new LinearLayout.LayoutParams(0, dp(40), 1.35f);
+        lpStagedSend.leftMargin = dp(6);
+        bottomBar.addView(btnStagedSend, lpStagedSend);
+
         root.addView(bottomBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         rootFrame.addView(root, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -919,8 +1042,8 @@ public class MainActivity extends Activity {
         topFloatPill = new LinearLayout(this);
         topFloatPill.setOrientation(LinearLayout.HORIZONTAL);
         topFloatPill.setGravity(Gravity.CENTER_VERTICAL);
-        topFloatPill.setPadding(dp(4), dp(2), dp(4), dp(2));
-        topFloatPill.setBackgroundDrawable(makeRoundedBg("#E6FFFFFF", "#CBD5E1", 6));
+        topFloatPill.setPadding(dp(6), dp(3), dp(5), dp(3));
+        topFloatPill.setBackgroundDrawable(makeRoundedBg("#F2FFFFFF", "#CBD5E1", 12));
 
         statusDotView = new View(this);
         LinearLayout.LayoutParams lpDot = new LinearLayout.LayoutParams(dp(10), dp(10));
@@ -972,9 +1095,33 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams lpFloatPill = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lpFloatPill.gravity = Gravity.TOP | Gravity.LEFT;
-        lpFloatPill.leftMargin = dp(4);
-        lpFloatPill.topMargin = dp(3);
+        lpFloatPill.leftMargin = dp(6);
+        lpFloatPill.topMargin = dp(4);
         rootFrame.addView(topFloatPill, lpFloatPill);
+
+        // 右上角固定麦克风录音状态灯（灰=未录音/已释放，红=录音中）
+        topMicPill = new LinearLayout(this);
+        topMicPill.setOrientation(LinearLayout.HORIZONTAL);
+        topMicPill.setGravity(Gravity.CENTER);
+        topMicPill.setPadding(dp(6), dp(5), dp(6), dp(5));
+        topMicPill.setBackgroundDrawable(makeRoundedBg("#F2FFFFFF", "#CBD5E1", 12));
+        micDotView = new View(this);
+        topMicPill.addView(micDotView, new LinearLayout.LayoutParams(dp(10), dp(10)));
+        topMicPill.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Toast.makeText(MainActivity.this,
+                        isRecording.get() ? "麦克风录音中（红灯）" : "麦克风空闲已释放（灰灯）",
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+        FrameLayout.LayoutParams lpMicPill = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpMicPill.gravity = Gravity.TOP | Gravity.RIGHT;
+        lpMicPill.rightMargin = dp(6);
+        lpMicPill.topMargin = dp(4);
+        rootFrame.addView(topMicPill, lpMicPill);
+        updateMicDotLight();
 
         // 顶部悬浮下拉面板（默认隐藏，点左上角小方框 [v] 展开，点 [^ 收起] 或上滑隐藏）
         topMenuBar = new LinearLayout(this);
@@ -1402,8 +1549,9 @@ public class MainActivity extends Activity {
                                         if (camAutoUploadAfterShot) {
                                             camAutoUploadAfterShot = false;
                                             closeCameraOverlay();
+                                            refreshBottomVoiceBar();
                                             if (!pendingPhotosB64.isEmpty()) {
-                                                showPhotoNextStepDialog();
+                                                Toast.makeText(MainActivity.this, "已暂存 " + pendingPhotosB64.size() + " 张图，点「继续讲话」或「直接发送」", Toast.LENGTH_SHORT).show();
                                             }
                                         } else if (activeCamera != null
                                                 && cameraOverlay != null && cameraOverlay.getVisibility() == View.VISIBLE) {
@@ -1460,7 +1608,7 @@ public class MainActivity extends Activity {
         int padBot = (mode == 0) ? dp(2) : (mode == 1 ? dp(8) : (mode == 2 ? dp(16) : dp(28)));
         int btnH = (mode == 0) ? dp(38) : dp(44);
         bottomBarView.setPadding(dp(6), padTop, dp(6), padBot);
-        Button[] allB = new Button[] { btnCamera, btnVoiceCancel, btnVoiceStopKeep, btnVoice };
+        Button[] allB = new Button[] { btnCamera, btnVoiceCancel, btnVoiceStopKeep, btnVoice, btnStagedSend };
         for (int i = 0; i < allB.length; i++) {
             if (allB[i] != null && allB[i].getLayoutParams() != null) {
                 allB[i].getLayoutParams().height = btnH;
@@ -1499,6 +1647,7 @@ public class MainActivity extends Activity {
             try {
                 Camera.Parameters p = c.getParameters();
                 p.setJpegQuality(72);
+                try { p.setRotation(90); } catch (Throwable ignoredRot) {}
                 try { p.set("shutter-sound", "0"); } catch (Throwable ignored2) {}
                 try { p.set("camera-shutter-sound", "0"); } catch (Throwable ignored2) {}
                 c.setParameters(p);
@@ -1638,8 +1787,19 @@ public class MainActivity extends Activity {
             opts.inSampleSize = sample;
             Bitmap bmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.length, opts);
             if (bmp == null) return "";
+            if (bmp.getWidth() > bmp.getHeight()) {
+                try {
+                    Matrix mx = new Matrix();
+                    mx.postRotate(90f);
+                    Bitmap rot = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), mx, true);
+                    if (rot != null && rot != bmp) {
+                        bmp.recycle();
+                        bmp = rot;
+                    }
+                } catch (Throwable ignoredRot) {}
+            }
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            bmp.compress(Bitmap.CompressFormat.JPEG, 70, bos);
+            bmp.compress(Bitmap.CompressFormat.JPEG, 72, bos);
             bmp.recycle();
             return Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
         } catch (Throwable e) {
@@ -1792,15 +1952,15 @@ public class MainActivity extends Activity {
     }
 
     private int getRecDurationSec() {
-        int sec = prefs.getInt("rec_duration_sec", 5);
+        int sec = prefs.getInt("rec_duration_sec", 0);
         if (sec < 0) sec = 0;
         if (sec > 10) sec = 10;
         return sec;
     }
 
     private int getRecEngineMode() {
-        int m = prefs.getInt("rec_engine_mode", 2);
-        if (m < 0 || m > 2) m = 2;
+        int m = prefs.getInt("rec_engine_mode", 0);
+        if (m < 0 || m > 2) m = 0;
         return m;
     }
 
@@ -1829,7 +1989,7 @@ public class MainActivity extends Activity {
         int nSamples = pcm.length / 2;
         float[] filt = new float[nSamples];
 
-        // 1. 高通滤波：去除旧机麦克风直流偏置与 50Hz 低频底噪嗡嗡声
+        // 1. 高通滤波：去除旧机麦克风直流偏置与 50Hz 低频嗡嗡声
         float prevX = 0f;
         float prevY = 0f;
         float maxAbs = 1f;
@@ -1844,29 +2004,72 @@ public class MainActivity extends Activity {
             float a = Math.abs(y);
             if (a > maxAbs) maxAbs = a;
         }
+        lastClipPeak = (int) maxAbs;
 
-        // 2. 智能自动增益 (AGC) + 5 档灵敏度联合防爆音缩放
-        // 目标峰值随灵敏度档位提升，但严格限幅防削波失真
-        float targetPeak = 14000f + idx * 3200f; // 1档:14000 .. 5档:26800
-        float autoGain = targetPeak / maxAbs;
-        float maxAllowedGain = 1.6f * sensMult;
-        float finalGain = Math.min(autoGain, maxAllowedGain);
-        if (finalGain < 0.35f) finalGain = 0.35f;
-
-        // 3. 轻度噪声门限 + 软限幅输出 16-bit PCM
-        float noiseFloor = (idx >= 3) ? 90f : 140f;
-        byte[] out = new byte[nSamples * 2];
-        for (int i = 0; i < nSamples; i++) {
-            float v = filt[i];
-            if (Math.abs(v) < noiseFloor) {
-                v *= 0.2f;
+        // 2. 分帧计算能量 (20ms/帧)，裁剪首尾长静音（根治 Whisper 幻觉“感谢观看”）
+        int frameLen = Math.max(160, recSampleRate / 50);
+        int nFrames = Math.max(1, nSamples / frameLen);
+        float[] frameRms = new float[nFrames];
+        float maxFrameRms = 1f;
+        for (int f = 0; f < nFrames; f++) {
+            int s0 = f * frameLen;
+            int s1 = Math.min(nSamples, s0 + frameLen);
+            double sumSq = 0.0;
+            for (int i = s0; i < s1; i++) {
+                double v = filt[i];
+                sumSq += v * v;
             }
-            float s = v * finalGain;
-            // 软限幅避免爆音破音影响 Whisper 识别
-            if (s > 26000f) {
-                s = 26000f + (s - 26000f) * 0.25f;
-            } else if (s < -26000f) {
-                s = -26000f + (s + 26000f) * 0.25f;
+            float rms = (float) Math.sqrt(sumSq / Math.max(1, s1 - s0));
+            frameRms[f] = rms;
+            if (rms > maxFrameRms) maxFrameRms = rms;
+        }
+
+        // 用 90 分位帧能量（非单点点击爆音）决定增益，避免手指点屏瞬间把整段人声压成蚊子声
+        float[] sortedRms = new float[nFrames];
+        System.arraycopy(frameRms, 0, sortedRms, 0, nFrames);
+        java.util.Arrays.sort(sortedRms);
+        float p90Rms = sortedRms[Math.min(nFrames - 1, (int) (nFrames * 0.90f))];
+        float noiseEst = sortedRms[Math.min(nFrames - 1, (int) (nFrames * 0.15f))];
+        float speechThresh = Math.max(110f, Math.max(noiseEst * 2.2f, p90Rms * 0.16f));
+
+        int firstSpeech = 0;
+        int lastSpeech = nFrames - 1;
+        boolean foundSpeech = false;
+        for (int f = 0; f < nFrames; f++) {
+            if (frameRms[f] >= speechThresh) {
+                if (!foundSpeech) firstSpeech = f;
+                lastSpeech = f;
+                foundSpeech = true;
+            }
+        }
+        int startSample = 0;
+        int endSample = nSamples;
+        if (foundSpeech && nFrames > 25) {
+            int padFrames = 14; // 前后各留 ~280ms 自然气口，绝不切字
+            startSample = Math.max(0, (firstSpeech - padFrames) * frameLen);
+            endSample = Math.min(nSamples, (lastSpeech + padFrames + 1) * frameLen);
+            if (endSample - startSample < frameLen * 15) {
+                startSample = 0;
+                endSample = nSamples;
+            }
+        }
+
+        // 3. 基于有效人声 RMS 自动归一化增益 + 软限幅（不吞字、不爆音）
+        float targetRms = 4200f + idx * 900f; // 1档:4200 .. 5档:7800
+        float refRms = Math.max(180f, p90Rms);
+        float autoGain = targetRms / refRms;
+        float maxAllowedGain = 4.0f * sensMult;
+        float finalGain = Math.min(autoGain, maxAllowedGain);
+        if (finalGain < 0.45f) finalGain = 0.45f;
+
+        int outLen = endSample - startSample;
+        byte[] out = new byte[outLen * 2];
+        for (int i = 0; i < outLen; i++) {
+            float s = filt[startSample + i] * finalGain;
+            if (s > 24000f) {
+                s = 24000f + (s - 24000f) * 0.18f;
+            } else if (s < -24000f) {
+                s = -24000f + (s + 24000f) * 0.18f;
             }
             int iv = (int) s;
             if (iv > 32767) iv = 32767;
@@ -1875,6 +2078,23 @@ public class MainActivity extends Activity {
             out[i * 2 + 1] = (byte) ((iv >> 8) & 0xFF);
         }
         return out;
+    }
+
+    private static boolean isWhisperHallucination(String txt) {
+        if (txt == null) return true;
+        String clean = txt.replaceAll("[\s。，,！？!?.…~～「」『』【】()（）]", "").toLowerCase(Locale.US);
+        if (clean.length() == 0) return true;
+        String[] bad = new String[] {
+                "感谢观看", "谢谢观看", "感谢收看", "谢谢收看", "感谢您的观看", "谢谢大家观看",
+                "请不吝点赞订阅转发打赏支持明镜与点点栏目", "请不吝点赞", "字幕由", "字幕提供",
+                "thankyouforwatching", "thanksforwatching", "subtitlesby", "mingpaocanada"
+        };
+        for (int i = 0; i < bad.length; i++) {
+            if (clean.equals(bad[i]) || (clean.length() <= 14 && clean.contains(bad[i]))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String getVoiceBtnIdleLabel() {
@@ -2097,37 +2317,131 @@ public class MainActivity extends Activity {
         return formatRichTextWithStyle(raw, getFontScalePct(), getBoldFontScalePct(), getBoldWeightPct(), getBoldColorHex());
     }
 
-    private CharSequence formatRichTextWithStyle(String raw, int bodyPct, int boldPct, int boldWeightPct, String boldColorHex) {
-        if (raw == null || raw.indexOf("**") < 0) return raw;
-        SpannableStringBuilder ssb = new SpannableStringBuilder();
+    private void appendInlineRich(SpannableStringBuilder ssb, String line, float relSize, int boldWeightPct, int boldCol, boolean darkBg) {
         int idx = 0;
-        int len = raw.length();
+        int len = line.length();
+        while (idx < len) {
+            int bPos = line.indexOf("**", idx);
+            int cPos = line.indexOf('`', idx);
+            int nextPos = -1;
+            boolean isCode = false;
+            if (bPos >= 0 && (cPos < 0 || bPos < cPos)) {
+                nextPos = bPos;
+                isCode = false;
+            } else if (cPos >= 0) {
+                nextPos = cPos;
+                isCode = true;
+            }
+            if (nextPos < 0) {
+                ssb.append(line.substring(idx));
+                break;
+            }
+            if (nextPos > idx) {
+                ssb.append(line.substring(idx, nextPos));
+            }
+            if (isCode) {
+                int end = line.indexOf('`', nextPos + 1);
+                if (end < 0) {
+                    ssb.append(line.substring(nextPos));
+                    break;
+                }
+                int s0 = ssb.length();
+                ssb.append(line.substring(nextPos + 1, end));
+                int s1 = ssb.length();
+                if (s1 > s0) {
+                    ssb.setSpan(new TypefaceSpan("monospace"), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    ssb.setSpan(new BackgroundColorSpan(Color.parseColor(darkBg ? "#334155" : "#E2E8F0")), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    ssb.setSpan(new ForegroundColorSpan(Color.parseColor(darkBg ? "#E2E8F0" : "#0F172A")), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                idx = end + 1;
+            } else {
+                int end = line.indexOf("**", nextPos + 2);
+                if (end < 0) {
+                    ssb.append(line.substring(nextPos));
+                    break;
+                }
+                int s0 = ssb.length();
+                ssb.append(line.substring(nextPos + 2, end));
+                int s1 = ssb.length();
+                if (s1 > s0) {
+                    if (Math.abs(relSize - 1.0f) > 0.02f) {
+                        ssb.setSpan(new RelativeSizeSpan(relSize), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    }
+                    ssb.setSpan(new BoldWeightSpan(boldWeightPct, boldCol), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                idx = end + 2;
+            }
+        }
+    }
+
+    private CharSequence formatRichTextWithStyle(String raw, int bodyPct, int boldPct, int boldWeightPct, String boldColorHex) {
+        if (raw == null || raw.length() == 0) return "";
+        SpannableStringBuilder ssb = new SpannableStringBuilder();
         float relSize = (float) boldPct / Math.max(40f, (float) bodyPct);
         int boldCol = (boldColorHex != null && boldColorHex.length() > 0) ? Color.parseColor(boldColorHex) : Color.BLACK;
-        while (idx < len) {
-            int start = raw.indexOf("**", idx);
-            if (start < 0) {
-                ssb.append(raw.substring(idx));
-                break;
-            }
-            int end = raw.indexOf("**", start + 2);
-            if (end < 0) {
-                ssb.append(raw.substring(idx));
-                break;
-            }
-            if (start > idx) {
-                ssb.append(raw.substring(idx, start));
-            }
-            int spanStart = ssb.length();
-            ssb.append(raw.substring(start + 2, end));
-            int spanEnd = ssb.length();
-            if (spanEnd > spanStart) {
-                if (Math.abs(relSize - 1.0f) > 0.02f) {
-                    ssb.setSpan(new RelativeSizeSpan(relSize), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        boolean darkBg = (getBgColorIdx() == BG_COLOR_PRESETS.length - 1);
+        String[] lines = raw.replace("\r\n", "\n").split("\n", -1);
+        boolean inCode = false;
+        for (int i = 0; i < lines.length; i++) {
+            String ln = lines[i];
+            String trimmed = ln.trim();
+            if (trimmed.startsWith("```")) {
+                if (!inCode) {
+                    inCode = true;
+                    String lang = trimmed.substring(3).trim();
+                    if (lang.length() > 0) {
+                        if (ssb.length() > 0 && ssb.charAt(ssb.length() - 1) != '\n') ssb.append('\n');
+                        int s0 = ssb.length();
+                        ssb.append("[" + lang + "]");
+                        int s1 = ssb.length();
+                        ssb.setSpan(new RelativeSizeSpan(0.82f), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                        ssb.setSpan(new ForegroundColorSpan(Color.parseColor("#64748B")), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                        ssb.append('\n');
+                    }
+                } else {
+                    inCode = false;
+                    if (i < lines.length - 1) ssb.append('\n');
                 }
-                ssb.setSpan(new BoldWeightSpan(boldWeightPct, boldCol), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                continue;
             }
-            idx = end + 2;
+            if (inCode) {
+                int s0 = ssb.length();
+                ssb.append("  ").append(ln);
+                int s1 = ssb.length();
+                if (s1 > s0) {
+                    ssb.setSpan(new TypefaceSpan("monospace"), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    ssb.setSpan(new RelativeSizeSpan(0.92f), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    ssb.setSpan(new BackgroundColorSpan(Color.parseColor(darkBg ? "#1E293B" : "#EDF2F7")), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    ssb.setSpan(new ForegroundColorSpan(Color.parseColor(darkBg ? "#E2E8F0" : "#0F172A")), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                if (i < lines.length - 1) ssb.append('\n');
+                continue;
+            }
+            if (trimmed.equals("【思考过程】") || trimmed.equals("【回答】")) {
+                int s0 = ssb.length();
+                ssb.append(trimmed);
+                int s1 = ssb.length();
+                ssb.setSpan(new RelativeSizeSpan(0.86f), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ssb.setSpan(new ForegroundColorSpan(Color.parseColor(trimmed.equals("【思考过程】") ? "#64748B" : "#0D9488")), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ssb.setSpan(new StyleSpan(Typeface.BOLD), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                if (i < lines.length - 1) ssb.append('\n');
+                continue;
+            }
+            if (trimmed.startsWith("### ") || trimmed.startsWith("## ") || trimmed.startsWith("# ")) {
+                int cut = trimmed.indexOf(' ') + 1;
+                String hText = trimmed.substring(cut).trim();
+                int s0 = ssb.length();
+                appendInlineRich(ssb, hText, relSize, boldWeightPct, boldCol, darkBg);
+                int s1 = ssb.length();
+                if (s1 > s0) {
+                    ssb.setSpan(new RelativeSizeSpan(Math.max(1.06f, relSize)), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    ssb.setSpan(new BoldWeightSpan(boldWeightPct, boldCol), s0, s1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                if (i < lines.length - 1) ssb.append('\n');
+                continue;
+            }
+            appendInlineRich(ssb, ln, relSize, boldWeightPct, boldCol, darkBg);
+            if (i < lines.length - 1) ssb.append('\n');
         }
         return ssb;
     }
@@ -2510,27 +2824,28 @@ public class MainActivity extends Activity {
         applyBubbleFontStyle(tv);
         tv.setTextColor(isUser ? Color.WHITE : Color.parseColor(getBodyColorHex()));
         tv.setBackgroundDrawable(isUser
-                ? makeRoundedBg("#2563EB", "#1D4ED8", 10)
-                : makeRoundedBg(getBgBubbleHex(), getBgBorderHex(), 10));
-        tv.setPadding(dp(10), dp(8), dp(10), dp(8));
-        tv.setLineSpacing(dp(3), 1.0f);
+                ? makeRoundedBg("#2563EB", "#1D4ED8", 12)
+                : makeRoundedBg(getBgBubbleHex(), getBgBorderHex(), 12));
+        tv.setPadding(dp(11), dp(8), dp(11), dp(9));
+        tv.setLineSpacing(dp(3), 1.05f);
 
         if (isUser && isHideUserMsgsEnabled()) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             LinearLayout.LayoutParams lpRow = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lpRow.topMargin = dp(6);
+            lpRow.topMargin = dp(8);
 
             final boolean[] hidden = new boolean[] { false };
             final TextView tvRef = tv;
             final Button btnHide = new Button(this);
             btnHide.setText("v");
-            btnHide.setTextColor(Color.parseColor("#475569"));
-            btnHide.setBackgroundDrawable(makeRoundedBg("#E2E8F0", "#CBD5E1", 6));
-            btnHide.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            btnHide.setTextColor(Color.parseColor("#64748B"));
+            btnHide.setBackgroundDrawable(makeRoundedBg("#E2E8F0", "#CBD5E1", 11));
+            btnHide.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            btnHide.setTypeface(Typeface.DEFAULT_BOLD);
             btnHide.setPadding(0, 0, 0, 0);
-            LinearLayout.LayoutParams lpBtn = new LinearLayout.LayoutParams(dp(28), dp(28));
+            LinearLayout.LayoutParams lpBtn = new LinearLayout.LayoutParams(dp(22), dp(22));
             lpBtn.rightMargin = dp(6);
             row.addView(btnHide, lpBtn);
 
@@ -2582,11 +2897,11 @@ public class MainActivity extends Activity {
             chatContainer.addView(row, lpRow);
         } else {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.topMargin = dp(6);
+            lp.topMargin = dp(8);
             if (isUser) {
-                lp.leftMargin = dp(36);
+                lp.leftMargin = dp(28);
             } else {
-                lp.rightMargin = dp(12);
+                lp.rightMargin = dp(6);
             }
             tv.setOnClickListener(new View.OnClickListener() {
                 @Override
@@ -2621,8 +2936,15 @@ public class MainActivity extends Activity {
 
     private void refreshDraftBar() {
         if (draftBar == null || tvDraftText == null || btnDraftSend == null || draftScroll == null) return;
-        String d = pendingDraftText != null ? pendingDraftText.trim() : "";
-        boolean recordingWithPanel = isRecording.get() && d.length() > 0;
+        String savedDraft = pendingDraftText != null ? pendingDraftText.trim() : "";
+        String livePart = (isRecording.get() && getSttMode() == 1)
+                ? (liveAsrPreviewText.length() > 0 ? liveAsrPreviewText : "正在聆听...")
+                : "";
+        String d = savedDraft;
+        if (livePart.length() > 0) {
+            d = d.length() > 0 ? (d + "\n" + livePart) : livePart;
+        }
+        boolean recordingWithPanel = isRecording.get() && (d.length() > 0 || getSttMode() == 1);
         if (d.length() == 0 && !recordingWithPanel) {
             draftCollapsed = false;
             draftBar.setVisibility(View.GONE);
@@ -2670,9 +2992,11 @@ public class MainActivity extends Activity {
     }
 
     private void refreshBottomVoiceBar() {
+        updateMicDotLight();
         if (btnVoice == null || btnVoiceCancel == null) return;
         if (isRecording.get()) {
             if (btnCamera != null) btnCamera.setVisibility(View.GONE);
+            if (btnStagedSend != null) btnStagedSend.setVisibility(View.GONE);
             btnVoiceCancel.setText("删除");
             btnVoiceCancel.setBackgroundDrawable(makeRoundedBg("#64748B", "#475569", 8));
             btnVoiceCancel.setVisibility(View.VISIBLE);
@@ -2688,6 +3012,7 @@ public class MainActivity extends Activity {
             btnVoice.setText("发送 (" + sec + "s)");
         } else if (isTranscribing) {
             if (btnCamera != null) btnCamera.setVisibility(View.GONE);
+            if (btnStagedSend != null) btnStagedSend.setVisibility(View.GONE);
             if (btnVoiceStopKeep != null) btnVoiceStopKeep.setVisibility(View.GONE);
             if (isAiReplying) {
                 btnVoiceCancel.setText("停止回复");
@@ -2703,6 +3028,7 @@ public class MainActivity extends Activity {
             btnVoice.setText("识别中...");
         } else if (isAiReplying) {
             if (btnCamera != null) btnCamera.setVisibility(View.GONE);
+            if (btnStagedSend != null) btnStagedSend.setVisibility(View.GONE);
             if (btnVoiceStopKeep != null) btnVoiceStopKeep.setVisibility(View.GONE);
             btnVoiceCancel.setText("停止回复");
             btnVoiceCancel.setBackgroundDrawable(makeRoundedBg("#DC2626", "#B91C1C", 8));
@@ -2714,16 +3040,32 @@ public class MainActivity extends Activity {
         } else {
             if (btnVoiceStopKeep != null) btnVoiceStopKeep.setVisibility(View.GONE);
             btnVoiceCancel.setVisibility(View.GONE);
-            if (btnCamera != null) {
-                boolean showCam = isShowCameraBtn();
-                btnCamera.setVisibility(showCam ? View.VISIBLE : View.GONE);
-                setBtnWeight(btnCamera, 1f);
-                setBtnWeight(btnVoice, showCam ? 4f : 1f);
+            boolean hasStaged = (!pendingPhotosB64.isEmpty()) || (pendingDraftText != null && pendingDraftText.trim().length() > 0);
+            if (hasStaged && btnStagedSend != null) {
+                if (btnCamera != null) {
+                    boolean showCam = isShowCameraBtn();
+                    btnCamera.setVisibility(showCam ? View.VISIBLE : View.GONE);
+                    setBtnWeight(btnCamera, 0.9f);
+                }
+                setBtnWeight(btnVoice, 1.35f);
+                btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 10));
+                btnVoice.setText("继续讲话");
+                btnStagedSend.setVisibility(View.VISIBLE);
+                setBtnWeight(btnStagedSend, 1.35f);
+                btnStagedSend.setText("直接发送");
             } else {
-                setBtnWeight(btnVoice, 1f);
+                if (btnStagedSend != null) btnStagedSend.setVisibility(View.GONE);
+                if (btnCamera != null) {
+                    boolean showCam = isShowCameraBtn();
+                    btnCamera.setVisibility(showCam ? View.VISIBLE : View.GONE);
+                    setBtnWeight(btnCamera, 1f);
+                    setBtnWeight(btnVoice, showCam ? 4f : 1f);
+                } else {
+                    setBtnWeight(btnVoice, 1f);
+                }
+                btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 10));
+                btnVoice.setText(getVoiceBtnIdleLabel());
             }
-            btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 8));
-            btnVoice.setText(getVoiceBtnIdleLabel());
         }
         refreshDraftBar();
         refreshPhotoBar();
@@ -2808,6 +3150,10 @@ public class MainActivity extends Activity {
         recDiagMsg = "";
         fallbackMediaRecorder = null;
         fallbackAudioFile = null;
+        liveAsrBusy = false;
+        lastLiveAsrMs = System.currentTimeMillis();
+        lastLiveAsrBytes = 0;
+        liveAsrPreviewText = "";
         isRecording.set(true);
         recStartMs = System.currentTimeMillis();
         refreshBottomVoiceBar();
@@ -2899,6 +3245,12 @@ public class MainActivity extends Activity {
                                 if (curSize >= maxBytes) break;
                                 int n = activeAr.read(chunk, 0, chunk.length);
                                 if (n > 0) {
+                                    int pk = 0;
+                                    for (int bi = 0; bi + 1 < n; bi += 4) {
+                                        int v = Math.abs((short) (((chunk[bi + 1]) << 8) | (chunk[bi] & 0xFF)));
+                                        if (v > pk) pk = v;
+                                    }
+                                    liveMicLevel = (pk >= 4000) ? 3 : (pk >= 1200 ? 2 : (pk >= 300 ? 1 : 0));
                                     synchronized (recLock) {
                                         if (pcmBuf != null) pcmBuf.write(chunk, 0, n);
                                     }
@@ -2987,6 +3339,7 @@ public class MainActivity extends Activity {
         if (!isRecording.get()) return;
         isRecording.set(false);
         recUsedPreRoll = false;
+        liveAsrPreviewText = "";
         mainHandler.removeCallbacks(recTicker);
         refreshBottomVoiceBar();
         final Thread t = recThread;
@@ -3010,6 +3363,7 @@ public class MainActivity extends Activity {
         final long elapsedMs = System.currentTimeMillis() - recStartMs;
         isRecording.set(false);
         recUsedPreRoll = false;
+        liveAsrPreviewText = "";
         mainHandler.removeCallbacks(recTicker);
         isTranscribing = true;
         refreshBottomVoiceBar();
@@ -3048,6 +3402,19 @@ public class MainActivity extends Activity {
                     }
                     if (pcm.length >= 1200) {
                         byte[] gained = applyMicGain(pcm, getMicSensitivityLevel());
+                        if (lastClipPeak < 140 && elapsedMs >= 800) {
+                            // AudioRecord 在老机上采集到死静音，自动切换为原生 MediaRecorder 兼容模式
+                            prefs.edit().putInt("rec_engine_mode", 1).commit();
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    isTranscribing = false;
+                                    refreshBottomVoiceBar();
+                                    Toast.makeText(MainActivity.this, "检测到旧机PCM静音，已自动切至原生录音引擎，请再说一次", Toast.LENGTH_LONG).show();
+                                }
+                            });
+                            return;
+                        }
                         audioPayload = pcmToWav(gained, recSampleRate);
                     }
                 }
@@ -3078,20 +3445,34 @@ public class MainActivity extends Activity {
                             : "https://api.siliconflow.cn/v1/audio/transcriptions");
 
                 try {
-                    final String text = uploadAudio(endpoint, voiceKey, audioPayload, fileName, mimeType);
+                    String asrText;
+                    try {
+                        asrText = uploadAudio(endpoint, voiceKey, audioPayload, fileName, mimeType);
+                    } catch (Throwable firstErr) {
+                        asrText = uploadAudio(endpoint, voiceKey, audioPayload, fileName, mimeType);
+                    }
+                    final String text = asrText;
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
                             isTranscribing = false;
+                            if (text.length() > 0 && isWhisperHallucination(text)) {
+                                refreshBottomVoiceBar();
+                                Toast.makeText(MainActivity.this, "未听清（拦截了静音误识别「" + text + "」），请靠近麦克风重说", Toast.LENGTH_LONG).show();
+                                return;
+                            }
                             if (text.length() > 0) {
+                                String prev = pendingDraftText != null ? pendingDraftText.trim() : "";
+                                String merged = prev.length() > 0 ? (prev + " " + text) : text;
                                 if (autoSend) {
+                                    pendingDraftText = "";
+                                    draftCollapsed = false;
                                     refreshBottomVoiceBar();
-                                    sendPrompt(text);
+                                    sendPrompt(merged);
                                 } else {
-                                    String prev = pendingDraftText != null ? pendingDraftText.trim() : "";
-                                    pendingDraftText = prev.length() > 0 ? (prev + " " + text) : text;
+                                    pendingDraftText = merged;
                                     refreshBottomVoiceBar();
-                                    Toast.makeText(MainActivity.this, "已保留草稿，可点发送或删除", Toast.LENGTH_SHORT).show();
+                                    Toast.makeText(MainActivity.this, "已追加到草稿，可继续讲话或点直接发送", Toast.LENGTH_SHORT).show();
                                 }
                             } else {
                                 refreshBottomVoiceBar();
@@ -3117,8 +3498,8 @@ public class MainActivity extends Activity {
         String boundary = "----RetroAi" + System.currentTimeMillis();
         HttpURLConnection conn = openConn(endpoint);
         conn.setRequestMethod("POST");
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(30000);
+        conn.setConnectTimeout(20000);
+        conn.setReadTimeout(45000);
         conn.setDoOutput(true);
         conn.setRequestProperty("Authorization", "Bearer " + voiceKey);
         conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
@@ -3134,9 +3515,6 @@ public class MainActivity extends Activity {
             dos.writeBytes("Content-Disposition: form-data; name=\"language\"\r\n\r\nzh");
             dos.writeBytes("\r\n--" + boundary + "\r\n");
             dos.writeBytes("Content-Disposition: form-data; name=\"temperature\"\r\n\r\n0");
-            dos.writeBytes("\r\n--" + boundary + "\r\n");
-            dos.writeBytes("Content-Disposition: form-data; name=\"prompt\"\r\n\r\n");
-            dos.write("简体中文日常口语对话，包含普通话和地方方言口音。".getBytes("UTF-8"));
         }
         dos.writeBytes("\r\n--" + boundary + "\r\n");
         dos.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"" + fileName + "\"\r\n");
@@ -3905,6 +4283,7 @@ public class MainActivity extends Activity {
         // 外观参数统一通过「回主界面实时调参栏」所见即所得调整并实时保存
         final int[] selRecDur = new int[] { getRecDurationSec() };
         final int[] selRecEngine = new int[] { getRecEngineMode() };
+        final int[] selSttMode = new int[] { getSttMode() };
         final int[] selMicSens = new int[] { getMicSensitivityLevel() };
 
         // 0. 软件自动更新
@@ -4200,6 +4579,34 @@ public class MainActivity extends Activity {
         }
         box.addView(recEngRow);
 
+        TextView tvSttModeLbl = new TextView(this);
+        tvSttModeLbl.setText("语音转字模式（停后再转最稳 / 1秒边说边显）");
+        tvSttModeLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvSttModeLbl.setPadding(0, dp(6), 0, dp(2));
+        box.addView(tvSttModeLbl);
+
+        final Button[] sttModeBtns = new Button[STT_MODE_LABELS.length];
+        LinearLayout sttModeRow = new LinearLayout(this);
+        sttModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < STT_MODE_LABELS.length; i++) {
+            final int idx = i;
+            Button b = makeSmallBtn(STT_MODE_LABELS[i], selSttMode[0] == i ? "#0D9488" : "#334155");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    selSttMode[0] = idx;
+                    for (int k = 0; k < sttModeBtns.length; k++) {
+                        sttModeBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#0D9488" : "#334155"));
+                    }
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(4);
+            sttModeRow.addView(b, lp);
+            sttModeBtns[i] = b;
+        }
+        box.addView(sttModeRow);
+
         // 5. 字体大小与字体加粗
         addSectionHeader(box, "字体大小与加粗显示");
         TextView tvLiveHint = new TextView(this);
@@ -4418,6 +4825,7 @@ public class MainActivity extends Activity {
                         .putInt("max_tokens", maxTokVal)
                         .putInt("rec_duration_sec", selRecDur[0])
                         .putInt("rec_engine_mode", selRecEngine[0])
+                        .putInt("stt_mode", selSttMode[0])
                         .putInt("mic_sensitivity_level", selMicSens[0])
                         .putBoolean("allow_hide_user_msgs", cbHideUserBtn.isChecked())
                         .putInt("voice_panel_height_pct", selPanelPct[0])

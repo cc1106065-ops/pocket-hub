@@ -1493,10 +1493,10 @@ namespace PocketLink
             {
                 try
                 {
-                    string cmd = "/c netsh advfirewall firewall show rule name="PocketLink_ICMP_In" >nul 2>&1 || ("
-                        + "netsh advfirewall firewall add rule name="PocketLink_ICMP_In" dir=in action=allow protocol=icmpv4:8,any & "
-                        + "netsh advfirewall firewall add rule name="PocketLink_Game_TCP" dir=in action=allow protocol=TCP localport=1024-65535 & "
-                        + "netsh advfirewall firewall add rule name="PocketLink_Game_UDP" dir=in action=allow protocol=UDP localport=1024-65535)";
+                    string cmd = "/c netsh advfirewall firewall show rule name=\"PocketLink_ICMP_In\" >nul 2>&1 || ("
+                        + "netsh advfirewall firewall add rule name=\"PocketLink_ICMP_In\" dir=in action=allow protocol=icmpv4:8,any & "
+                        + "netsh advfirewall firewall add rule name=\"PocketLink_Game_TCP\" dir=in action=allow protocol=TCP localport=1024-65535 & "
+                        + "netsh advfirewall firewall add rule name=\"PocketLink_Game_UDP\" dir=in action=allow protocol=UDP localport=1024-65535)";
                     ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", cmd);
                     psi.CreateNoWindow = true;
                     psi.UseShellExecute = false;
