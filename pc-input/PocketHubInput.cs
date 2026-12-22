@@ -2028,8 +2028,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 101;
-        private const string CURRENT_VERSION_NAME = "4.0.1";
+        private const int CURRENT_VERSION_CODE = 102;
+        private const string CURRENT_VERSION_NAME = "4.0.2";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -3716,10 +3716,23 @@ namespace PocketHubInput
                 if (bcastSw.ElapsedMilliseconds >= nextBcastMs)
                 {
                     nextBcastMs = bcastSw.ElapsedMilliseconds + 2200;
+                    string pcLanIp = "";
+                    foreach (string lip in GetLocalLanIps())
+                    {
+                        if (lip.StartsWith("192.168.")) { pcLanIp = lip; break; }
+                        if (string.IsNullOrEmpty(pcLanIp)) pcLanIp = lip;
+                    }
+                    byte[] pcHere = (!string.IsNullOrEmpty(pcLanIp) && pcLanIp != "127.0.0.1")
+                        ? Encoding.UTF8.GetBytes("POCKETHUB_PC_HERE|" + pcLanIp + "|8098")
+                        : null;
                     List<IPAddress> bcasts = GetLanBroadcastAddresses();
                     for (int i = 0; i < bcasts.Count; i++)
                     {
                         try { udp.Send(probe, probe.Length, new IPEndPoint(bcasts[i], UDP_DISCOVERY_PORT)); } catch { }
+                        if (pcHere != null)
+                        {
+                            try { udp.Send(pcHere, pcHere.Length, new IPEndPoint(bcasts[i], UDP_DISCOVERY_PORT)); } catch { }
+                        }
                     }
                 }
                 try
@@ -3834,7 +3847,7 @@ namespace PocketHubInput
                 int connCount = 0;
                 lock (sessionsLock) { connCount = phoneSessions.Count; }
                 // 已连线时采用低频温和发现（22秒一次、每次仅16并发），绝不冲击路由器造成延迟飙升；未连线时 5 秒快速发现
-                Thread.Sleep(connCount > 0 ? 22000 : 5000);
+                Thread.Sleep(connCount >= 2 ? 22000 : (connCount == 1 ? 8000 : 4000));
                 if (!appRunning) break;
                 if (connCount >= 6) continue;
                 HashSet<string> localIps = GetLocalLanIps();

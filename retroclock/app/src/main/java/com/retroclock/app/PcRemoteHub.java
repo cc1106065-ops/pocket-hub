@@ -106,6 +106,8 @@ public final class PcRemoteHub {
     };
 
     private WifiManager.MulticastLock multicastLock;
+    private WifiManager.WifiLock wifiLock;
+    private volatile long lastSubnetScanMs = 0L;
     private ServerSocket ctrlServer;
     private ServerSocket streamServer;
     private DatagramSocket udpSocket;
@@ -264,6 +266,9 @@ public final class PcRemoteHub {
                     multicastLock = wm.createMulticastLock("RetroRemoteUdp");
                     multicastLock.setReferenceCounted(false);
                     multicastLock.acquire();
+                    wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL, "RetroRemoteWifi");
+                    wifiLock.setReferenceCounted(false);
+                    wifiLock.acquire();
                 }
             }
         } catch (Throwable ignored) {}
@@ -335,6 +340,7 @@ public final class PcRemoteHub {
         try { if (activeMicClient != null) activeMicClient.close(); } catch (Throwable ignored) {}
         try { if (micServer != null) micServer.close(); } catch (Throwable ignored) {}
         try { if (multicastLock != null && multicastLock.isHeld()) multicastLock.release(); } catch (Throwable ignored) {}
+        try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Throwable ignored) {}
         try { if (ctrlServer != null) ctrlServer.close(); } catch (Throwable ignored) {}
         try { if (streamServer != null) streamServer.close(); } catch (Throwable ignored) {}
         try { if (udpSocket != null) udpSocket.close(); } catch (Throwable ignored) {}
@@ -634,6 +640,26 @@ public final class PcRemoteHub {
                             DatagramPacket out = new DatagramPacket(resp, resp.length, pkt.getAddress(), pkt.getPort());
                             ds.send(out);
                         }
+                        if (clients.isEmpty() && pkt.getAddress() != null) {
+                            final String senderIp = pkt.getAddress().getHostAddress();
+                            triggerFastReverseConnect(senderIp, 8098);
+                        }
+                    } else if (msg.startsWith("POCKETHUB_PC_HERE|")) {
+                        String[] parts = msg.split("\\|");
+                        String pcIp = parts.length >= 2 ? parts[1].trim() : "";
+                        if ((pcIp.length() == 0 || "127.0.0.1".equals(pcIp)) && pkt.getAddress() != null) {
+                            pcIp = pkt.getAddress().getHostAddress();
+                        }
+                        int rport = 8098;
+                        if (parts.length >= 3) {
+                            try { rport = Integer.parseInt(parts[2].trim()); } catch (Throwable ignored) {}
+                        }
+                        if (pcIp.length() > 0 && !"127.0.0.1".equals(pcIp)) {
+                            saveLastPcIp(pcIp, rport);
+                            if (clients.isEmpty()) {
+                                triggerFastReverseConnect(pcIp, rport);
+                            }
+                        }
                     }
                 } catch (Throwable ignored) {
                 }
@@ -656,6 +682,64 @@ public final class PcRemoteHub {
                 broadcastLine("{\"type\":\"rtt_ping\",\"ts\":" + now + "}");
             }
         }
+    }
+
+    private void saveLastPcIp(String pcIp, int rport) {
+        if (appContext == null || pcIp == null || pcIp.length() == 0 || "127.0.0.1".equals(pcIp)) return;
+        try {
+            appContext.getSharedPreferences("retro_hub_prefs", Context.MODE_PRIVATE)
+                    .edit().putString("last_pc_ip", pcIp).putInt("last_pc_rport", rport > 0 ? rport : 8098).commit();
+        } catch (Throwable ignored) {}
+    }
+
+    private void triggerFastReverseConnect(final String pcIp, final int rport) {
+        if (pcIp == null || pcIp.length() == 0 || "127.0.0.1".equals(pcIp)) return;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                if (clients.isEmpty()) {
+                    if (tryReverseConnectTo(pcIp, rport > 0 ? rport : 8098, 1200)) {
+                        saveLastPcIp(pcIp, rport > 0 ? rport : 8098);
+                    }
+                }
+            }
+        }, "RetroRemote-FastRev");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private boolean scanSubnetForPc(final int rport) {
+        final String myIp = getLocalIpAddress();
+        if (myIp == null || "127.0.0.1".equals(myIp)) return false;
+        int dot = myIp.lastIndexOf('.');
+        if (dot <= 0) return false;
+        final String prefix = myIp.substring(0, dot + 1);
+        final AtomicBoolean found = new AtomicBoolean(false);
+        final int workers = 8;
+        Thread[] threads = new Thread[workers];
+        for (int w = 0; w < workers; w++) {
+            final int startHost = 1 + w;
+            threads[w] = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    for (int h = startHost; h <= 254 && running.get() && clients.isEmpty() && !found.get(); h += workers) {
+                        String cand = prefix + h;
+                        if (cand.equals(myIp)) continue;
+                        if (tryReverseConnectTo(cand, rport, 280)) {
+                            found.set(true);
+                            saveLastPcIp(cand, rport);
+                            return;
+                        }
+                    }
+                }
+            }, "RetroRemote-Scan" + w);
+            threads[w].setDaemon(true);
+            threads[w].start();
+        }
+        for (int w = 0; w < workers; w++) {
+            try { threads[w].join(12000L); } catch (Throwable ignored) {}
+        }
+        return found.get();
     }
 
     private boolean tryReverseConnectTo(String host, int port, int timeoutMs) {
@@ -686,8 +770,14 @@ public final class PcRemoteHub {
                 android.content.SharedPreferences sp = appContext.getSharedPreferences("retro_hub_prefs", Context.MODE_PRIVATE);
                 String pcIp = sp.getString("last_pc_ip", "");
                 int rport = sp.getInt("last_pc_rport", 8098);
-                // 1. 优先尝试同路由局域网低延迟直连
-                if (tryReverseConnectTo(pcIp, rport, 1500)) continue;
+                // 1. 优先尝试上次记住的电脑 IP 直连
+                if (tryReverseConnectTo(pcIp, rport, 1200)) continue;
+                // 1.5 若电脑换了新 IP（如 5.22 -> 5.14），自动快扫当前局域网 8098 端口找回电脑
+                long now = System.currentTimeMillis();
+                if (now - lastSubnetScanMs >= 12000L) {
+                    lastSubnetScanMs = now;
+                    if (scanSubnetForPc(rport)) continue;
+                }
                 // 2. 不在同路由网段时，自动回退流量/公网地址线路
                 String wanAddr = sp.getString("wan_pc_addr", "");
                 if (wanAddr != null && wanAddr.trim().length() > 0) {
