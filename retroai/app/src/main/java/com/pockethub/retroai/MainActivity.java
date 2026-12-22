@@ -10,6 +10,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
@@ -102,9 +103,9 @@ public class MainActivity extends Activity {
     };
 
     private static final String[][] FONT_WEIGHT_OPTIONS = new String[][] {
-            {"0", "常规"},
+            {"0", "不加粗"},
             {"1", "偏粗"},
-            {"2", "超粗"}
+            {"2", "全加粗"}
     };
 
     private static final String[][] ASSISTANT_PRESETS = new String[][] {
@@ -120,14 +121,24 @@ public class MainActivity extends Activity {
     private Handler mainHandler;
     private SSLSocketFactory compatSsl;
 
+    private View statusDotView;
     private TextView tvTitle;
     private ScrollView scrollChat;
     private LinearLayout chatContainer;
-    private EditText etInput;
+    private Button btnVoiceCancel;
     private Button btnVoice;
-    private Button btnSend;
 
     private final List<String[]> history = new ArrayList<String[]>();
+    private String currentSessionId = "";
+    private volatile boolean connOnline = false;
+    private final Runnable connProbeTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (!serverRunning) return;
+            probeConnectionStatus();
+            mainHandler.postDelayed(this, 15000L);
+        }
+    };
     private boolean isBusy = false;
     private volatile boolean serverRunning = true;
     private ServerSocket configServer;
@@ -189,10 +200,10 @@ public class MainActivity extends Activity {
                     return;
                 }
                 int remainSec = (int) ((remainMs + 999L) / 1000L);
-                btnVoice.setText("剩" + remainSec + "s");
+                btnVoice.setText("发送 (剩" + remainSec + "s)");
             } else {
                 long sec = elapsedMs / 1000L;
-                btnVoice.setText("停" + sec + "s");
+                btnVoice.setText("发送 (" + sec + "s)");
             }
             mainHandler.postDelayed(this, 250L);
         }
@@ -206,8 +217,12 @@ public class MainActivity extends Activity {
         initCompatSsl();
         autoLoadLocalKeyIfEmpty();
         buildUi();
-        addSystemTip("极简AI v4.0.6 已就绪（监听 8766 端口）\n已开启真流式传输(stream:true)、长按「语音」可选1~10秒定时录音、已自带自动更新功能。");
+        if (!restoreLatestSession()) {
+            currentSessionId = "s_" + System.currentTimeMillis();
+            addSystemTip("极简AI v4.0.7 已就绪（白色主题 · 左上角绿灯表示已连通 · 点「对话」可切换历史记录）");
+        }
         startLanConfigServer();
+        mainHandler.postDelayed(connProbeTicker, 400L);
         mainHandler.postDelayed(new Runnable() {
             @Override
             public void run() {
@@ -261,81 +276,187 @@ public class MainActivity extends Activity {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
     }
 
+    private GradientDrawable makeRoundedBg(String fillHex, String strokeHex, int radiusDp) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(Color.parseColor(fillHex));
+        gd.setCornerRadius(dp(radiusDp));
+        if (strokeHex != null && strokeHex.length() > 0) {
+            gd.setStroke(1, Color.parseColor(strokeHex));
+        }
+        return gd;
+    }
+
+    private void updateStatusLight(final boolean online, final boolean checking) {
+        connOnline = online;
+        if (mainHandler == null) return;
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (statusDotView == null) return;
+                GradientDrawable dot = new GradientDrawable();
+                dot.setShape(GradientDrawable.OVAL);
+                if (checking) {
+                    dot.setColor(Color.parseColor("#F59E0B"));
+                } else if (online) {
+                    dot.setColor(Color.parseColor("#16A34A"));
+                } else {
+                    dot.setColor(Color.parseColor("#DC2626"));
+                }
+                dot.setStroke(1, Color.parseColor("#FFFFFF"));
+                statusDotView.setBackgroundDrawable(dot);
+            }
+        });
+    }
+
+    private void probeConnectionStatus() {
+        final String relay = prefs.getString("relay_url", "").trim();
+        final String base = prefs.getString("base_url", DEFAULT_BASE_URL).trim();
+        final String target = relay.length() > 0 ? relay : base;
+        if (target.length() == 0) {
+            updateStatusLight(false, false);
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                boolean ok = false;
+                HttpURLConnection conn = null;
+                try {
+                    String probeUrl = target.endsWith("/") ? target : (target + "/");
+                    URL u = new URL(probeUrl);
+                    conn = (HttpURLConnection) u.openConnection();
+                    if (conn instanceof HttpsURLConnection && compatSsl != null) {
+                        ((HttpsURLConnection) conn).setSSLSocketFactory(compatSsl);
+                    }
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(2500);
+                    conn.setReadTimeout(2500);
+                    int code = conn.getResponseCode();
+                    ok = (code > 0 && code < 500);
+                } catch (Throwable ignored) {
+                    ok = false;
+                } finally {
+                    if (conn != null) {
+                        try { conn.disconnect(); } catch (Throwable ignored) {}
+                    }
+                }
+                updateStatusLight(ok, false);
+            }
+        }).start();
+    }
+
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor("#111318"));
+        root.setBackgroundColor(Color.parseColor("#F8FAFC"));
 
-        // 顶部栏（保持原有界面不变）
+        // 顶部白底极简栏：左上角红绿灯 + 模型名，右上角仅留「对话」「设置」两个按钮
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
-        topBar.setBackgroundColor(Color.parseColor("#1B1F2A"));
-        topBar.setPadding(dp(8), dp(6), dp(8), dp(6));
+        topBar.setBackgroundColor(Color.WHITE);
+        topBar.setPadding(dp(10), dp(7), dp(10), dp(7));
         topBar.setGravity(Gravity.CENTER_VERTICAL);
 
+        statusDotView = new View(this);
+        LinearLayout.LayoutParams lpDot = new LinearLayout.LayoutParams(dp(11), dp(11));
+        lpDot.rightMargin = dp(6);
+        topBar.addView(statusDotView, lpDot);
+        updateStatusLight(false, true);
+        statusDotView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                updateStatusLight(false, true);
+                probeConnectionStatus();
+                Toast.makeText(MainActivity.this, "正在检测连接状态...", Toast.LENGTH_SHORT).show();
+            }
+        });
+
         tvTitle = new TextView(this);
-        tvTitle.setTextColor(Color.WHITE);
-        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tvTitle.setTextColor(Color.parseColor("#0F172A"));
+        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        tvTitle.setSingleLine(true);
+        tvTitle.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Toast.makeText(MainActivity.this, connOnline ? "连接正常（绿灯）" : "未连上中转/服务器（红灯），请点「设置」核对地址", Toast.LENGTH_SHORT).show();
+                probeConnectionStatus();
+            }
+        });
         LinearLayout.LayoutParams lpTitle = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         topBar.addView(tvTitle, lpTitle);
 
-        Button btnClip = makeTopBtn("剪贴板", "#0F766E");
-        btnClip.setOnClickListener(new View.OnClickListener() {
+        Button btnConv = makeTopBtnLight("对话", "#F1F5F9", "#CBD5E1", "#0F172A");
+        btnConv.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                showClipboardDialog();
+                showConversationsDialog();
             }
         });
-        topBar.addView(btnClip);
+        LinearLayout.LayoutParams lpConv = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        lpConv.leftMargin = dp(6);
+        topBar.addView(btnConv, lpConv);
 
-        Button btnNew = makeTopBtn("新对话", "#263247");
-        btnNew.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                history.clear();
-                chatContainer.removeAllViews();
-                addSystemTip("已开启新对话");
-            }
-        });
-        LinearLayout.LayoutParams lpNew = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpNew.leftMargin = dp(4);
-        topBar.addView(btnNew, lpNew);
-
-        Button btnSet = makeTopBtn("设置", "#1A73E8");
+        Button btnSet = makeTopBtnLight("设置", "#2563EB", "#1D4ED8", "#FFFFFF");
         btnSet.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 showSettingsDialog();
             }
         });
-        LinearLayout.LayoutParams lpSet = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams lpSet = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
         lpSet.leftMargin = dp(6);
         topBar.addView(btnSet, lpSet);
 
         root.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 中部聊天区
+        View topDivider = new View(this);
+        topDivider.setBackgroundColor(Color.parseColor("#E2E8F0"));
+        root.addView(topDivider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+
+        // 中部白色聊天区
         scrollChat = new ScrollView(this);
+        scrollChat.setBackgroundColor(Color.parseColor("#F8FAFC"));
         chatContainer = new LinearLayout(this);
         chatContainer.setOrientation(LinearLayout.VERTICAL);
-        chatContainer.setPadding(dp(8), dp(8), dp(8), dp(8));
+        chatContainer.setPadding(dp(8), dp(8), dp(8), dp(10));
         scrollChat.addView(chatContainer, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scrollChat, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // 底部输入栏（保持原有界面不变）
+        View botDivider = new View(this);
+        botDivider.setBackgroundColor(Color.parseColor("#E2E8F0"));
+        root.addView(botDivider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+
+        // 底部纯语音大横框：待机时整条语音大按钮，录音中自动切为「停止」+「发送」双按钮
         LinearLayout bottomBar = new LinearLayout(this);
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
-        bottomBar.setBackgroundColor(Color.parseColor("#1B1F2A"));
-        bottomBar.setPadding(dp(6), dp(5), dp(6), dp(5));
+        bottomBar.setBackgroundColor(Color.WHITE);
+        bottomBar.setPadding(dp(10), dp(8), dp(10), dp(8));
         bottomBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        btnVoiceCancel = new Button(this);
+        btnVoiceCancel.setText("停止");
+        btnVoiceCancel.setTextColor(Color.WHITE);
+        btnVoiceCancel.setBackgroundDrawable(makeRoundedBg("#64748B", "#475569", 8));
+        btnVoiceCancel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        btnVoiceCancel.setTypeface(Typeface.DEFAULT_BOLD);
+        btnVoiceCancel.setVisibility(View.GONE);
+        btnVoiceCancel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                cancelVoiceRecord();
+            }
+        });
+        LinearLayout.LayoutParams lpCancel = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        lpCancel.rightMargin = dp(8);
+        bottomBar.addView(btnVoiceCancel, lpCancel);
 
         btnVoice = new Button(this);
         btnVoice.setText(getVoiceBtnIdleLabel());
         btnVoice.setTextColor(Color.WHITE);
-        btnVoice.setBackgroundColor(Color.parseColor("#0D9488"));
-        btnVoice.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        btnVoice.setPadding(dp(8), dp(6), dp(8), dp(6));
+        btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 8));
+        btnVoice.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        btnVoice.setTypeface(Typeface.DEFAULT_BOLD);
         btnVoice.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -349,49 +470,28 @@ public class MainActivity extends Activity {
                 return true;
             }
         });
-        bottomBar.addView(btnVoice, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
-
-        etInput = new EditText(this);
-        etInput.setHint("问问 " + getModel() + "...");
-        etInput.setHintTextColor(Color.parseColor("#8A94A6"));
-        etInput.setTextColor(Color.WHITE);
-        etInput.setBackgroundColor(Color.parseColor("#252B38"));
-        etInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        etInput.setPadding(dp(8), dp(6), dp(8), dp(6));
-        etInput.setMaxLines(3);
-        LinearLayout.LayoutParams lpIn = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lpIn.leftMargin = dp(5);
-        lpIn.rightMargin = dp(5);
-        bottomBar.addView(etInput, lpIn);
-
-        btnSend = new Button(this);
-        btnSend.setText("发送");
-        btnSend.setTextColor(Color.WHITE);
-        btnSend.setBackgroundColor(Color.parseColor("#1A73E8"));
-        btnSend.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        btnSend.setPadding(dp(10), dp(6), dp(10), dp(6));
-        btnSend.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                String txt = etInput.getText().toString().trim();
-                if (txt.length() > 0) {
-                    etInput.setText("");
-                    sendPrompt(txt);
-                }
-            }
-        });
-        bottomBar.addView(btnSend, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
+        bottomBar.addView(btnVoice, new LinearLayout.LayoutParams(0, dp(46), 1f));
 
         root.addView(bottomBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         setContentView(root);
         refreshTitle();
     }
 
+    private Button makeTopBtnLight(String text, String fillHex, String strokeHex, String textHex) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextColor(Color.parseColor(textHex));
+        b.setBackgroundDrawable(makeRoundedBg(fillHex, strokeHex, 6));
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        b.setPadding(dp(10), dp(2), dp(10), dp(2));
+        return b;
+    }
+
     private Button makeTopBtn(String text, String hexBg) {
         Button b = new Button(this);
         b.setText(text);
         b.setTextColor(Color.WHITE);
-        b.setBackgroundColor(Color.parseColor(hexBg));
+        b.setBackgroundDrawable(makeRoundedBg(hexBg, null, 6));
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         b.setPadding(dp(8), dp(4), dp(8), dp(4));
         return b;
@@ -440,7 +540,7 @@ public class MainActivity extends Activity {
 
     private String getVoiceBtnIdleLabel() {
         int sec = getRecDurationSec();
-        return sec > 0 ? ("语音" + sec + "s") : "语音";
+        return sec > 0 ? ("点击说话 (" + sec + "秒)") : "点击说话 (手动)";
     }
 
     private void showRecDurationPickerDialog() {
@@ -521,7 +621,7 @@ public class MainActivity extends Activity {
             int spanEnd = ssb.length();
             if (spanEnd > spanStart) {
                 ssb.setSpan(new StyleSpan(Typeface.BOLD), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                ssb.setSpan(new ForegroundColorSpan(Color.WHITE), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ssb.setSpan(new ForegroundColorSpan(Color.parseColor("#000000")), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
             idx = end + 2;
         }
@@ -529,10 +629,161 @@ public class MainActivity extends Activity {
     }
 
     private void refreshTitle() {
-        String relay = prefs.getString("relay_url", "").trim();
-        String mode = relay.length() > 0 ? "中转" : "直连";
-        tvTitle.setText(getModel() + " (" + mode + ")");
-        if (etInput != null) etInput.setHint("问问 " + getModel() + "...");
+        tvTitle.setText(getModel());
+    }
+
+    private File getSessionsFile() {
+        return new File(getFilesDir(), "chat_sessions.json");
+    }
+
+    private JSONArray loadAllSessions() {
+        try {
+            File f = getSessionsFile();
+            if (!f.exists()) return new JSONArray();
+            FileInputStream fis = new FileInputStream(f);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[2048];
+            int n;
+            while ((n = fis.read(buf)) > 0) bos.write(buf, 0, n);
+            fis.close();
+            String s = new String(bos.toByteArray(), "UTF-8").trim();
+            if (s.startsWith("[")) return new JSONArray(s);
+        } catch (Throwable ignored) {}
+        return new JSONArray();
+    }
+
+    private void writeAllSessions(JSONArray arr) {
+        try {
+            FileOutputStream fos = new FileOutputStream(getSessionsFile());
+            fos.write(arr.toString().getBytes("UTF-8"));
+            fos.flush();
+            fos.close();
+        } catch (Throwable ignored) {}
+    }
+
+    private void saveCurrentSession() {
+        if (history.size() == 0) return;
+        if (currentSessionId == null || currentSessionId.length() == 0) {
+            currentSessionId = "s_" + System.currentTimeMillis();
+        }
+        try {
+            String title = "新对话";
+            for (int i = 0; i < history.size(); i++) {
+                String[] p = history.get(i);
+                if ("user".equals(p[0]) && p[1] != null && p[1].trim().length() > 0) {
+                    String t = p[1].trim().replace("\n", " ");
+                    title = t.length() > 14 ? (t.substring(0, 14) + "…") : t;
+                    break;
+                }
+            }
+            JSONArray msgs = new JSONArray();
+            for (int i = 0; i < history.size(); i++) {
+                String[] p = history.get(i);
+                JSONArray m = new JSONArray();
+                m.put(p[0]);
+                m.put(p[1]);
+                msgs.put(m);
+            }
+            JSONObject curObj = new JSONObject();
+            curObj.put("id", currentSessionId);
+            curObj.put("title", title);
+            curObj.put("time", System.currentTimeMillis());
+            curObj.put("msgs", msgs);
+
+            JSONArray oldArr = loadAllSessions();
+            JSONArray newArr = new JSONArray();
+            newArr.put(curObj);
+            for (int i = 0; i < oldArr.length() && newArr.length() < 30; i++) {
+                JSONObject o = oldArr.optJSONObject(i);
+                if (o == null) continue;
+                if (currentSessionId.equals(o.optString("id", ""))) continue;
+                newArr.put(o);
+            }
+            writeAllSessions(newArr);
+        } catch (Throwable ignored) {}
+    }
+
+    private boolean restoreLatestSession() {
+        try {
+            JSONArray arr = loadAllSessions();
+            if (arr.length() == 0) return false;
+            JSONObject first = arr.optJSONObject(0);
+            if (first == null) return false;
+            loadSessionObject(first);
+            return history.size() > 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void loadSessionObject(JSONObject obj) {
+        history.clear();
+        chatContainer.removeAllViews();
+        currentSessionId = obj.optString("id", "s_" + System.currentTimeMillis());
+        JSONArray msgs = obj.optJSONArray("msgs");
+        if (msgs != null) {
+            for (int i = 0; i < msgs.length(); i++) {
+                JSONArray m = msgs.optJSONArray(i);
+                if (m != null && m.length() >= 2) {
+                    String role = m.optString(0, "user");
+                    String text = m.optString(1, "");
+                    history.add(new String[]{role, text});
+                    addBubble(text, "user".equals(role));
+                }
+            }
+        }
+    }
+
+    private void startNewConversation() {
+        saveCurrentSession();
+        history.clear();
+        chatContainer.removeAllViews();
+        currentSessionId = "s_" + System.currentTimeMillis();
+        addSystemTip("已开启新对话");
+    }
+
+    private void showConversationsDialog() {
+        saveCurrentSession();
+        final JSONArray sessions = loadAllSessions();
+        final int count = sessions.length();
+        final String[] labels = new String[count + 1];
+        labels[0] = "＋ 新建对话";
+        for (int i = 0; i < count; i++) {
+            JSONObject o = sessions.optJSONObject(i);
+            String title = o != null ? o.optString("title", "未命名对话") : "未命名对话";
+            JSONArray ms = o != null ? o.optJSONArray("msgs") : null;
+            int n = ms != null ? ms.length() : 0;
+            String mark = (o != null && currentSessionId.equals(o.optString("id", ""))) ? "● " : "";
+            labels[i + 1] = mark + title + " (" + n + "条)";
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("对话记录")
+            .setItems(labels, new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    if (which == 0) {
+                        startNewConversation();
+                    } else {
+                        JSONObject chosen = sessions.optJSONObject(which - 1);
+                        if (chosen != null) {
+                            loadSessionObject(chosen);
+                            Toast.makeText(MainActivity.this, "已切换对话", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                }
+            })
+            .setNeutralButton("清空历史", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    writeAllSessions(new JSONArray());
+                    history.clear();
+                    chatContainer.removeAllViews();
+                    currentSessionId = "s_" + System.currentTimeMillis();
+                    addSystemTip("历史对话已清空");
+                }
+            })
+            .setNegativeButton("取消", null)
+            .show();
     }
 
     private void scrollToBottom() {
@@ -547,7 +798,7 @@ public class MainActivity extends Activity {
     private void addSystemTip(String msg) {
         TextView tv = new TextView(this);
         tv.setText(msg);
-        tv.setTextColor(Color.parseColor("#94A3B8"));
+        tv.setTextColor(Color.parseColor("#64748B"));
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         tv.setPadding(dp(6), dp(4), dp(6), dp(6));
         chatContainer.addView(tv);
@@ -559,8 +810,10 @@ public class MainActivity extends Activity {
         tv.setTag("bubble");
         tv.setText(isUser ? text : formatRichText(text));
         applyBubbleFontStyle(tv);
-        tv.setTextColor(isUser ? Color.WHITE : Color.parseColor("#F1F5F9"));
-        tv.setBackgroundColor(isUser ? Color.parseColor("#1E3A5F") : Color.parseColor("#1D222D"));
+        tv.setTextColor(isUser ? Color.WHITE : Color.parseColor("#334155"));
+        tv.setBackgroundDrawable(isUser
+                ? makeRoundedBg("#2563EB", "#1D4ED8", 10)
+                : makeRoundedBg("#FFFFFF", "#E2E8F0", 10));
         tv.setPadding(dp(10), dp(8), dp(10), dp(8));
         tv.setLineSpacing(dp(3), 1.0f);
 
@@ -617,9 +870,10 @@ public class MainActivity extends Activity {
         fallbackAudioFile = null;
         isRecording.set(true);
         recStartMs = System.currentTimeMillis();
-        btnVoice.setBackgroundColor(Color.parseColor("#E11D48"));
+        if (btnVoiceCancel != null) btnVoiceCancel.setVisibility(View.VISIBLE);
+        btnVoice.setBackgroundDrawable(makeRoundedBg("#2563EB", "#1D4ED8", 8));
         int initTarget = getRecDurationSec();
-        btnVoice.setText(initTarget > 0 ? ("剩" + initTarget + "s") : "停0s");
+        btnVoice.setText(initTarget > 0 ? ("发送 (剩" + initTarget + "s)") : "发送 (0s)");
         mainHandler.postDelayed(recTicker, 250L);
 
         final int engineMode = getRecEngineMode();
@@ -784,12 +1038,37 @@ public class MainActivity extends Activity {
         recThread.start();
     }
 
+    private void cancelVoiceRecord() {
+        if (!isRecording.get()) return;
+        isRecording.set(false);
+        mainHandler.removeCallbacks(recTicker);
+        if (btnVoiceCancel != null) btnVoiceCancel.setVisibility(View.GONE);
+        btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 8));
+        btnVoice.setText(getVoiceBtnIdleLabel());
+        final Thread t = recThread;
+        recThread = null;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try { if (t != null) t.join(1200L); } catch (Throwable ignored) {}
+                synchronized (recLock) { pcmBuf = null; }
+                try {
+                    if (fallbackAudioFile != null && fallbackAudioFile.exists()) {
+                        fallbackAudioFile.delete();
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }).start();
+        Toast.makeText(this, "已停止录音", Toast.LENGTH_SHORT).show();
+    }
+
     private void stopVoiceAndTranscribe() {
         final long elapsedMs = System.currentTimeMillis() - recStartMs;
         isRecording.set(false);
         mainHandler.removeCallbacks(recTicker);
-        btnVoice.setBackgroundColor(Color.parseColor("#0D9488"));
-        btnVoice.setText("识别中");
+        if (btnVoiceCancel != null) btnVoiceCancel.setVisibility(View.GONE);
+        btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 8));
+        btnVoice.setText("识别中...");
         isBusy = true;
 
         final Thread t = recThread;
@@ -927,9 +1206,10 @@ public class MainActivity extends Activity {
             return;
         }
         isBusy = true;
-        btnSend.setText("...");
+        if (btnVoice != null) btnVoice.setText("AI 回复中...");
         addBubble(userText, true);
         history.add(new String[]{"user", userText});
+        saveCurrentSession();
         int maxMsgs = Math.max(2, prefs.getInt("context_turns", 12) * 2 + 1);
         while (history.size() > maxMsgs) {
             history.remove(0);
@@ -956,8 +1236,10 @@ public class MainActivity extends Activity {
                                 activeThinkingView = null;
                             }
                             history.add(new String[]{"assistant", reply});
+                            saveCurrentSession();
+                            updateStatusLight(true, false);
                             isBusy = false;
-                            btnSend.setText("发送");
+                            if (btnVoice != null) btnVoice.setText(getVoiceBtnIdleLabel());
                             scrollToBottom();
                         }
                     });
@@ -972,7 +1254,7 @@ public class MainActivity extends Activity {
                                 activeThinkingView = null;
                             }
                             isBusy = false;
-                            btnSend.setText("发送");
+                            if (btnVoice != null) btnVoice.setText(getVoiceBtnIdleLabel());
                             scrollToBottom();
                         }
                     });
@@ -1556,7 +1838,15 @@ public class MainActivity extends Activity {
         final int[] selRecEngine = new int[] { getRecEngineMode() };
 
         // 0. 软件自动更新
-        addSectionHeader(box, "软件自动更新（当前 v4.0.6）");
+        addSectionHeader(box, "软件自动更新与工具（当前 v4.0.7）");
+        Button btnOpenClip = makeSmallBtn("打开网页剪贴板同步", "#475569");
+        btnOpenClip.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showClipboardDialog();
+            }
+        });
+        box.addView(btnOpenClip);
         Button btnCheckUpd = makeSmallBtn("检查并自动更新极简AI（通过中转免梯）", "#0F766E");
         btnCheckUpd.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -1815,9 +2105,9 @@ public class MainActivity extends Activity {
         // 5. 字体大小与字体加粗
         addSectionHeader(box, "字体大小与加粗显示");
         final TextView tvFontPreview = new TextView(this);
-        tvFontPreview.setText(formatRichText("预览：普通正文效果，**加粗重点效果**。"));
-        tvFontPreview.setTextColor(Color.WHITE);
-        tvFontPreview.setBackgroundColor(Color.parseColor("#1D222D"));
+        tvFontPreview.setText(formatRichText("预览：普通不加粗正文，**加粗重点文字**。"));
+        tvFontPreview.setTextColor(Color.parseColor("#334155"));
+        tvFontPreview.setBackgroundDrawable(makeRoundedBg("#FFFFFF", "#CBD5E1", 8));
         tvFontPreview.setPadding(dp(8), dp(6), dp(8), dp(6));
         box.addView(tvFontPreview);
 
@@ -1931,6 +2221,8 @@ public class MainActivity extends Activity {
                         .putInt("rec_engine_mode", selRecEngine[0])
                         .commit();
                     refreshTitle();
+                    updateStatusLight(false, true);
+                    probeConnectionStatus();
                     if (!isRecording.get() && !isBusy && btnVoice != null) {
                         btnVoice.setText(getVoiceBtnIdleLabel());
                     }
@@ -2316,7 +2608,7 @@ public class MainActivity extends Activity {
         final String txt = item.optString("text", "");
         String[] acts = new String[] {
                 "复制到系统剪贴板",
-                "填入下方对话框",
+                "直接发给 AI 提问",
                 "一键设为对话 API Key",
                 "一键设为语音识别 Key",
                 "删除此条记录"
@@ -2329,8 +2621,7 @@ public class MainActivity extends Activity {
                     copyToClipboard(txt);
                     Toast.makeText(MainActivity.this, "已复制！", Toast.LENGTH_SHORT).show();
                 } else if (which == 1) {
-                    etInput.setText(txt);
-                    etInput.setSelection(txt.length());
+                    sendPrompt(txt);
                 } else if (which == 2) {
                     prefs.edit().putString("api_key", txt).commit();
                     Toast.makeText(MainActivity.this, "已设为对话 API Key", Toast.LENGTH_SHORT).show();
