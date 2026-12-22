@@ -339,6 +339,12 @@ jobs:
           C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ /utf8output /lib:C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:WindowsBase.dll /r:UIAutomationClient.dll /r:UIAutomationTypes.dll /r:System.Speech.dll /out:PocketHubInput.exe pc-input\PocketHubInput.cs
           dir PocketHubInput.exe
 
+      - name: Compile PocketLink.exe (.NET 4.x Native WinForms LAN/P2P Launcher)
+        shell: cmd
+        run: |
+          C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ /utf8output /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.FileSystem.dll /out:PocketLink.exe pc-lanlink\PocketLink.cs
+          dir PocketLink.exe
+
       - name: Download version.json Artifact
         uses: actions/download-artifact@v4
         with:
@@ -358,4 +364,5 @@ jobs:
           make_latest: true
           files: |
             PocketHubInput.exe
+            PocketLink.exe
             version.json
