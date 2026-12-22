@@ -178,6 +178,37 @@ public final class PcRemoteHub {
     };
     public void setMicStreamListener(MicStreamListener listener) { this.micStreamListener = listener; }
     private volatile boolean micStreamActive = false;
+    private volatile boolean micAllowed = true;
+    private volatile AudioRecord activeMicAr = null;
+
+    public void setForegroundMicAllowed(boolean allowed) {
+        micAllowed = allowed;
+        if (!allowed) {
+            micStreamActive = false;
+            AudioRecord ar = activeMicAr;
+            activeMicAr = null;
+            if (ar != null) {
+                try { ar.stop(); } catch (Throwable ignored) {}
+                try { ar.release(); } catch (Throwable ignored) {}
+            }
+            Socket ms = activeMicClient;
+            activeMicClient = null;
+            if (ms != null) {
+                try { ms.close(); } catch (Throwable ignored) {}
+            }
+            broadcastLine("{\"type\":\"mic_stream_req\",\"active\":false}");
+            final MicStreamListener ml = micStreamListener;
+            if (ml != null) {
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        ml.onMicStreamState(false, "", "");
+                        ml.onMicLevel(0);
+                    }
+                });
+            }
+        }
+    }
     private volatile float micGain = 2.4f;
 
     public void setMicGain(float gain) {
@@ -981,7 +1012,7 @@ public final class PcRemoteHub {
             }
         }
         broadcastLine("{\"type\":\"mic_stream_req\",\"active\":" + (active ? "true" : "false") + "}");
-        if (active) {
+        if (active && micAllowed) {
             triggerReverseMicIfNeeded();
         }
     }
@@ -991,7 +1022,7 @@ public final class PcRemoteHub {
             @Override
             public void run() {
                 try { Thread.sleep(350L); } catch (Throwable ignored) {}
-                if (activeMicClient != null || !running.get() || appContext == null) return;
+                if (!micAllowed || activeMicClient != null || !running.get() || appContext == null) return;
                 String pcHost = "";
                 try {
                     android.content.SharedPreferences sp = appContext.getSharedPreferences("retro_hub_prefs", Context.MODE_PRIVATE);
@@ -1056,6 +1087,10 @@ public final class PcRemoteHub {
     }
 
     private void streamAudioToPc(Socket sock) {
+        if (!micAllowed) {
+            try { if (sock != null) sock.close(); } catch (Throwable ignored) {}
+            return;
+        }
         try { Thread.currentThread().setPriority(Thread.NORM_PRIORITY - 1); } catch (Throwable ignored) {}
         micStreamActive = true;
         AudioRecord ar = null;
@@ -1093,6 +1128,8 @@ public final class PcRemoteHub {
             out.write(rateHdr);
             out.flush();
 
+            if (!micAllowed) return;
+            activeMicAr = ar;
             ar.startRecording();
             final MicStreamListener startMl = micStreamListener;
             if (startMl != null) {
@@ -1106,7 +1143,7 @@ public final class PcRemoteHub {
             byte[] bBuf = new byte[chunkSamples * 2];
             long lastLevelPost = 0L;
 
-            while (running.get() && micStreamActive && !sock.isClosed()) {
+            while (running.get() && micAllowed && micStreamActive && !sock.isClosed()) {
                 int read = ar.read(sBuf, 0, sBuf.length);
                 if (read <= 0) continue;
                 long sumSq = 0L;
@@ -1145,6 +1182,7 @@ public final class PcRemoteHub {
             }
         } catch (Throwable ignored) {
         } finally {
+            if (activeMicAr == ar) activeMicAr = null;
             if (ar != null) {
                 try { ar.stop(); } catch (Throwable ignored) {}
                 try { ar.release(); } catch (Throwable ignored) {}

@@ -116,7 +116,7 @@ public final class RemoteControlView extends LinearLayout {
     private static final String[] TP_ACT_CODES = { "MOUSE_LEFT", "MOUSE_DBL", "MOUSE_RIGHT", "ENTER", "BACKSPACE", "COPY", "PASTE", "ESC", "NONE" };
     private static final String[] TP_ACT_LABELS = { "鼠标左键单击", "鼠标左键双击", "鼠标右键单击", "回车 (Enter)", "退格 (Backspace)", "复制 (Ctrl+C)", "粘贴 (Ctrl+V)", "退出 (Esc)", "无动作" };
 
-    private boolean shakeTouchpadEnabled = true;
+    private boolean shakeTouchpadEnabled = false;
     private volatile boolean forceShakeForTabletMode = false;
 
     public void setForceShakeForTabletMode(boolean active) {
@@ -224,7 +224,11 @@ public final class RemoteControlView extends LinearLayout {
         leftPadDoubleCode = prefs.getString("lpad_double", "BACKSPACE");
         leftPadUpCode = prefs.getString("lpad_up", "SELECT_ALL");
         leftPadDownCode = prefs.getString("lpad_down", "SELECT_ALL");
-        singleTapCode = prefs.getString("gesture_single", "SMART_COPY_ENTER");
+        singleTapCode = prefs.getString("gesture_single", "COPY");
+        if ("SMART_COPY_ENTER".equals(singleTapCode)) {
+            singleTapCode = "COPY";
+            prefs.edit().putString("gesture_single", "COPY").commit();
+        }
         doubleTapCode = prefs.getString("gesture_double", "PASTE");
         longPressCode = prefs.getString("gesture_long", "SCREENSHOT_WINDOW");
         vibeLevel = prefs.getInt("vibe_level", 2);
@@ -248,7 +252,7 @@ public final class RemoteControlView extends LinearLayout {
         manualBrightLevel = prefs.getInt("manual_bright_level", 4);
         if (manualBrightLevel < 0 || manualBrightLevel >= BRIGHT_VALS.length) manualBrightLevel = 4;
         screenInverted180 = prefs.getBoolean("screen_inverted_180", false);
-        shakeTouchpadEnabled = prefs.getBoolean("shake_touchpad_enabled", true);
+        shakeTouchpadEnabled = false;
         shakeTouchpadLevel = prefs.getInt("shake_touchpad_level", 1);
         if (shakeTouchpadLevel < 0 || shakeTouchpadLevel >= SHAKE_TP_G.length) shakeTouchpadLevel = 1;
         tpSpeedLevel = prefs.getInt("tp_speed_level", 1);
@@ -426,21 +430,17 @@ public final class RemoteControlView extends LinearLayout {
     }
 
     private void executeCommand(String code, boolean isLong) {
+        String effCode = "SMART_COPY_ENTER".equals(code) ? "COPY" : code;
         vibrateAction(isLong);
-        String fbLabel;
-        if ("SMART_COPY_ENTER".equals(code)) {
-            fbLabel = hub.pcHasSelection ? "复制" : "回车";
-        } else {
-            fbLabel = shortForCode(code);
-        }
+        String fbLabel = shortForCode(effCode);
         controlPad.showActionPopup(fbLabel);
-        if ("CLEAR_LOCK".equals(code)) {
+        if ("CLEAR_LOCK".equals(effCode)) {
             hub.sendLockCmd("clear");
             Toast.makeText(ctx, "已解除窗口锁定", Toast.LENGTH_SHORT).show();
-        } else if ("LOCK_PC".equals(code) || "SHOW_DESKTOP".equals(code)) {
-            hub.sendSysCmd(code);
+        } else if ("LOCK_PC".equals(effCode) || "SHOW_DESKTOP".equals(effCode)) {
+            hub.sendSysCmd(effCode);
         } else {
-            hub.sendSpecialKey(code);
+            hub.sendSpecialKey(effCode);
         }
     }
 
@@ -688,15 +688,13 @@ public final class RemoteControlView extends LinearLayout {
         }
         if (!hub.isConnected()) return;
         vibrateAction(false);
-        if ("LOCK_PC".equals(actionCode) || "SHOW_DESKTOP".equals(actionCode)) {
-            hub.sendSysCmd(actionCode);
+        String effAction = "SMART_COPY_ENTER".equals(actionCode) ? "COPY" : actionCode;
+        if ("LOCK_PC".equals(effAction) || "SHOW_DESKTOP".equals(effAction)) {
+            hub.sendSysCmd(effAction);
         } else {
-            hub.sendSpecialKey(actionCode);
+            hub.sendSpecialKey(effAction);
         }
-        String disp = shortForCode(actionCode);
-        if ("SMART_COPY_ENTER".equals(actionCode)) {
-            disp = hub.pcHasSelection ? "复制" : "回车";
-        }
+        String disp = shortForCode(effAction);
         controlPad.showActionPopup(tag + ": " + disp);
     }
 
@@ -1042,8 +1040,8 @@ public final class RemoteControlView extends LinearLayout {
                     vibrateAction(false);
                     if (sensorBrightnessCb != null) sensorBrightnessCb.onToggleFullTouchpad(true, true);
                 } else if (which == 1) {
-                    shakeTouchpadEnabled = !shakeTouchpadEnabled;
-                    prefs.edit().putBoolean("shake_touchpad_enabled", shakeTouchpadEnabled).commit();
+                    shakeTouchpadEnabled = false;
+                    prefs.edit().putBoolean("shake_touchpad_enabled", false).commit();
                     startSensors();
                     if (sensorBrightnessCb != null) sensorBrightnessCb.onTouchpadConfigChanged();
                     vibrateAction(false);
@@ -1323,6 +1321,7 @@ public final class RemoteControlView extends LinearLayout {
             if (prefsObj == null) prefsObj = root;
             String st = prefsObj.optString("pad_single_tap", "");
             String dt = prefsObj.optString("pad_double_tap", "");
+            if ("SMART_COPY_ENTER".equals(st)) st = "COPY";
             if (st.length() > 0) singleTapCode = st;
             if (dt.length() > 0) doubleTapCode = dt;
             refreshStatus();

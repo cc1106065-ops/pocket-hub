@@ -102,7 +102,7 @@ internal data class PcShortcutOption(
 
 private val ALL_PC_SHORTCUTS = listOf(
     PcShortcutOption("NONE", "关闭", "不触发任何操作（关闭）", "常用编辑"),
-    PcShortcutOption("SMART_COPY_ENTER", "复/回", "智能单点 (有选复制 / 无选回车)", "常用编辑"),
+    PcShortcutOption("SMART_COPY_ENTER", "复制", "纯复制 (Ctrl+C，不发回车)", "常用编辑"),
     PcShortcutOption("ENTER", "回车", "回车 (Enter)", "常用编辑"),
     PcShortcutOption("BACKSPACE", "删除", "退格删除 (Backspace)", "常用编辑"),
     PcShortcutOption("SELECT_ALL", "全选", "全选 (Ctrl+A)", "常用编辑"),
@@ -303,7 +303,12 @@ internal fun TouchpadSyncView(
 
     // 触控板单击 / 双击 / 长按快捷键 & 双击判定时间
     var singleTapCode by remember {
-        mutableStateOf(prefs.getString("pad_single_tap", "SMART_COPY_ENTER") ?: "SMART_COPY_ENTER")
+        val raw = prefs.getString("pad_single_tap", "COPY") ?: "COPY"
+        val migrated = if (raw == "SMART_COPY_ENTER") {
+            prefs.edit().putString("pad_single_tap", "COPY").apply()
+            "COPY"
+        } else raw
+        mutableStateOf(migrated)
     }
     var doubleTapCode by remember {
         mutableStateOf(prefs.getString("pad_double_tap", "PASTE") ?: "PASTE")
@@ -489,7 +494,7 @@ internal fun TouchpadSyncView(
         leftBtn0Code = prefs.getString("retro_left_btn_0", "ENTER") ?: "ENTER"
         leftBtn1Code = prefs.getString("retro_left_btn_1", "BACKSPACE") ?: "BACKSPACE"
         leftBtn2Code = prefs.getString("retro_left_btn_2", "SELECT_ALL") ?: "SELECT_ALL"
-        singleTapCode = prefs.getString("pad_single_tap", "SMART_COPY_ENTER") ?: "SMART_COPY_ENTER"
+        singleTapCode = (prefs.getString("pad_single_tap", "COPY") ?: "COPY").let { if (it == "SMART_COPY_ENTER") "COPY" else it }
         doubleTapCode = prefs.getString("pad_double_tap", "PASTE") ?: "PASTE"
         longPressCode = prefs.getString("pad_long_press_v2", "SCREENSHOT_WINDOW") ?: "SCREENSHOT_WINDOW"
         doubleTapMs = prefs.getInt("pad_double_tap_ms", 260).coerceIn(150, 500)
@@ -533,12 +538,11 @@ internal fun TouchpadSyncView(
     fun fireShortcutCode(code: String, skipVibe: Boolean = false) {
         markUserActive()
         if (code == "NONE" || !syncEnabled) return
-        val opt = shortcutByCode(code)
+        val effectiveCode = if (code == "SMART_COPY_ENTER") "COPY" else code
+        val opt = shortcutByCode(effectiveCode)
         if (!skipVibe) triggerPadVibration(context, vibrateEnabled, vibrateLevel)
         RemoteControlServer.sendKey(opt.code)
-        val displayLbl = if (opt.code == "SMART_COPY_ENTER") {
-            if (RemoteControlServer.pcHasSelectionState.value) "复制" else "回车"
-        } else opt.shortLabel
+        val displayLbl = opt.shortLabel
         showActionBadge(if (isConnected) displayLbl else "未连电脑 · $displayLbl")
         if (opt.code == "SCREENSHOT_WINDOW" || opt.code == "SCREENSHOT_FULL") {
             Toast.makeText(context, "已发送：${opt.shortLabel}并复制", Toast.LENGTH_SHORT).show()
@@ -1046,7 +1050,7 @@ internal fun TouchpadSyncView(
             ) {
                 // 左上角：单击 / 双击 / 长按提示（可调大小）
                 val singleDisp = if (singleTapCode == "SMART_COPY_ENTER") {
-                    if (RemoteControlServer.pcHasSelectionState.value) "复制" else "复/回"
+                    "复制"
                 } else {
                     shortcutByCode(singleTapCode).shortLabel
                 }

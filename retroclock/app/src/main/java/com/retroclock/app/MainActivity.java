@@ -569,6 +569,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
     @Override
     protected void onResume() {
         super.onResume();
+        if (remoteHub != null) remoteHub.setForegroundMicAllowed(true);
         acquireKeepAwakeLock();
         applyWindowBrightness(currentBrightness);
         pokeActiveBrightness();
@@ -579,11 +580,20 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
 
     @Override
     protected void onPause() {
-        super.onPause();
+        if (remoteHub != null) remoteHub.setForegroundMicAllowed(false);
         uiHandler.removeCallbacks(idleDimRunnable);
         uiHandler.removeCallbacks(livePowerTickRunnable);
         if (remoteView != null) remoteView.stopSensors();
         releaseKeepAwakeLock();
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        if (remoteHub != null) remoteHub.setForegroundMicAllowed(false);
+        if (remoteView != null) remoteView.stopSensors();
+        releaseKeepAwakeLock();
+        super.onStop();
     }
 
     private void resetMenuAutoHide() {
@@ -674,6 +684,8 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
             switchTab(TAB_TOUCHPAD);
             return;
         }
+        if (remoteHub != null) remoteHub.setForegroundMicAllowed(false);
+        if (remoteView != null) remoteView.stopSensors();
         super.onBackPressed();
     }
 
