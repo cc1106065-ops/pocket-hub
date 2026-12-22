@@ -764,11 +764,6 @@ public class MainActivity extends Activity {
                     } else {
                         stopPreRollStandby();
                     }
-                    if (selRecDur[0] > 0 && selRecEngine[0] != 1) {
-                        startPreRollStandby();
-                    } else {
-                        stopPreRollStandby();
-                    }
                     if (!isRecording.get() && !isBusy && btnVoice != null) {
                         btnVoice.setText(getVoiceBtnIdleLabel());
                     }
@@ -2825,6 +2820,11 @@ public class MainActivity extends Activity {
                     refreshTitle();
                     updateStatusLight(false, true);
                     probeConnectionStatus();
+                    if (selRecDur[0] > 0 && selRecEngine[0] != 1) {
+                        startPreRollStandby();
+                    } else {
+                        stopPreRollStandby();
+                    }
                     if (!isRecording.get() && !isBusy && btnVoice != null) {
                         btnVoice.setText(getVoiceBtnIdleLabel());
                     }
