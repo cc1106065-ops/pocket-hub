@@ -174,9 +174,14 @@ public class MainActivity extends Activity {
     private float lastTouchY = 0f;
     private LinearLayout chatContainer;
     private Button btnVoiceCancel;
+    private Button btnVoiceStopKeep;
     private Button btnVoice;
     private LinearLayout queueBannerBar;
     private TextView tvQueueBanner;
+    private LinearLayout draftBar;
+    private TextView tvDraftText;
+    private Button btnDraftSend;
+    private String pendingDraftText = "";
 
     private final List<String[]> history = new ArrayList<String[]>();
     private String currentSessionId = "";
@@ -667,19 +672,75 @@ public class MainActivity extends Activity {
         queueBannerBar.addView(btnQueueClear, lpQClr);
         root.addView(queueBannerBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 底部纯语音大横框：待机「点击说话」；录音「停止」+「发送」；AI回复中「停止回复」+「下一条说话」
+        // 停止录音后的草稿保留条：不会自动发、不会删，支持自由选择「删除」或「发送/排队」
+        draftBar = new LinearLayout(this);
+        draftBar.setOrientation(LinearLayout.HORIZONTAL);
+        draftBar.setBackgroundColor(Color.parseColor("#EFF6FF"));
+        draftBar.setPadding(dp(10), dp(6), dp(8), dp(6));
+        draftBar.setGravity(Gravity.CENTER_VERTICAL);
+        draftBar.setVisibility(View.GONE);
+
+        tvDraftText = new TextView(this);
+        tvDraftText.setTextColor(Color.parseColor("#0F172A"));
+        tvDraftText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tvDraftText.setMaxLines(3);
+        draftBar.addView(tvDraftText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button btnDraftDel = new Button(this);
+        btnDraftDel.setText("删除");
+        btnDraftDel.setTextColor(Color.WHITE);
+        btnDraftDel.setBackgroundDrawable(makeRoundedBg("#64748B", "#475569", 6));
+        btnDraftDel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        btnDraftDel.setPadding(dp(8), dp(4), dp(8), dp(4));
+        btnDraftDel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pendingDraftText = "";
+                refreshDraftBar();
+                Toast.makeText(MainActivity.this, "已删除草稿", Toast.LENGTH_SHORT).show();
+            }
+        });
+        LinearLayout.LayoutParams lpDDel = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        lpDDel.leftMargin = dp(6);
+        draftBar.addView(btnDraftDel, lpDDel);
+
+        btnDraftSend = new Button(this);
+        btnDraftSend.setText("发送");
+        btnDraftSend.setTextColor(Color.WHITE);
+        btnDraftSend.setBackgroundDrawable(makeRoundedBg("#2563EB", "#1D4ED8", 6));
+        btnDraftSend.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        btnDraftSend.setTypeface(Typeface.DEFAULT_BOLD);
+        btnDraftSend.setPadding(dp(10), dp(4), dp(10), dp(4));
+        btnDraftSend.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String toSend = pendingDraftText != null ? pendingDraftText.trim() : "";
+                pendingDraftText = "";
+                refreshDraftBar();
+                if (toSend.length() > 0) {
+                    sendPrompt(toSend);
+                }
+            }
+        });
+        LinearLayout.LayoutParams lpDSend = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        lpDSend.leftMargin = dp(6);
+        draftBar.addView(btnDraftSend, lpDSend);
+
+        root.addView(draftBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 底部纯语音大横框：待机「点击说话」；录音「删除」+「停止(保留)」+「发送」；AI回复中「停止回复」+「下一条说话」
         LinearLayout bottomBar = new LinearLayout(this);
         bottomBarView = bottomBar;
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
         bottomBar.setBackgroundColor(Color.WHITE);
-        bottomBar.setPadding(dp(10), dp(8), dp(10), dp(8));
+        bottomBar.setPadding(dp(8), dp(8), dp(8), dp(8));
         bottomBar.setGravity(Gravity.CENTER_VERTICAL);
 
         btnVoiceCancel = new Button(this);
-        btnVoiceCancel.setText("停止");
+        btnVoiceCancel.setText("删除");
         btnVoiceCancel.setTextColor(Color.WHITE);
         btnVoiceCancel.setBackgroundDrawable(makeRoundedBg("#64748B", "#475569", 8));
-        btnVoiceCancel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        btnVoiceCancel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         btnVoiceCancel.setTypeface(Typeface.DEFAULT_BOLD);
         btnVoiceCancel.setVisibility(View.GONE);
         btnVoiceCancel.setOnClickListener(new View.OnClickListener() {
@@ -692,9 +753,28 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        LinearLayout.LayoutParams lpCancel = new LinearLayout.LayoutParams(0, dp(46), 1f);
-        lpCancel.rightMargin = dp(8);
+        LinearLayout.LayoutParams lpCancel = new LinearLayout.LayoutParams(0, dp(46), 0.78f);
+        lpCancel.rightMargin = dp(6);
         bottomBar.addView(btnVoiceCancel, lpCancel);
+
+        btnVoiceStopKeep = new Button(this);
+        btnVoiceStopKeep.setText("停止");
+        btnVoiceStopKeep.setTextColor(Color.WHITE);
+        btnVoiceStopKeep.setBackgroundDrawable(makeRoundedBg("#D97706", "#B45309", 8));
+        btnVoiceStopKeep.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        btnVoiceStopKeep.setTypeface(Typeface.DEFAULT_BOLD);
+        btnVoiceStopKeep.setVisibility(View.GONE);
+        btnVoiceStopKeep.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (isRecording.get()) {
+                    stopVoiceAndTranscribe(false);
+                }
+            }
+        });
+        LinearLayout.LayoutParams lpStopKeep = new LinearLayout.LayoutParams(0, dp(46), 0.78f);
+        lpStopKeep.rightMargin = dp(6);
+        bottomBar.addView(btnVoiceStopKeep, lpStopKeep);
 
         btnVoice = new Button(this);
         btnVoice.setText(getVoiceBtnIdleLabel());
@@ -715,7 +795,7 @@ public class MainActivity extends Activity {
                 return true;
             }
         });
-        bottomBar.addView(btnVoice, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        bottomBar.addView(btnVoice, new LinearLayout.LayoutParams(0, dp(46), 1.25f));
 
         root.addView(bottomBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         setContentView(root);
@@ -1608,16 +1688,33 @@ public class MainActivity extends Activity {
         queueBannerBar.setVisibility(View.VISIBLE);
     }
 
+    private void refreshDraftBar() {
+        if (draftBar == null || tvDraftText == null || btnDraftSend == null) return;
+        String d = pendingDraftText != null ? pendingDraftText.trim() : "";
+        if (d.length() == 0) {
+            draftBar.setVisibility(View.GONE);
+            return;
+        }
+        tvDraftText.setText("草稿：" + d);
+        btnDraftSend.setText(isAiReplying ? "排队" : "发送");
+        draftBar.setVisibility(View.VISIBLE);
+    }
+
     private void refreshBottomVoiceBar() {
         if (btnVoice == null || btnVoiceCancel == null) return;
         if (isRecording.get()) {
-            btnVoiceCancel.setText("停止");
+            btnVoiceCancel.setText("删除");
             btnVoiceCancel.setBackgroundDrawable(makeRoundedBg("#64748B", "#475569", 8));
             btnVoiceCancel.setVisibility(View.VISIBLE);
+            if (btnVoiceStopKeep != null) {
+                btnVoiceStopKeep.setText("停止");
+                btnVoiceStopKeep.setVisibility(View.VISIBLE);
+            }
             btnVoice.setBackgroundDrawable(makeRoundedBg("#2563EB", "#1D4ED8", 8));
             long sec = Math.max(0L, (System.currentTimeMillis() - recStartMs) / 1000L);
             btnVoice.setText("发送 (" + sec + "s)");
         } else if (isTranscribing) {
+            if (btnVoiceStopKeep != null) btnVoiceStopKeep.setVisibility(View.GONE);
             if (isAiReplying) {
                 btnVoiceCancel.setText("停止回复");
                 btnVoiceCancel.setBackgroundDrawable(makeRoundedBg("#DC2626", "#B91C1C", 8));
@@ -1628,16 +1725,19 @@ public class MainActivity extends Activity {
             btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 8));
             btnVoice.setText("识别中...");
         } else if (isAiReplying) {
+            if (btnVoiceStopKeep != null) btnVoiceStopKeep.setVisibility(View.GONE);
             btnVoiceCancel.setText("停止回复");
             btnVoiceCancel.setBackgroundDrawable(makeRoundedBg("#DC2626", "#B91C1C", 8));
             btnVoiceCancel.setVisibility(View.VISIBLE);
             btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 8));
             btnVoice.setText("下一条说话");
         } else {
+            if (btnVoiceStopKeep != null) btnVoiceStopKeep.setVisibility(View.GONE);
             btnVoiceCancel.setVisibility(View.GONE);
             btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 8));
             btnVoice.setText(getVoiceBtnIdleLabel());
         }
+        refreshDraftBar();
     }
 
     private void stopAiReply(boolean clearQueue) {
@@ -1691,7 +1791,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (isRecording.get()) {
-            stopVoiceAndTranscribe();
+            stopVoiceAndTranscribe(true);
         } else {
             startVoiceRecord();
         }
@@ -1912,10 +2012,10 @@ public class MainActivity extends Activity {
                 } catch (Throwable ignored) {}
             }
         }).start();
-        Toast.makeText(this, "已停止录音", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "已删除当前录音", Toast.LENGTH_SHORT).show();
     }
 
-    private void stopVoiceAndTranscribe() {
+    private void stopVoiceAndTranscribe(final boolean autoSend) {
         final long elapsedMs = System.currentTimeMillis() - recStartMs;
         isRecording.set(false);
         recUsedPreRoll = false;
@@ -1992,10 +2092,18 @@ public class MainActivity extends Activity {
                         @Override
                         public void run() {
                             isTranscribing = false;
-                            refreshBottomVoiceBar();
                             if (text.length() > 0) {
-                                sendPrompt(text);
+                                if (autoSend) {
+                                    refreshBottomVoiceBar();
+                                    sendPrompt(text);
+                                } else {
+                                    String prev = pendingDraftText != null ? pendingDraftText.trim() : "";
+                                    pendingDraftText = prev.length() > 0 ? (prev + " " + text) : text;
+                                    refreshBottomVoiceBar();
+                                    Toast.makeText(MainActivity.this, "已保留草稿，可点发送或删除", Toast.LENGTH_SHORT).show();
+                                }
                             } else {
+                                refreshBottomVoiceBar();
                                 Toast.makeText(MainActivity.this, "未识别到语音", Toast.LENGTH_SHORT).show();
                             }
                         }
@@ -2773,7 +2881,7 @@ public class MainActivity extends Activity {
         final int[] selMicSens = new int[] { getMicSensitivityLevel() };
 
         // 0. 软件自动更新
-        addSectionHeader(box, "软件自动更新与工具（当前 v4.0.12）");
+        addSectionHeader(box, "软件自动更新与工具（当前 v4.0.13）");
         Button btnOpenClip = makeSmallBtn("打开网页剪贴板同步", "#475569");
         btnOpenClip.setOnClickListener(new View.OnClickListener() {
             @Override
