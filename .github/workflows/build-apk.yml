@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -213,9 +217,10 @@ jobs:
           ls -lh RetroAi-Android2.3.apk
 
       - name: Build PadMouse Static ARM64 Daemon (Xiaomi Pad Root)
+        timeout-minutes: 8
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -pthread padmouse/padmouse_daemon.c -o padmouse_arm64
           chmod +x padmouse_arm64
           ls -lh padmouse_arm64

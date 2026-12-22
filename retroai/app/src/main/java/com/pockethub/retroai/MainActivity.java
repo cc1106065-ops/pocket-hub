@@ -360,7 +360,7 @@ public class MainActivity extends Activity {
             if (!isRecording.get()) return;
             long now = System.currentTimeMillis();
             long sec = Math.max(0L, (now - recStartMs) / 1000L);
-            if (btnVoice != null) {
+            if (btnVoice != null && !isTailDelaying) {
                 String meter = recUsedMediaRecorder ? ""
                         : (liveMicLevel >= 3 ? " [|||]" : (liveMicLevel == 2 ? " [|| ]" : (liveMicLevel == 1 ? " [|  ]" : " [...]")));
                 btnVoice.setText("发送 " + sec + "s" + meter);
