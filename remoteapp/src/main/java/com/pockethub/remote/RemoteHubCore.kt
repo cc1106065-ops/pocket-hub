@@ -692,10 +692,8 @@ internal object RemoteStreamServer {
         var latestPending: PendingFrame? = null
         val streamAlive = AtomicBoolean(true)
 
-        // 独立解码线程：只解最新一帧，自动丢弃旧帧，彻底消除解码积压卡顿！
+        // 独立解码线程：每帧解码为独立不可变 Bitmap，彻底杜绝 GPU 正在上屏时被 inBitmap 覆写导致的撕裂与闪屏！
         val decoderThread = Thread({
-            val pool = arrayOfNulls<Bitmap>(3)
-            var slot = 0
             var fpsCount = 0
             var fpsStart = System.currentTimeMillis()
             while (streamAlive.get() && running.get()) {
@@ -711,27 +709,15 @@ internal object RemoteStreamServer {
 
                 val opts = BitmapFactory.Options().apply {
                     inPreferredConfig = Bitmap.Config.RGB_565
-                    inMutable = true
+                    inMutable = false
                     inSampleSize = 1
-                    val reuse = pool[slot]
-                    if (reuse != null && !reuse.isRecycled && reuse.width == frame.w && reuse.height == frame.h) {
-                        inBitmap = reuse
-                    }
                 }
 
-                val bmp = try {
+                val bmp = runCatching {
                     BitmapFactory.decodeByteArray(frame.data, 0, frame.len, opts)
-                } catch (_: Throwable) {
-                    val fallbackOpts = BitmapFactory.Options().apply {
-                        inPreferredConfig = Bitmap.Config.RGB_565
-                        inMutable = true
-                    }
-                    runCatching { BitmapFactory.decodeByteArray(frame.data, 0, frame.len, fallbackOpts) }.getOrNull()
-                }
+                }.getOrNull()
 
                 if (bmp != null) {
-                    pool[slot] = bmp
-                    slot = (slot + 1) % 3
                     val imgBmp = bmp.asImageBitmap()
                     val rawCurX = frame.curX and 0x3FFF
                     val rawCurY = frame.curY and 0x3FFF
@@ -765,10 +751,8 @@ internal object RemoteStreamServer {
         }, "RemoteHub-Stream-Decoder")
         decoderThread.start()
 
-        // 独立收包线程：满速排空 TCP 缓冲并立刻回 ACK，绝不被解码阻塞！
+        // 独立收包线程：每帧使用独立缓冲，彻底消除解码中途被下一帧覆盖导致的红/白/黑闪块与花屏！
         Thread({
-            val recvBufs = arrayOf(ByteArray(128 * 1024), ByteArray(128 * 1024))
-            var rSlot = 0
             runCatching {
                 sock.tcpNoDelay = true
                 sock.receiveBufferSize = 512 * 1024
@@ -782,12 +766,8 @@ internal object RemoteStreamServer {
                     val curX = dis.readUnsignedShort()
                     val curY = dis.readUnsignedShort()
                     if (jpegLen <= 0 || jpegLen > 8 * 1024 * 1024) break
-                    if (recvBufs[rSlot].size < jpegLen) {
-                        recvBufs[rSlot] = ByteArray(jpegLen + 32 * 1024)
-                    }
-                    val buf = recvBufs[rSlot]
+                    val buf = ByteArray(jpegLen)
                     dis.readFully(buf, 0, jpegLen)
-                    rSlot = rSlot xor 1
 
                     runCatching {
                         os.write(1)

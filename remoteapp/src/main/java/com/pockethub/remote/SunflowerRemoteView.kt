@@ -632,7 +632,7 @@ internal fun SunflowerRemoteView(
                         image = img,
                         dstOffset = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
                         dstSize = IntSize(rect.width.roundToInt().coerceAtLeast(1), rect.height.roundToInt().coerceAtLeast(1)),
-                        filterQuality = FilterQuality.Low
+                        filterQuality = FilterQuality.Medium
                     )
 
                     if (pointerMode) {

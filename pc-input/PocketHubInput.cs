@@ -2028,8 +2028,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 102;
-        private const string CURRENT_VERSION_NAME = "4.0.2";
+        private const int CURRENT_VERSION_CODE = 103;
+        private const string CURRENT_VERSION_NAME = "4.0.3";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -5032,11 +5032,7 @@ namespace PocketHubInput
                     int curSrcH = 0;
                     int nextSlot = 0;
                     long seqCounter = 0;
-                    int prevCurX = -1;
-                    int prevCurY = -1;
-                    long lastMotionTick = 0;
                     Stopwatch sw = new Stopwatch();
-                    Stopwatch clockSw = Stopwatch.StartNew();
 
                     while (appRunning)
                     {
@@ -5058,36 +5054,28 @@ namespace PocketHubInput
                         int curX; int curY;
                         Win32Input.GetNormalizedCursor(out curX, out curY);
                         int curShape = Win32Input.GetCursorShapeCode() & 0x0F;
-                        long nowTick = clockSw.ElapsedMilliseconds;
-                        if (curX != prevCurX || curY != prevCurY || Win32Input.IsLeftMouseDown())
-                        {
-                            prevCurX = curX;
-                            prevCurY = curY;
-                            lastMotionTick = nowTick;
-                        }
-                        bool inMotion = (nowTick - lastMotionTick) < 240;
-
+                        // 局域网直连全程锁定清晰分辨率与画质：取消滑动/移动鼠标时暴降分辨率导致文字一滑就糊的问题
                         int maxW = 1280;
-                        long quality = 60L;
+                        long quality = 68L;
                         if (mode == "1080p")
                         {
-                            maxW = inMotion ? 1152 : 1920;
-                            quality = inMotion ? 48L : 70L;
+                            maxW = 1920;
+                            quality = 75L;
                         }
                         else if (mode == "720p" || mode == "balanced" || mode == "game")
                         {
-                            maxW = inMotion ? 920 : 1280;
-                            quality = inMotion ? 46L : 60L;
+                            maxW = 1280;
+                            quality = 68L;
                         }
                         else if (mode == "360p" || mode == "fast")
                         {
-                            maxW = 640;
-                            quality = 48L;
+                            maxW = 854;
+                            quality = 58L;
                         }
                         else if (mode == "240p")
                         {
-                            maxW = 426;
-                            quality = 42L;
+                            maxW = 540;
+                            quality = 50L;
                         }
 
                         Rectangle bounds = Screen.PrimaryScreen.Bounds;
@@ -5152,7 +5140,7 @@ namespace PocketHubInput
                                     hdcRam = gSrc.GetHdc();
                                     Win32Input.BitBlt(hdcRam, 0, 0, bounds.Width, bounds.Height, hdcScreen, bounds.Left, bounds.Top, SRCCOPY);
                                     hdcDst = slotGs[slotIdx].GetHdc();
-                                    Win32Input.SetStretchBltMode(hdcDst, 3);
+                                    Win32Input.SetStretchBltMode(hdcDst, 4);
                                     Win32Input.StretchBlt(hdcDst, 0, 0, outW, outH, hdcRam, 0, 0, bounds.Width, bounds.Height, SRCCOPY);
                                 }
                             }
