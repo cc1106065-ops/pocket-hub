@@ -19,6 +19,7 @@ import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.os.Bundle;
@@ -188,6 +189,26 @@ public class MainActivity extends Activity {
     private Button btnCamShutter;
     private Button btnCamUpload;
     private volatile boolean camAutoUploadAfterShot = false;
+    private volatile boolean shutterMutedNow = false;
+    private static final int[] SHUTTER_MUTE_STREAMS = new int[] {
+            AudioManager.STREAM_SYSTEM,
+            AudioManager.STREAM_RING,
+            AudioManager.STREAM_NOTIFICATION,
+            AudioManager.STREAM_MUSIC,
+            7 // STREAM_SYSTEM_ENFORCED on Android 2.3.5
+    };
+
+    private synchronized void setShutterStreamsMuted(boolean mute) {
+        if (mute == shutterMutedNow) return;
+        shutterMutedNow = mute;
+        try {
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (am == null) return;
+            for (int i = 0; i < SHUTTER_MUTE_STREAMS.length; i++) {
+                try { am.setStreamMute(SHUTTER_MUTE_STREAMS[i], mute); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+    }
     private TextView tvTitle;
     private ScrollView scrollChat;
     private volatile boolean autoScrollEnabled = true;
@@ -1156,7 +1177,7 @@ public class MainActivity extends Activity {
         camBotBar.addView(btnCamShutter, lpCamShut);
 
         btnCamUpload = new Button(this);
-        btnCamUpload.setText("√ 上传");
+        btnCamUpload.setText("√ 选好");
         btnCamUpload.setTextColor(Color.WHITE);
         btnCamUpload.setBackgroundDrawable(makeRoundedBg("#16A34A", "#15803D", 8));
         btnCamUpload.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
@@ -1167,7 +1188,7 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 if (camBusy) {
                     camAutoUploadAfterShot = true;
-                    Toast.makeText(MainActivity.this, "拍完这一张后立即上传...", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, "拍完这一张后选择是否讲话...", Toast.LENGTH_SHORT).show();
                     return;
                 }
                 int cnt;
@@ -1176,7 +1197,7 @@ public class MainActivity extends Activity {
                 }
                 if (cnt > 0) {
                     closeCameraOverlay();
-                    sendPrompt("请看图并详细说明内容");
+                    showPhotoNextStepDialog();
                 } else {
                     camAutoUploadAfterShot = true;
                     triggerOverlayShutter();
@@ -1212,10 +1233,10 @@ public class MainActivity extends Activity {
             cnt = pendingPhotosB64.size();
         }
         if (tvCamOverlayCount != null) {
-            tvCamOverlayCount.setText(cnt == 0 ? "已拍 0 张（可连拍多张）" : ("已拍 " + cnt + " 张（继续拍或点 √ 上传）"));
+            tvCamOverlayCount.setText(cnt == 0 ? "已拍 0 张（可连拍多张）" : ("已拍 " + cnt + " 张（继续拍或点 √ 选好）"));
         }
         if (btnCamUpload != null) {
-            btnCamUpload.setText(cnt > 0 ? ("√ 上传(" + cnt + ")") : "√ 上传");
+            btnCamUpload.setText(cnt > 0 ? ("√ 选好(" + cnt + ")") : "√ 选好");
         }
     }
 
@@ -1244,6 +1265,41 @@ public class MainActivity extends Activity {
             cameraOverlay.setVisibility(View.GONE);
         }
         refreshPhotoBar();
+    }
+
+    private void showPhotoNextStepDialog() {
+        int cnt;
+        synchronized (pendingPhotosB64) {
+            cnt = pendingPhotosB64.size();
+        }
+        if (cnt <= 0) return;
+        new AlertDialog.Builder(this)
+                .setTitle("已拍好 " + cnt + " 张照片")
+                .setMessage("还要讲话补充提问吗？讲话后会自动和照片合并一起发给 AI。")
+                .setPositiveButton("讲话一起发", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (!isRecording.get()) {
+                            toggleVoiceRecord();
+                        }
+                    }
+                })
+                .setNeutralButton("直接发图", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (!pendingPhotosB64.isEmpty()) {
+                            sendPrompt("请看图并详细说明内容");
+                        }
+                    }
+                })
+                .setNegativeButton("先暂存", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        refreshPhotoBar();
+                        Toast.makeText(MainActivity.this, "照片已暂存，随时点「点击说话」会一起发送", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .show();
     }
 
     private void openFullCameraPreview() {
@@ -1308,9 +1364,14 @@ public class MainActivity extends Activity {
         }
         if (btnCamShutter != null) btnCamShutter.setText(totalShots > 1 ? (shotIdx + "/" + totalShots) : "拍摄中");
         try {
+            setShutterStreamsMuted(true);
             c.takePicture(null, null, new Camera.PictureCallback() {
                 @Override
                 public void onPictureTaken(final byte[] data, Camera camera) {
+                    mainHandler.postDelayed(new Runnable() {
+                        @Override
+                        public void run() { setShutterStreamsMuted(false); }
+                    }, 350L);
                     new Thread(new Runnable() {
                         @Override
                         public void run() {
@@ -1342,7 +1403,7 @@ public class MainActivity extends Activity {
                                             camAutoUploadAfterShot = false;
                                             closeCameraOverlay();
                                             if (!pendingPhotosB64.isEmpty()) {
-                                                sendPrompt("请看图并详细说明内容");
+                                                showPhotoNextStepDialog();
                                             }
                                         } else if (activeCamera != null
                                                 && cameraOverlay != null && cameraOverlay.getVisibility() == View.VISIBLE) {
@@ -1356,6 +1417,7 @@ public class MainActivity extends Activity {
                 }
             });
         } catch (Throwable e) {
+            setShutterStreamsMuted(false);
             camBusy = false;
             if (btnCamShutter != null) btnCamShutter.setText("拍照");
             try { if (activeCamera != null) activeCamera.startPreview(); } catch (Throwable ignored) {}
@@ -1418,6 +1480,7 @@ public class MainActivity extends Activity {
     }
 
     private synchronized void releaseCameraNow() {
+        setShutterStreamsMuted(false);
         camBusy = false;
         Camera c = activeCamera;
         activeCamera = null;
@@ -1436,6 +1499,8 @@ public class MainActivity extends Activity {
             try {
                 Camera.Parameters p = c.getParameters();
                 p.setJpegQuality(72);
+                try { p.set("shutter-sound", "0"); } catch (Throwable ignored2) {}
+                try { p.set("camera-shutter-sound", "0"); } catch (Throwable ignored2) {}
                 c.setParameters(p);
             } catch (Throwable ignored) {}
             try { c.setDisplayOrientation(90); } catch (Throwable ignored) {}
@@ -1506,9 +1571,14 @@ public class MainActivity extends Activity {
         }
         if (btnCamera != null) btnCamera.setText(totalShots > 1 ? (shotIdx + "/" + totalShots) : "拍摄");
         try {
+            setShutterStreamsMuted(true);
             c.takePicture(null, null, new Camera.PictureCallback() {
                 @Override
                 public void onPictureTaken(final byte[] data, Camera camera) {
+                    mainHandler.postDelayed(new Runnable() {
+                        @Override
+                        public void run() { setShutterStreamsMuted(false); }
+                    }, 350L);
                     new Thread(new Runnable() {
                         @Override
                         public void run() {
@@ -3838,7 +3908,7 @@ public class MainActivity extends Activity {
         final int[] selMicSens = new int[] { getMicSensitivityLevel() };
 
         // 0. 软件自动更新
-        addSectionHeader(box, "软件自动更新与工具（当前 v4.0.17）");
+        addSectionHeader(box, "软件自动更新与工具（当前 v4.0.18）");
         Button btnOpenClip = makeSmallBtn("打开网页剪贴板同步", "#475569");
         btnOpenClip.setOnClickListener(new View.OnClickListener() {
             @Override
