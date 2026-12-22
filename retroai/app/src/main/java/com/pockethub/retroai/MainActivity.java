@@ -23,6 +23,7 @@ import android.text.InputType;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.style.ForegroundColorSpan;
+import android.text.style.RelativeSizeSpan;
 import android.text.style.StyleSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -159,14 +160,31 @@ public class MainActivity extends Activity {
     private volatile long lastStreamUiMs = 0L;
     private volatile boolean autoUpdateBusy = false;
 
+    // 常驻环形预录缓冲（点击说话瞬间 0 延迟补录前 N 秒，绝不自动截断）
+    private final AtomicBoolean preRollWant = new AtomicBoolean(false);
+    private volatile boolean preRollLive = false;
+    private Thread preRollThread = null;
+    private final Object preRollLock = new Object();
+    private byte[] preRollRing = null;
+    private int preRollWritePos = 0;
+    private int preRollFilled = 0;
+    private volatile int preRollSampleRate = 16000;
+    private volatile boolean recUsedPreRoll = false;
+
     private static final int[] REC_DURATION_OPTIONS = new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
     private static final String[] REC_DURATION_LABELS = new String[] {
-            "手动停止", "1秒", "2秒", "3秒", "4秒", "5秒", "6秒", "7秒", "8秒", "9秒", "10秒"
+            "关闭预录", "补录前1秒", "补录前2秒", "补录前3秒", "补录前4秒", "补录前5秒", "补录前6秒", "补录前7秒", "补录前8秒", "补录前9秒", "补录前10秒"
     };
     private static final String[][] REC_ENGINE_OPTIONS = new String[][] {
             {"0", "自动兼容"},
             {"1", "旧机MediaRecorder"},
             {"2", "PCM直录"}
+    };
+    private static final String[] MIC_SENS_LABELS = new String[] {
+            "1档极低", "2档偏低", "3档标准", "4档偏高", "5档极高"
+    };
+    private static final float[] MIC_SENS_GAINS = new float[] {
+            0.65f, 1.0f, 1.8f, 3.0f, 5.0f
     };
 
     // 思考进度动画
@@ -191,20 +209,8 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             if (!isRecording.get()) return;
-            long elapsedMs = System.currentTimeMillis() - recStartMs;
-            int targetSec = getRecDurationSec();
-            if (targetSec > 0) {
-                long remainMs = targetSec * 1000L - elapsedMs;
-                if (remainMs <= 0L) {
-                    stopVoiceAndTranscribe();
-                    return;
-                }
-                int remainSec = (int) ((remainMs + 999L) / 1000L);
-                btnVoice.setText("发送 (剩" + remainSec + "s)");
-            } else {
-                long sec = elapsedMs / 1000L;
-                btnVoice.setText("发送 (" + sec + "s)");
-            }
+            long sec = (System.currentTimeMillis() - recStartMs) / 1000L;
+            btnVoice.setText("发送 (" + sec + "s)");
             mainHandler.postDelayed(this, 250L);
         }
     };
@@ -219,7 +225,7 @@ public class MainActivity extends Activity {
         buildUi();
         if (!restoreLatestSession()) {
             currentSessionId = "s_" + System.currentTimeMillis();
-            addSystemTip("极简AI v4.0.7 已就绪（白色主题 · 左上角绿灯表示已连通 · 点「对话」可切换历史记录）");
+            addSystemTip("极简AI v4.0.8 已就绪（支持常驻预录补发前N秒 · 点一下开录，说完点「发送」）");
         }
         startLanConfigServer();
         mainHandler.postDelayed(connProbeTicker, 400L);
@@ -525,6 +531,20 @@ public class MainActivity extends Activity {
         return m;
     }
 
+    private int getBoldFontScalePct() {
+        int v = prefs.getInt("bold_font_scale_pct", 110);
+        if (v < 70) v = 70;
+        if (v > 160) v = 160;
+        return v;
+    }
+
+    private int getBoldWeightMode() {
+        int m = prefs.getInt("bold_weight_mode", 2);
+        if (m < 0) m = 0;
+        if (m > 2) m = 2;
+        return m;
+    }
+
     private int getRecDurationSec() {
         int sec = prefs.getInt("rec_duration_sec", 5);
         if (sec < 0) sec = 0;
@@ -538,9 +558,37 @@ public class MainActivity extends Activity {
         return m;
     }
 
+    private int getMicSensitivityLevel() {
+        int lv = prefs.getInt("mic_sensitivity_level", 4);
+        if (lv < 1) lv = 1;
+        if (lv > 5) lv = 5;
+        return lv;
+    }
+
+    private byte[] applyMicGain(byte[] pcm, int level) {
+        if (pcm == null || pcm.length < 2) return pcm;
+        int idx = Math.max(0, Math.min(4, level - 1));
+        float gain = MIC_SENS_GAINS[idx];
+        if (Math.abs(gain - 1.0f) < 0.01f) return pcm;
+        byte[] out = new byte[pcm.length];
+        int len = pcm.length & ~1;
+        for (int i = 0; i < len; i += 2) {
+            int lo = pcm[i] & 0xFF;
+            int hi = pcm[i + 1];
+            int sample = (hi << 8) | lo;
+            int scaled = (int) (sample * gain);
+            if (scaled > 32767) scaled = 32767;
+            else if (scaled < -32768) scaled = -32768;
+            out[i] = (byte) (scaled & 0xFF);
+            out[i + 1] = (byte) ((scaled >> 8) & 0xFF);
+        }
+        return out;
+    }
+
     private String getVoiceBtnIdleLabel() {
         int sec = getRecDurationSec();
-        return sec > 0 ? ("点击说话 (" + sec + "秒)") : "点击说话 (手动)";
+        int lv = getMicSensitivityLevel();
+        return sec > 0 ? ("点击说话 (补录前" + sec + "秒 · 敏" + lv + "档)") : ("点击说话 (敏" + lv + "档)");
     }
 
     private void showRecDurationPickerDialog() {
@@ -553,21 +601,165 @@ public class MainActivity extends Activity {
             }
         }
         new AlertDialog.Builder(this)
-            .setTitle("选择录音时长（点击即生效）")
+            .setTitle("选择语音预录补发时长（点选即生效）")
             .setSingleChoiceItems(REC_DURATION_LABELS, checked, new DialogInterface.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
                     int sec = REC_DURATION_OPTIONS[which];
                     prefs.edit().putInt("rec_duration_sec", sec).commit();
+                    if (sec > 0) {
+                        startPreRollStandby();
+                    } else {
+                        stopPreRollStandby();
+                    }
+                    if (selRecDur[0] > 0 && selRecEngine[0] != 1) {
+                        startPreRollStandby();
+                    } else {
+                        stopPreRollStandby();
+                    }
                     if (!isRecording.get() && !isBusy && btnVoice != null) {
                         btnVoice.setText(getVoiceBtnIdleLabel());
                     }
                     dialog.dismiss();
-                    Toast.makeText(MainActivity.this, "录音时长已设为：" + REC_DURATION_LABELS[which], Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, "已设为：" + REC_DURATION_LABELS[which], Toast.LENGTH_SHORT).show();
                 }
             })
             .setNegativeButton("取消", null)
             .show();
+    }
+
+    private void startPreRollStandby() {
+        if (getRecDurationSec() <= 0 || getRecEngineMode() == 1) {
+            stopPreRollStandby();
+            return;
+        }
+        if (preRollWant.get() && preRollThread != null && preRollThread.isAlive()) return;
+        preRollWant.set(true);
+        preRollThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int[][] candidates = new int[][] {
+                        {16000, MediaRecorder.AudioSource.MIC},
+                        {8000, MediaRecorder.AudioSource.MIC},
+                        {16000, MediaRecorder.AudioSource.DEFAULT},
+                        {8000, MediaRecorder.AudioSource.DEFAULT}
+                };
+                AudioRecord ar = null;
+                int activeRate = 16000;
+                int activeBuf = 4096;
+                for (int i = 0; i < candidates.length && preRollWant.get(); i++) {
+                    int rate = candidates[i][0];
+                    int src = candidates[i][1];
+                    int minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                    if (minBuf <= 0) minBuf = 4096;
+                    int bufSize = Math.max(minBuf * 2, 4096);
+                    AudioRecord cand = null;
+                    try {
+                        cand = new AudioRecord(src, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize);
+                        if (cand.getState() != AudioRecord.STATE_INITIALIZED) {
+                            cand.release();
+                            continue;
+                        }
+                        cand.startRecording();
+                        byte[] probe = new byte[Math.min(bufSize, 2048)];
+                        int got = 0;
+                        for (int p = 0; p < 3 && preRollWant.get(); p++) {
+                            int r = cand.read(probe, 0, probe.length);
+                            if (r > 0) { got = r; break; }
+                            try { Thread.sleep(25L); } catch (Throwable ignored) {}
+                        }
+                        if (got > 0) {
+                            ar = cand;
+                            activeRate = rate;
+                            activeBuf = bufSize;
+                            break;
+                        }
+                        try { cand.stop(); } catch (Throwable ignored) {}
+                        try { cand.release(); } catch (Throwable ignored) {}
+                    } catch (Throwable ignored) {
+                        if (cand != null) { try { cand.release(); } catch (Throwable ignored2) {} }
+                    }
+                }
+                if (ar == null) {
+                    preRollLive = false;
+                    return;
+                }
+                int ringBytes = activeRate * 2 * 10; // 最多缓存 10 秒 16-bit PCM
+                synchronized (preRollLock) {
+                    preRollSampleRate = activeRate;
+                    preRollRing = new byte[ringBytes];
+                    preRollWritePos = 0;
+                    preRollFilled = 0;
+                }
+                preRollLive = true;
+                byte[] chunk = new byte[Math.min(activeBuf, 4096)];
+                int maxActiveBytes = activeRate * 2 * 65;
+                try {
+                    while (preRollWant.get() && serverRunning) {
+                        int n = ar.read(chunk, 0, chunk.length);
+                        if (n <= 0) {
+                            try { Thread.sleep(15L); } catch (Throwable ignored) {}
+                            continue;
+                        }
+                        if (isRecording.get() && recUsedPreRoll) {
+                            synchronized (recLock) {
+                                if (pcmBuf != null && pcmBuf.size() < maxActiveBytes) {
+                                    pcmBuf.write(chunk, 0, n);
+                                }
+                            }
+                        } else {
+                            synchronized (preRollLock) {
+                                if (preRollRing != null) {
+                                    int cap = preRollRing.length;
+                                    int first = Math.min(n, cap - preRollWritePos);
+                                    System.arraycopy(chunk, 0, preRollRing, preRollWritePos, first);
+                                    if (n > first) {
+                                        System.arraycopy(chunk, first, preRollRing, 0, n - first);
+                                    }
+                                    preRollWritePos = (preRollWritePos + n) % cap;
+                                    preRollFilled = Math.min(cap, preRollFilled + n);
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    preRollLive = false;
+                    try { ar.stop(); } catch (Throwable ignored) {}
+                    try { ar.release(); } catch (Throwable ignored) {}
+                }
+            }
+        }, "RetroAi-PreRoll");
+        preRollThread.start();
+    }
+
+    private void stopPreRollStandby() {
+        preRollWant.set(false);
+        preRollLive = false;
+        Thread t = preRollThread;
+        preRollThread = null;
+        if (t != null) {
+            try { t.join(500L); } catch (Throwable ignored) {}
+        }
+    }
+
+    private byte[] copyPreRollBytes(int preSec) {
+        if (preSec <= 0) return new byte[0];
+        synchronized (preRollLock) {
+            if (preRollRing == null || preRollFilled <= 0) return new byte[0];
+            int want = Math.min(preRollFilled, preRollSampleRate * 2 * preSec);
+            want = want & ~1;
+            if (want <= 0) return new byte[0];
+            byte[] out = new byte[want];
+            int cap = preRollRing.length;
+            int start = (preRollWritePos - want + cap) % cap;
+            int first = Math.min(want, cap - start);
+            System.arraycopy(preRollRing, start, out, 0, first);
+            if (want > first) {
+                System.arraycopy(preRollRing, 0, out, first, want - first);
+            }
+            return out;
+        }
     }
 
     private void applyBubbleFontStyle(TextView tv) {
@@ -589,6 +781,14 @@ public class MainActivity extends Activity {
 
     private void refreshAllBubbleStyles() {
         if (chatContainer == null) return;
+        if (history.size() > 0 && !isBusy) {
+            chatContainer.removeAllViews();
+            for (int i = 0; i < history.size(); i++) {
+                String[] pair = history.get(i);
+                addBubble(pair[1], "user".equals(pair[0]));
+            }
+            return;
+        }
         for (int i = 0; i < chatContainer.getChildCount(); i++) {
             View child = chatContainer.getChildAt(i);
             if (child instanceof TextView && "bubble".equals(child.getTag())) {
@@ -598,10 +798,15 @@ public class MainActivity extends Activity {
     }
 
     private CharSequence formatRichText(String raw) {
+        return formatRichTextWithStyle(raw, getFontScalePct(), getBoldFontScalePct(), getBoldWeightMode());
+    }
+
+    private CharSequence formatRichTextWithStyle(String raw, int bodyPct, int boldPct, int boldWeight) {
         if (raw == null || raw.indexOf("**") < 0) return raw;
         SpannableStringBuilder ssb = new SpannableStringBuilder();
         int idx = 0;
         int len = raw.length();
+        float relSize = (float) boldPct / Math.max(40f, (float) bodyPct);
         while (idx < len) {
             int start = raw.indexOf("**", idx);
             if (start < 0) {
@@ -620,8 +825,17 @@ public class MainActivity extends Activity {
             ssb.append(raw.substring(start + 2, end));
             int spanEnd = ssb.length();
             if (spanEnd > spanStart) {
-                ssb.setSpan(new StyleSpan(Typeface.BOLD), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                ssb.setSpan(new ForegroundColorSpan(Color.parseColor("#000000")), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                if (Math.abs(relSize - 1.0f) > 0.02f) {
+                    ssb.setSpan(new RelativeSizeSpan(relSize), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                if (boldWeight >= 1) {
+                    ssb.setSpan(new StyleSpan(Typeface.BOLD), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                if (boldWeight >= 2) {
+                    ssb.setSpan(new ForegroundColorSpan(Color.parseColor("#000000")), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                } else if (boldWeight == 1) {
+                    ssb.setSpan(new ForegroundColorSpan(Color.parseColor("#1E293B")), spanStart, spanEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
             }
             idx = end + 2;
         }
@@ -861,10 +1075,17 @@ public class MainActivity extends Activity {
             return;
         }
 
+        int preSec = getRecDurationSec();
+        boolean canUseHotPreRoll = (preSec > 0 && preRollLive && getRecEngineMode() != 1);
+        byte[] preAudio = canUseHotPreRoll ? copyPreRollBytes(preSec) : new byte[0];
         synchronized (recLock) {
-            pcmBuf = new ByteArrayOutputStream(32768);
+            pcmBuf = new ByteArrayOutputStream(Math.max(32768, preAudio.length + 32768));
+            if (preAudio.length > 0) {
+                pcmBuf.write(preAudio, 0, preAudio.length);
+            }
         }
         recUsedMediaRecorder = false;
+        recUsedPreRoll = canUseHotPreRoll;
         recDiagMsg = "";
         fallbackMediaRecorder = null;
         fallbackAudioFile = null;
@@ -872,9 +1093,14 @@ public class MainActivity extends Activity {
         recStartMs = System.currentTimeMillis();
         if (btnVoiceCancel != null) btnVoiceCancel.setVisibility(View.VISIBLE);
         btnVoice.setBackgroundDrawable(makeRoundedBg("#2563EB", "#1D4ED8", 8));
-        int initTarget = getRecDurationSec();
-        btnVoice.setText(initTarget > 0 ? ("发送 (剩" + initTarget + "s)") : "发送 (0s)");
+        btnVoice.setText("发送 (0s)");
         mainHandler.postDelayed(recTicker, 250L);
+
+        if (canUseHotPreRoll) {
+            recSampleRate = preRollSampleRate;
+            recThread = null;
+            return;
+        }
 
         final int engineMode = getRecEngineMode();
         final boolean preferMediaRecorder = (engineMode == 1) || (engineMode == 0 && Build.VERSION.SDK_INT <= 10);
@@ -1041,6 +1267,7 @@ public class MainActivity extends Activity {
     private void cancelVoiceRecord() {
         if (!isRecording.get()) return;
         isRecording.set(false);
+        recUsedPreRoll = false;
         mainHandler.removeCallbacks(recTicker);
         if (btnVoiceCancel != null) btnVoiceCancel.setVisibility(View.GONE);
         btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 8));
@@ -1065,6 +1292,7 @@ public class MainActivity extends Activity {
     private void stopVoiceAndTranscribe() {
         final long elapsedMs = System.currentTimeMillis() - recStartMs;
         isRecording.set(false);
+        recUsedPreRoll = false;
         mainHandler.removeCallbacks(recTicker);
         if (btnVoiceCancel != null) btnVoiceCancel.setVisibility(View.GONE);
         btnVoice.setBackgroundDrawable(makeRoundedBg("#0D9488", "#0F766E", 8));
@@ -1104,7 +1332,8 @@ public class MainActivity extends Activity {
                         pcmBuf = null;
                     }
                     if (pcm.length >= 1200) {
-                        audioPayload = pcmToWav(pcm, recSampleRate);
+                        byte[] gained = applyMicGain(pcm, getMicSensitivityLevel());
+                        audioPayload = pcmToWav(gained, recSampleRate);
                     }
                 }
 
@@ -1834,11 +2063,14 @@ public class MainActivity extends Activity {
         final String[] selEffort = new String[] { prefs.getString("effort", DEFAULT_EFFORT) };
         final int[] selFontPct = new int[] { getFontScalePct() };
         final int[] selWeightMode = new int[] { getFontWeightMode() };
+        final int[] selBoldPct = new int[] { getBoldFontScalePct() };
+        final int[] selBoldWeight = new int[] { getBoldWeightMode() };
         final int[] selRecDur = new int[] { getRecDurationSec() };
         final int[] selRecEngine = new int[] { getRecEngineMode() };
+        final int[] selMicSens = new int[] { getMicSensitivityLevel() };
 
         // 0. 软件自动更新
-        addSectionHeader(box, "软件自动更新与工具（当前 v4.0.7）");
+        addSectionHeader(box, "软件自动更新与工具（当前 v4.0.8）");
         Button btnOpenClip = makeSmallBtn("打开网页剪贴板同步", "#475569");
         btnOpenClip.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -2043,9 +2275,9 @@ public class MainActivity extends Activity {
         final EditText edMaxTokens = addField(box, "单次最大输出 Tokens (512 ~ 16384)", String.valueOf(prefs.getInt("max_tokens", 4096)), "4096");
 
         // 4.5 语音定时录音（1~10秒可选）与旧机录音引擎
-        addSectionHeader(box, "语音定时录音（1~10秒自选）与兼容引擎");
+        addSectionHeader(box, "语音预录补发（常驻热待机，补录点击前 N 秒）");
         TextView tvRecDurLbl = new TextView(this);
-        tvRecDurLbl.setText("提前选好录音时长（也可在主界面长按「语音」快速切换）");
+        tvRecDurLbl.setText("打开界面后常驻静默预录，点击说话时自动把前 N 秒一起发给 AI（不会自动截断）");
         tvRecDurLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         tvRecDurLbl.setPadding(0, dp(4), 0, dp(2));
         box.addView(tvRecDurLbl);
@@ -2073,6 +2305,34 @@ public class MainActivity extends Activity {
         }
         hsvRecDur.addView(recDurRow);
         box.addView(hsvRecDur);
+
+        TextView tvMicSensLbl = new TextView(this);
+        tvMicSensLbl.setText("麦克风灵敏度（5 档可调：1档极低 ~ 5档极高）");
+        tvMicSensLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvMicSensLbl.setPadding(0, dp(6), 0, dp(2));
+        box.addView(tvMicSensLbl);
+
+        final Button[] micSensBtns = new Button[MIC_SENS_LABELS.length];
+        LinearLayout micSensRow = new LinearLayout(this);
+        micSensRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < MIC_SENS_LABELS.length; i++) {
+            final int lv = i + 1;
+            Button b = makeSmallBtn(MIC_SENS_LABELS[i], selMicSens[0] == lv ? "#0D9488" : "#334155");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    selMicSens[0] = lv;
+                    for (int k = 0; k < micSensBtns.length; k++) {
+                        micSensBtns[k].setBackgroundColor(Color.parseColor((k + 1) == lv ? "#0D9488" : "#334155"));
+                    }
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(3);
+            micSensRow.addView(b, lp);
+            micSensBtns[i] = b;
+        }
+        box.addView(micSensRow);
 
         TextView tvRecEngLbl = new TextView(this);
         tvRecEngLbl.setText("麦克风录音引擎（旧机推荐默认「自动兼容」）");
@@ -2112,15 +2372,22 @@ public class MainActivity extends Activity {
         box.addView(tvFontPreview);
 
         final TextView tvFontPctLbl = new TextView(this);
-        tvFontPctLbl.setText("字体缩放：" + selFontPct[0] + "%");
+        tvFontPctLbl.setText("① 普通正文大小：" + selFontPct[0] + "%");
         tvFontPctLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         tvFontPctLbl.setPadding(0, dp(6), 0, dp(2));
         box.addView(tvFontPctLbl);
 
+        final TextView tvBoldPctLbl = new TextView(this);
+        tvBoldPctLbl.setText("② 加粗重点字大小：" + selBoldPct[0] + "%");
+        tvBoldPctLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvBoldPctLbl.setPadding(0, dp(8), 0, dp(2));
+
         final Runnable updatePreview = new Runnable() {
             @Override
             public void run() {
-                tvFontPctLbl.setText("字体缩放：" + selFontPct[0] + "%");
+                tvFontPctLbl.setText("① 普通正文大小：" + selFontPct[0] + "%");
+                tvBoldPctLbl.setText("② 加粗重点字大小：" + selBoldPct[0] + "%");
+                tvFontPreview.setText(formatRichTextWithStyle("预览：普通正文效果，**加粗重点字效果**。", selFontPct[0], selBoldPct[0], selBoldWeight[0]));
                 tvFontPreview.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.0f * (selFontPct[0] / 100.0f));
                 if (selWeightMode[0] == 2) {
                     tvFontPreview.setTypeface(Typeface.DEFAULT_BOLD);
@@ -2159,7 +2426,7 @@ public class MainActivity extends Activity {
         box.addView(fontPctRow);
 
         TextView tvWeightLbl = new TextView(this);
-        tvWeightLbl.setText("正文字体加粗");
+        tvWeightLbl.setText("① 普通正文粗细");
         tvWeightLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         tvWeightLbl.setPadding(0, dp(6), 0, dp(2));
         box.addView(tvWeightLbl);
@@ -2186,6 +2453,57 @@ public class MainActivity extends Activity {
             weightBtns[i] = b;
         }
         box.addView(weightRow);
+
+        box.addView(tvBoldPctLbl);
+        LinearLayout boldPctRow = new LinearLayout(this);
+        boldPctRow.setOrientation(LinearLayout.HORIZONTAL);
+        final String[] bLabels = new String[] {"-10%", "-5%", "110%", "+5%", "+10%"};
+        for (int i = 0; i < deltas.length; i++) {
+            final int d = deltas[i];
+            Button b = makeSmallBtn(bLabels[i], d == 0 ? "#475569" : "#0D9488");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (d == 0) selBoldPct[0] = 110;
+                    else selBoldPct[0] = Math.max(70, Math.min(160, selBoldPct[0] + d));
+                    updatePreview.run();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(4);
+            boldPctRow.addView(b, lp);
+        }
+        box.addView(boldPctRow);
+
+        TextView tvBoldWLbl = new TextView(this);
+        tvBoldWLbl.setText("② 加粗重点字粗细");
+        tvBoldWLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tvBoldWLbl.setPadding(0, dp(6), 0, dp(2));
+        box.addView(tvBoldWLbl);
+
+        final String[] boldWLabels = new String[] {"不加粗", "标准加粗", "超粗黑亮"};
+        final Button[] boldWBtns = new Button[boldWLabels.length];
+        LinearLayout boldWRow = new LinearLayout(this);
+        boldWRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < boldWLabels.length; i++) {
+            final int idx = i;
+            Button b = makeSmallBtn(boldWLabels[i], selBoldWeight[0] == i ? "#0F766E" : "#334155");
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    selBoldWeight[0] = idx;
+                    for (int k = 0; k < boldWBtns.length; k++) {
+                        boldWBtns[k].setBackgroundColor(Color.parseColor(k == idx ? "#0F766E" : "#334155"));
+                    }
+                    updatePreview.run();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(4);
+            boldWRow.addView(b, lp);
+            boldWBtns[i] = b;
+        }
+        box.addView(boldWRow);
 
         sv.addView(box);
         new AlertDialog.Builder(this)
@@ -2217,8 +2535,11 @@ public class MainActivity extends Activity {
                         .putInt("max_tokens", maxTokVal)
                         .putInt("font_scale_pct", selFontPct[0])
                         .putInt("font_weight_mode", selWeightMode[0])
+                        .putInt("bold_font_scale_pct", selBoldPct[0])
+                        .putInt("bold_weight_mode", selBoldWeight[0])
                         .putInt("rec_duration_sec", selRecDur[0])
                         .putInt("rec_engine_mode", selRecEngine[0])
+                        .putInt("mic_sensitivity_level", selMicSens[0])
                         .commit();
                     refreshTitle();
                     updateStatusLight(false, true);
@@ -2796,9 +3117,27 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (getRecDurationSec() > 0 && getRecEngineMode() != 1) {
+            startPreRollStandby();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        if (!isRecording.get()) {
+            stopPreRollStandby();
+        }
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
         serverRunning = false;
         isRecording.set(false);
+        recUsedPreRoll = false;
+        stopPreRollStandby();
         try { if (configServer != null) configServer.close(); } catch (Throwable ignored) {}
         super.onDestroy();
     }
