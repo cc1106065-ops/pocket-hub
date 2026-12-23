@@ -144,6 +144,11 @@ internal fun AiChatRootScreen() {
     val keyboardController = LocalSoftwareKeyboardController.current
     val deviceId = remember { AiSyncSerializer.getOrCreateDeviceId(ctx) }
     var showSyncDialog by remember { mutableStateOf(false) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+    var updateUiState by remember {
+        val (vn, vc) = AiAutoUpdater.getLocalVersion(ctx)
+        mutableStateOf(AiUpdateUiState(localVersionName = vn, localVersionCode = vc))
+    }
 
     var appData by remember { mutableStateOf(AiStore.load(ctx)) }
     SideEffect {
@@ -302,7 +307,7 @@ internal fun AiChatRootScreen() {
 
     var saveJob by remember { mutableStateOf<Job?>(null) }
 
-    var syncEngineRef by remember { mutableStateOf<AiLanSyncEngine?>(null) }
+    var syncEngineRef by remember { mutableStateOf<AiCloudSyncEngine?>(null) }
     var syncPushJob by remember { mutableStateOf<Job?>(null) }
 
     fun persist(updated: AiAppStateData, fromRemoteSync: Boolean = false) {
@@ -344,7 +349,7 @@ internal fun AiChatRootScreen() {
             syncPushJob?.cancel()
             syncPushJob = scope.launch {
                 delay(450L)
-                syncEngineRef?.pushToAll(snap)
+                if (snap.settings.syncServerUrl.isNotBlank()) syncEngineRef?.pushToCloudAsync(snap)
             }
         }
     }
@@ -484,17 +489,16 @@ internal fun AiChatRootScreen() {
 
     DisposableEffect(Unit) {
         val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-        val syncEngine = AiLanSyncEngine(
+        val syncEngine = AiCloudSyncEngine(
             deviceId = deviceId,
-            httpPort = 8766,
-            udpPort = 8767,
             getLatestData = { appData },
             onRemoteStateReceived = { rawJson, source ->
                 mainHandler.post {
-                    val merged = AiSyncSerializer.applySyncJson(appData, rawJson, deviceId, force = false)
+                    val forcePull = source.contains("手动")
+                    val merged = AiSyncSerializer.applySyncJson(appData, rawJson, deviceId, force = forcePull)
                     if (merged != null) {
                         persist(merged, fromRemoteSync = true)
-                        Toast.makeText(ctx, "☁ 已自动同步配置（来自 $source）", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(ctx, "☁ 已从云端同步最新配置（$source）", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -542,6 +546,38 @@ internal fun AiChatRootScreen() {
         onDispose {
             syncEngine.stop()
             server.stop()
+        }
+    }
+
+    fun runAutoUpdateCheck(autoDownloadIfFound: Boolean, openDialogImmediately: Boolean) {
+        if (openDialogImmediately) showUpdateDialog = true
+        scope.launch {
+            val (vn, vc) = AiAutoUpdater.getLocalVersion(ctx)
+            updateUiState = AiUpdateUiState(
+                phase = "CHECKING",
+                localVersionName = vn,
+                localVersionCode = vc,
+                message = "正在优先检测电脑局域网中转，随后检查云端版本..."
+            )
+            val checked = AiAutoUpdater.checkForUpdate(ctx, appData.settings.pcRelayHost)
+            updateUiState = checked
+            if (checked.phase == "FOUND" && autoDownloadIfFound) {
+                showUpdateDialog = true
+                val done = AiAutoUpdater.downloadAndVerifyApk(ctx, checked) { prog ->
+                    scope.launch(Dispatchers.Main) { updateUiState = prog }
+                }
+                updateUiState = done
+                if (done.phase == "READY" && done.readyApkPath.isNotBlank()) {
+                    AiAutoUpdater.launchSystemInstaller(ctx, done.readyApkPath)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        delay(1200L)
+        if (appData.settings.autoCheckUpdate) {
+            runAutoUpdateCheck(autoDownloadIfFound = true, openDialogImmediately = false)
         }
     }
 
@@ -875,7 +911,7 @@ internal fun AiChatRootScreen() {
                             Spacer(Modifier.width(8.dp))
                             Column {
                                 Text("AI软件", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                Text("v1.7.7 · 全屏极简+对焦+多设备同步", color = TextSecondary, fontSize = 10.sp)
+                                Text("v1.7.8 · 云端同步+全自动更新", color = TextSecondary, fontSize = 10.sp)
                             }
                         }
                         SmallChipButton("＋ 新对话", AccentBlue) {
@@ -1156,10 +1192,17 @@ internal fun AiChatRootScreen() {
                                         }
                                     )
                                     DropdownMenuItem(
-                                        text = { Text("☁ 多设备自动同步") },
+                                        text = { Text("☁ 云端中转跨网同步") },
                                         onClick = {
                                             showTopMenu = false
                                             showSyncDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("🔄 实时检查与自动更新") },
+                                        onClick = {
+                                            showTopMenu = false
+                                            runAutoUpdateCheck(autoDownloadIfFound = true, openDialogImmediately = true)
                                         }
                                     )
                                     DropdownMenuItem(
@@ -2020,12 +2063,11 @@ internal fun AiChatRootScreen() {
     if (showSyncDialog) {
         SyncSettingsDialog(
             settings = appData.settings,
-            peerCount = syncEngineRef?.peers?.size ?: 0,
             onDismiss = { showSyncDialog = false },
             onSaveAndUpload = { nextSettings ->
                 val updated = appData.copy(settings = nextSettings)
                 persist(updated, fromRemoteSync = true)
-                syncEngineRef?.pushToAll(updated) { msg ->
+                syncEngineRef?.pushToCloudAsync(updated) { msg ->
                     scope.launch(Dispatchers.Main) {
                         Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
                     }
@@ -2035,12 +2077,34 @@ internal fun AiChatRootScreen() {
             onPullNow = { nextSettings ->
                 val updated = appData.copy(settings = nextSettings)
                 persist(updated, fromRemoteSync = true)
-                syncEngineRef?.pullFromAll(updated) { msg ->
+                syncEngineRef?.pullFromCloudAsync(updated, force = true) { msg ->
                     scope.launch(Dispatchers.Main) {
                         Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
                     }
                 }
             }
+        )
+    }
+
+    if (showUpdateDialog) {
+        AutoUpdateDialog(
+            state = updateUiState,
+            autoCheckEnabled = appData.settings.autoCheckUpdate,
+            pcRelayHost = appData.settings.pcRelayHost,
+            onToggleAutoCheck = { enabled ->
+                persist(appData.copy(settings = appData.settings.copy(autoCheckUpdate = enabled)), fromRemoteSync = true)
+            },
+            onSavePcRelayHost = { host ->
+                persist(appData.copy(settings = appData.settings.copy(pcRelayHost = host)), fromRemoteSync = true)
+            },
+            onCheckAndDownloadNow = {
+                runAutoUpdateCheck(autoDownloadIfFound = true, openDialogImmediately = true)
+            },
+            onInstallNow = { apkPath ->
+                val ok = AiAutoUpdater.launchSystemInstaller(ctx, apkPath)
+                if (!ok) Toast.makeText(ctx, "拉起系统安装界面失败，请检查安装未知应用权限", Toast.LENGTH_LONG).show()
+            },
+            onDismiss = { showUpdateDialog = false }
         )
     }
 

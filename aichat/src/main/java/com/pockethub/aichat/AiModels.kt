@@ -110,7 +110,10 @@ internal data class AiGlobalSettings(
     val syncParams: Boolean = true,
     val syncServerUrl: String = "",
     val syncServerToken: String = "",
-    val syncUpdatedAt: Long = 0L
+    val syncRoomId: String = "default",
+    val syncUpdatedAt: Long = 0L,
+    val autoCheckUpdate: Boolean = true,
+    val pcRelayHost: String = "192.168.5.14:8787"
 )
 
 internal data class AiAppStateData(
@@ -398,7 +401,10 @@ internal object AiStore {
                 syncParams = so.optBoolean("syncParams", true),
                 syncServerUrl = so.optString("syncServerUrl", ""),
                 syncServerToken = so.optString("syncServerToken", ""),
-                syncUpdatedAt = so.optLong("syncUpdatedAt", 0L)
+                syncRoomId = so.optString("syncRoomId", "default").ifBlank { "default" },
+                syncUpdatedAt = so.optLong("syncUpdatedAt", 0L),
+                autoCheckUpdate = so.optBoolean("autoCheckUpdate", true),
+                pcRelayHost = so.optString("pcRelayHost", "192.168.5.14:8787").ifBlank { "192.168.5.14:8787" }
             )
             AiAppStateData(providers, assistants, sessions, settings)
         }.getOrElse {
@@ -508,7 +514,10 @@ internal object AiStore {
                 put("syncParams", data.settings.syncParams)
                 put("syncServerUrl", data.settings.syncServerUrl)
                 put("syncServerToken", data.settings.syncServerToken)
+                put("syncRoomId", data.settings.syncRoomId)
                 put("syncUpdatedAt", data.settings.syncUpdatedAt)
+                put("autoCheckUpdate", data.settings.autoCheckUpdate)
+                put("pcRelayHost", data.settings.pcRelayHost)
             })
 
             val tmp = File(context.filesDir, "$FILE_NAME.tmp")

@@ -21,18 +21,13 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.HttpURLConnection
-import java.net.Inet4Address
-import java.net.InetAddress
-import java.net.NetworkInterface
 import java.net.URL
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal object AiSyncSerializer {
@@ -46,35 +41,14 @@ internal object AiSyncSerializer {
         return created
     }
 
-    fun getLocalIpv4(): String {
-        return runCatching {
-            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching ""
-            while (ifaces.hasMoreElements()) {
-                val nif = ifaces.nextElement()
-                if (!nif.isUp || nif.isLoopback) continue
-                val addrs = nif.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val host = addr.hostAddress.orEmpty()
-                        if (host.startsWith("192.168.") || host.startsWith("10.") || host.startsWith("172.")) {
-                            return@runCatching host
-                        }
-                    }
-                }
-            }
-            ""
-        }.getOrDefault("")
-    }
-
     fun buildSyncJson(data: AiAppStateData, deviceId: String): String {
         val s = data.settings
         val root = JSONObject()
-        root.put("schema", 1)
+        root.put("schema", 2)
         root.put("deviceId", deviceId)
         root.put("updatedAt", s.syncUpdatedAt)
 
-        // 同步项勾选状态本身也会同步给其他设备
+        // 勾选/关闭的同步开关本身也随云端同步到所有设备
         root.put("syncFlags", JSONObject().apply {
             put("syncEnabled", s.syncEnabled)
             put("syncProviders", s.syncProviders)
@@ -164,7 +138,6 @@ internal object AiSyncSerializer {
             val fParams = flags?.optBoolean("syncParams", nextSettings.syncParams) ?: nextSettings.syncParams
             val fEnabled = flags?.optBoolean("syncEnabled", nextSettings.syncEnabled) ?: nextSettings.syncEnabled
 
-            // 同步对方的勾选/关闭状态
             nextSettings = nextSettings.copy(
                 syncEnabled = fEnabled,
                 syncProviders = fProviders,
@@ -257,7 +230,6 @@ internal object AiSyncSerializer {
                 }
             }
 
-            // 如果同步了服务商，顺手把当前会话对齐到首个有效服务商（若原服务商已不存在）
             val validIds = nextProviders.map { it.id }.toSet()
             val primaryProv = nextProviders.firstOrNull { it.apiKey.isNotBlank() } ?: nextProviders.first()
             val nextSessions = local.sessions.map { sess ->
@@ -277,259 +249,184 @@ internal object AiSyncSerializer {
     }
 }
 
-internal class AiLanSyncEngine(
+/**
+ * 纯云端中转跨网自动同步引擎：
+ * - 不限制局域网/同一 Wi-Fi，任何手机开流量或异地 Wi-Fi 打开即自动检测云端最新配置
+ * - 支持自定义云端中转地址（Cloudflare Worker / 自建 HTTP PUT+GET 接口）或 GitHub Gist API
+ */
+internal class AiCloudSyncEngine(
     private val deviceId: String,
-    private val httpPort: Int = 8766,
-    private val udpPort: Int = 8767,
     private val getLatestData: () -> AiAppStateData,
     private val onRemoteStateReceived: (String, String) -> Unit
 ) {
     private val running = AtomicBoolean(false)
-    @Volatile
-    private var udpSocket: DatagramSocket? = null
-    val peers = ConcurrentHashMap<String, Long>() // peerIp -> lastSeenMs
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
         Thread({
             try {
-                val sock = DatagramSocket(null).apply {
-                    reuseAddress = true
-                    broadcast = true
-                    bind(java.net.InetSocketAddress(udpPort))
-                }
-                udpSocket = sock
-                val buf = ByteArray(2048)
+                // 启动后立刻检测一次云端中转
+                Thread.sleep(700L)
                 while (running.get()) {
-                    val pkt = DatagramPacket(buf, buf.size)
-                    try {
-                        sock.receive(pkt)
-                    } catch (_: Throwable) {
-                        break
+                    val data = getLatestData()
+                    val url = data.settings.syncServerUrl.trim()
+                    if (data.settings.syncEnabled && url.isNotEmpty()) {
+                        pullFromCloud(
+                            rawUrl = url,
+                            token = data.settings.syncServerToken.trim(),
+                            roomId = data.settings.syncRoomId.trim().ifBlank { "default" }
+                        )
                     }
-                    val peerIp = pkt.address?.hostAddress.orEmpty()
-                    val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
-                    handleUdpMessage(peerIp, msg)
+                    // 每 30 秒轻量轮询一次云端中转
+                    for (i in 0 until 30) {
+                        if (!running.get()) break
+                        Thread.sleep(1000L)
+                    }
                 }
             } catch (_: Throwable) {
-            } finally {
-                stop()
             }
-        }, "AiChat-UdpSync").start()
-
-        // 启动后主动探测一次同局域网设备并拉取最新配置
-        Thread({
-            runCatching {
-                Thread.sleep(600)
-                broadcastPacket("HELLO", getLatestData().settings.syncUpdatedAt)
-                val url = getLatestData().settings.syncServerUrl.trim()
-                if (url.isNotEmpty() && getLatestData().settings.syncEnabled) {
-                    pullFromCloud(url, getLatestData().settings.syncServerToken.trim())
-                }
-            }
-        }, "AiChat-SyncBoot").start()
+        }, "AiChat-CloudSync").start()
     }
 
     fun stop() {
         running.set(false)
-        runCatching { udpSocket?.close() }
-        udpSocket = null
     }
 
-    private fun handleUdpMessage(peerIp: String, raw: String) {
-        if (peerIp.isBlank()) return
-        val localIp = AiSyncSerializer.getLocalIpv4()
-        if (peerIp == localIp) return
-        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
-        val remoteDev = obj.optString("deviceId", "")
-        if (remoteDev.isBlank() || remoteDev == deviceId) return
-        val remotePort = obj.optInt("port", httpPort)
-        val remoteTs = obj.optLong("updatedAt", 0L)
-        val kind = obj.optString("type", "")
+    private fun isGitHubGistUrl(url: String): Boolean =
+        url.contains("api.github.com/gists/", ignoreCase = true)
 
-        peers[peerIp] = System.currentTimeMillis()
-        val local = getLatestData()
-
-        if (kind == "HELLO") {
-            if (local.settings.syncUpdatedAt > 0L) {
-                sendUnicast(peerIp, "ANNOUNCE", local.settings.syncUpdatedAt)
-            }
-        }
-        if (local.settings.syncEnabled && remoteTs > local.settings.syncUpdatedAt) {
-            Thread({
-                fetchFromPeer(peerIp, remotePort)
-            }, "AiChat-PullPeer").start()
-        }
+    private fun resolveCustomUrl(rawUrl: String, roomId: String): String {
+        if (isGitHubGistUrl(rawUrl)) return rawUrl
+        val sep = if (rawUrl.contains("?")) "&" else "?"
+        val enc = runCatching { URLEncoder.encode(roomId, "UTF-8") }.getOrDefault(roomId)
+        return "${rawUrl}${sep}room=$enc"
     }
 
-    fun pushToAll(data: AiAppStateData, onDone: ((String) -> Unit)? = null) {
+    fun pushToCloudAsync(data: AiAppStateData, onDone: ((String) -> Unit)? = null) {
         Thread({
+            val url = data.settings.syncServerUrl.trim()
+            if (url.isEmpty()) {
+                onDone?.invoke("请先填入云端中转地址")
+                return@Thread
+            }
+            val token = data.settings.syncServerToken.trim()
+            val roomId = data.settings.syncRoomId.trim().ifBlank { "default" }
             val payload = AiSyncSerializer.buildSyncJson(data, deviceId)
-            broadcastPacket("ANNOUNCE", data.settings.syncUpdatedAt)
-            var lanOk = 0
-            val activePeers = peers.keys.toList()
-            for (ip in activePeers) {
-                if (postToPeer(ip, httpPort, payload)) lanOk++
+            val err = pushToCloud(url, token, roomId, payload)
+            if (err == null) {
+                onDone?.invoke("☁ 已上传到云端中转，其他手机打开将自动同步")
+            } else {
+                onDone?.invoke("云端上传失败：$err")
             }
-            var cloudStatus = ""
-            val url = data.settings.syncServerUrl.trim()
-            if (url.isNotEmpty()) {
-                val ok = pushToCloud(url, data.settings.syncServerToken.trim(), payload)
-                cloudStatus = if (ok) " · 云端已上传" else " · 云端上传失败"
-            }
-            onDone?.invoke("已广播同步 (直推 $lanOk 台局域网设备$cloudStatus)")
-        }, "AiChat-PushAll").start()
+        }, "AiChat-CloudPush").start()
     }
 
-    fun pullFromAll(data: AiAppStateData, onDone: ((String) -> Unit)? = null) {
+    fun pullFromCloudAsync(data: AiAppStateData, force: Boolean = false, onDone: ((String) -> Unit)? = null) {
         Thread({
-            broadcastPacket("HELLO", data.settings.syncUpdatedAt)
-            var pulled = 0
-            for (ip in peers.keys.toList()) {
-                if (fetchFromPeer(ip, httpPort)) pulled++
-            }
             val url = data.settings.syncServerUrl.trim()
-            var cloudOk = false
-            if (url.isNotEmpty()) {
-                cloudOk = pullFromCloud(url, data.settings.syncServerToken.trim())
+            if (url.isEmpty()) {
+                onDone?.invoke("请先填入云端中转地址")
+                return@Thread
             }
-            onDone?.invoke(
-                when {
-                    cloudOk -> "已从云端拉取最新配置"
-                    pulled > 0 -> "已从局域网设备检查同步 ($pulled 台)"
-                    else -> "已向局域网广播查找设备，如其他手机在线将自动同步"
-                }
-            )
-        }, "AiChat-PullAll").start()
+            val token = data.settings.syncServerToken.trim()
+            val roomId = data.settings.syncRoomId.trim().ifBlank { "default" }
+            val (ok, msg) = pullFromCloud(url, token, roomId, force)
+            onDone?.invoke(if (ok) msg else "云端拉取提示：$msg")
+        }, "AiChat-CloudPull").start()
     }
 
-    private fun broadcastPacket(type: String, updatedAt: Long) {
-        runCatching {
-            val payload = JSONObject().apply {
-                put("type", type)
-                put("deviceId", deviceId)
-                put("port", httpPort)
-                put("updatedAt", updatedAt)
-            }.toString().toByteArray(Charsets.UTF_8)
-            DatagramSocket().use { ds ->
-                ds.broadcast = true
-                val bcast = InetAddress.getByName("255.255.255.255")
-                ds.send(DatagramPacket(payload, payload.size, bcast, udpPort))
-                val localIp = AiSyncSerializer.getLocalIpv4()
-                val parts = localIp.split(".")
-                if (parts.size == 4) {
-                    val sub = InetAddress.getByName("${parts[0]}.${parts[1]}.${parts[2]}.255")
-                    ds.send(DatagramPacket(payload, payload.size, sub, udpPort))
-                }
-            }
-        }
-    }
-
-    private fun sendUnicast(ip: String, type: String, updatedAt: Long) {
-        runCatching {
-            val payload = JSONObject().apply {
-                put("type", type)
-                put("deviceId", deviceId)
-                put("port", httpPort)
-                put("updatedAt", updatedAt)
-            }.toString().toByteArray(Charsets.UTF_8)
-            DatagramSocket().use { ds ->
-                ds.send(DatagramPacket(payload, payload.size, InetAddress.getByName(ip), udpPort))
-            }
-        }
-    }
-
-    private fun fetchFromPeer(ip: String, port: Int): Boolean {
+    private fun pushToCloud(rawUrl: String, token: String, roomId: String, json: String): String? {
         return runCatching {
-            val conn = (URL("http://$ip:$port/sync_state").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 2500
-                readTimeout = 4000
+            val isGist = isGitHubGistUrl(rawUrl)
+            val targetUrl = resolveCustomUrl(rawUrl, roomId)
+            val bodyStr = if (isGist) {
+                val fileName = "aichat_sync_${roomId.replace(Regex("[^A-Za-z0-9_-]"), "_")}.json"
+                JSONObject().apply {
+                    put("files", JSONObject().apply {
+                        put(fileName, JSONObject().apply {
+                            put("content", json)
+                        })
+                    })
+                }.toString()
+            } else {
+                json
             }
-            try {
-                if (conn.responseCode in 200..299) {
-                    val text = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
-                    if (text.startsWith("{")) {
-                        onRemoteStateReceived(text, "局域网 $ip")
-                        true
-                    } else false
-                } else false
-            } finally {
-                conn.disconnect()
-            }
-        }.getOrDefault(false)
-    }
-
-    private fun postToPeer(ip: String, port: Int, json: String): Boolean {
-        return runCatching {
-            val bytes = json.toByteArray(Charsets.UTF_8)
-            val conn = (URL("http://$ip:$port/sync_push").openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 2500
-                readTimeout = 4000
+            val bytes = bodyStr.toByteArray(Charsets.UTF_8)
+            val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = if (isGist) "PATCH" else "PUT"
+                connectTimeout = 8000
+                readTimeout = 10000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            }
-            try {
-                conn.outputStream.use { it.write(bytes) }
-                conn.responseCode in 200..299
-            } finally {
-                conn.disconnect()
-            }
-        }.getOrDefault(false)
-    }
-
-    private fun pushToCloud(url: String, token: String, json: String): Boolean {
-        return runCatching {
-            val bytes = json.toByteArray(Charsets.UTF_8)
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "PUT"
-                connectTimeout = 6000
-                readTimeout = 8000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("X-Sync-Room", roomId)
+                if (isGist) {
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                }
                 if (token.isNotBlank()) {
                     setRequestProperty("Authorization", "Bearer $token")
                 }
             }
             try {
                 conn.outputStream.use { it.write(bytes) }
-                conn.responseCode in 200..299
+                val code = conn.responseCode
+                if (code in 200..299) null else "HTTP $code"
             } finally {
                 conn.disconnect()
             }
-        }.getOrDefault(false)
+        }.getOrElse { it.message ?: "网络异常" }
     }
 
-    private fun pullFromCloud(url: String, token: String): Boolean {
+    private fun pullFromCloud(
+        rawUrl: String,
+        token: String,
+        roomId: String,
+        force: Boolean = false
+    ): Pair<Boolean, String> {
         return runCatching {
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            val isGist = isGitHubGistUrl(rawUrl)
+            val targetUrl = resolveCustomUrl(rawUrl, roomId)
+            val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 8000
+                connectTimeout = 8000
+                readTimeout = 10000
+                setRequestProperty("X-Sync-Room", roomId)
+                if (isGist) {
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                }
                 if (token.isNotBlank()) {
                     setRequestProperty("Authorization", "Bearer $token")
                 }
             }
             try {
-                if (conn.responseCode in 200..299) {
-                    val text = conn.inputStream.bufferedReader(Charsets.UTF_8).readText().trim()
-                    if (text.startsWith("{")) {
-                        onRemoteStateReceived(text, "云端服务器")
-                        true
-                    } else false
-                } else false
+                val code = conn.responseCode
+                if (code !in 200..299) return@runCatching false to "HTTP $code"
+                val text = conn.inputStream.bufferedReader(Charsets.UTF_8).readText().trim()
+                val syncJson = if (isGist) {
+                    val fileName = "aichat_sync_${roomId.replace(Regex("[^A-Za-z0-9_-]"), "_")}.json"
+                    val root = JSONObject(text)
+                    val files = root.optJSONObject("files")
+                    val target = files?.optJSONObject(fileName)
+                        ?: files?.keys()?.let { ks -> if (ks.hasNext()) files.optJSONObject(ks.next()) else null }
+                    target?.optString("content", "").orEmpty().trim()
+                } else {
+                    text
+                }
+                if (syncJson.startsWith("{")) {
+                    onRemoteStateReceived(syncJson, if (force) "云端手动拉取" else "云端中转")
+                    true to "☁ 已检测云端最新配置"
+                } else {
+                    false to "云端暂无同步记录"
+                }
             } finally {
                 conn.disconnect()
             }
-        }.getOrDefault(false)
+        }.getOrElse { false to (it.message ?: "连接失败") }
     }
 }
 
 @Composable
 internal fun SyncSettingsDialog(
     settings: AiGlobalSettings,
-    peerCount: Int,
     onDismiss: () -> Unit,
     onSaveAndUpload: (AiGlobalSettings) -> Unit,
     onPullNow: (AiGlobalSettings) -> Unit
@@ -542,8 +439,8 @@ internal fun SyncSettingsDialog(
     var syncParams by remember { mutableStateOf(settings.syncParams) }
     var serverUrl by remember { mutableStateOf(settings.syncServerUrl) }
     var serverToken by remember { mutableStateOf(settings.syncServerToken) }
+    var roomId by remember { mutableStateOf(settings.syncRoomId.ifBlank { "default" }) }
 
-    val localIp = remember { AiSyncSerializer.getLocalIpv4().ifBlank { "未连 Wi-Fi" } }
     val lastTimeStr = remember(settings.syncUpdatedAt) {
         if (settings.syncUpdatedAt <= 0L) "尚未同步"
         else SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(settings.syncUpdatedAt))
@@ -558,6 +455,7 @@ internal fun SyncSettingsDialog(
         syncParams = syncParams,
         syncServerUrl = serverUrl.trim(),
         syncServerToken = serverToken.trim(),
+        syncRoomId = roomId.trim().ifBlank { "default" },
         syncUpdatedAt = if (bumpTime) System.currentTimeMillis() else settings.syncUpdatedAt
     )
 
@@ -568,7 +466,7 @@ internal fun SyncSettingsDialog(
         Surface(
             modifier = Modifier
                 .fillMaxWidth(0.92f)
-                .fillMaxHeight(0.84f),
+                .fillMaxHeight(0.86f),
             shape = RoundedCornerShape(18.dp),
             color = SurfaceDark
         ) {
@@ -583,7 +481,7 @@ internal fun SyncSettingsDialog(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        "☁ 多设备自动同步",
+                        "☁ 云端中转跨网同步",
                         color = TextPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
@@ -591,9 +489,9 @@ internal fun SyncSettingsDialog(
                     SmallChipButton("关闭", ChipIdleBg, onDismiss)
                 }
 
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(4.dp))
                 Text(
-                    "本机: $localIp:8766 · 已发现局域网设备: $peerCount 台 · 上次: $lastTimeStr",
+                    "不限局域网/流量 · 打开即自动检测云端最新配置 · 上次: $lastTimeStr",
                     color = TextSecondary,
                     fontSize = 11.sp
                 )
@@ -605,14 +503,45 @@ internal fun SyncSettingsDialog(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    Text("云端中转器配置（所有手机填同一地址 + 房间号即可跨网自动互通）：", color = TextSecondary, fontSize = 11.sp)
+                    OutlinedTextField(
+                        value = serverUrl,
+                        onValueChange = { serverUrl = it },
+                        label = { Text("云端中转 URL（自建 Worker 或 GitHub Gist API）", fontSize = 11.sp) },
+                        singleLine = true,
+                        colors = darkFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = roomId,
+                            onValueChange = { roomId = it },
+                            label = { Text("同步房间号", fontSize = 11.sp) },
+                            singleLine = true,
+                            colors = darkFieldColors(),
+                            modifier = Modifier.weight(0.45f)
+                        )
+                        OutlinedTextField(
+                            value = serverToken,
+                            onValueChange = { serverToken = it },
+                            label = { Text("中转密钥/Token(可选)", fontSize = 11.sp) },
+                            singleLine = true,
+                            colors = darkFieldColors(),
+                            modifier = Modifier.weight(0.55f)
+                        )
+                    }
+
                     SyncSwitchRow(
-                        title = "开启自动上传 & 自动下载",
-                        desc = "任一设备改完自动同步全设备，且同步勾选开关本身也会跟着同步",
+                        title = "开启自动上传 & 打开自动下载",
+                        desc = "任一手机改完自动传云端，别的手机一打开就自动同步最新配置",
                         checked = syncEnabled,
                         onCheckedChange = { syncEnabled = it }
                     )
 
-                    Text("选择要同步的内容（关掉的项目不会覆盖其他设备）：", color = TextSecondary, fontSize = 11.sp)
+                    Text("勾选要同步的项目（勾选/关闭状态本身也会同步给其他手机）：", color = TextSecondary, fontSize = 11.sp)
 
                     SyncSwitchRow(
                         title = "API 接口、模型与密钥",
@@ -628,7 +557,7 @@ internal fun SyncSettingsDialog(
                     )
                     SyncSwitchRow(
                         title = "字号大小与正文/加粗粗细",
-                        desc = "同步实时调字的字号百分比、正文与加粗粗细",
+                        desc = "同步字号百分比、正文与加粗粗细（0%-150%）",
                         checked = syncTypography,
                         onCheckedChange = { syncTypography = it }
                     )
@@ -643,25 +572,6 @@ internal fun SyncSettingsDialog(
                         desc = "同步温度、上下文轮数、思考强度与相机预热",
                         checked = syncParams,
                         onCheckedChange = { syncParams = it }
-                    )
-
-                    Spacer(Modifier.height(4.dp))
-                    Text("跨网云端同步地址（可选，同 Wi-Fi 局域网留空即可自动互传）：", color = TextSecondary, fontSize = 11.sp)
-                    OutlinedTextField(
-                        value = serverUrl,
-                        onValueChange = { serverUrl = it },
-                        label = { Text("云端 JSON 接口 URL (支持 PUT/GET)", fontSize = 12.sp) },
-                        singleLine = true,
-                        colors = darkFieldColors(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = serverToken,
-                        onValueChange = { serverToken = it },
-                        label = { Text("云端 Token (可选)", fontSize = 12.sp) },
-                        singleLine = true,
-                        colors = darkFieldColors(),
-                        modifier = Modifier.fillMaxWidth()
                     )
                 }
 
@@ -680,7 +590,7 @@ internal fun SyncSettingsDialog(
                             .padding(vertical = 10.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("⬇ 立即拉取最新", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                        Text("⬇ 立即检测拉取", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                     }
                     Box(
                         modifier = Modifier
@@ -691,7 +601,7 @@ internal fun SyncSettingsDialog(
                             .padding(vertical = 10.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("⬆ 保存并上传全设备", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                        Text("⬆ 保存并上传云端", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                     }
                 }
             }
