@@ -112,6 +112,14 @@ internal data class AiAppStateData(
 internal object AiTemplates {
     fun providerTemplates(): List<AiProvider> = listOf(
         AiProvider(
+            id = "tpl_omniai",
+            name = "OmniAI (Responses)",
+            protocol = ApiProtocol.OPENAI_RESPONSES,
+            baseUrl = "https://sub.omniai.cc/v1",
+            defaultModel = "gpt-6.3-astra",
+            models = listOf("gpt-6.3-astra", "gpt-6.1-sol", "gpt-5.2")
+        ),
+        AiProvider(
             id = "tpl_openminds",
             name = "OpenMinds (Responses)",
             protocol = ApiProtocol.OPENAI_RESPONSES,

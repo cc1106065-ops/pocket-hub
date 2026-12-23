@@ -138,6 +138,8 @@ internal fun AiChatRootScreen() {
     var showModelDialog by remember { mutableStateOf(false) }
     var showAssistantDialog by remember { mutableStateOf(false) }
     var showParamsDialog by remember { mutableStateOf(false) }
+    var showTopMenu by remember { mutableStateOf(false) }
+    var showLiveFontPanel by remember { mutableStateOf(false) }
 
     val voiceHelper = remember { AiVoiceHelper(ctx) }
     var isVoiceListening by remember { mutableStateOf(false) }
@@ -299,6 +301,129 @@ internal fun AiChatRootScreen() {
     fun updateSession(sessionId: String, transform: (ChatSession) -> ChatSession) {
         val nextSessions = appData.sessions.map { if (it.id == sessionId) transform(it) else it }
         persist(appData.copy(sessions = nextSessions))
+    }
+
+    val latestLanApply by rememberUpdatedState(newValue = { params: Map<String, String> ->
+        val baseUrl = params["base_url"].orEmpty().trim()
+        val apiKey = params["api_key"].orEmpty().trim()
+        val protoStr = params["api_protocol"].orEmpty().trim().uppercase()
+        val model = params["model"].orEmpty().trim()
+        val provName = params["name"].orEmpty().trim()
+        val voiceKey = params["voice_key"].orEmpty().trim()
+        val voiceEngine = params["voice_engine"].orEmpty().trim().uppercase()
+
+        var count = 0
+        if (baseUrl.isNotEmpty()) count++
+        if (apiKey.isNotEmpty()) count++
+        if (protoStr.isNotEmpty()) count++
+        if (model.isNotEmpty()) count++
+        if (provName.isNotEmpty()) count++
+        if (voiceKey.isNotEmpty()) count++
+        if (voiceEngine in listOf("SILICON_SENSEVOICE", "GROQ_WHISPER", "SYSTEM")) count++
+
+        if (count > 0) {
+            val parsedProto = when (protoStr) {
+                "OPENAI_RESPONSES", "RESPONSES" -> ApiProtocol.OPENAI_RESPONSES
+                "GEMINI" -> ApiProtocol.GEMINI
+                "OPENAI", "CHAT" -> ApiProtocol.OPENAI
+                else -> null
+            }
+            val normBase = baseUrl.trimEnd('/')
+            val currentList = appData.providers
+            val matchIdx = when {
+                normBase.isNotEmpty() -> currentList.indexOfFirst { it.baseUrl.trim().trimEnd('/').equals(normBase, ignoreCase = true) }
+                provName.isNotEmpty() -> currentList.indexOfFirst { it.name.trim().equals(provName, ignoreCase = true) }
+                else -> currentList.indexOfFirst { it.id == activeProvider.id }
+            }
+
+            val updatedProviders: List<AiProvider>
+            val targetProvider: AiProvider
+            if (matchIdx >= 0) {
+                val old = currentList[matchIdx]
+                val newModels = if (model.isNotEmpty()) (listOf(model) + old.models).distinct() else old.models
+                targetProvider = old.copy(
+                    name = if (provName.isNotEmpty()) provName else old.name,
+                    protocol = parsedProto ?: old.protocol,
+                    baseUrl = if (baseUrl.isNotEmpty()) baseUrl else old.baseUrl,
+                    apiKey = if (apiKey.isNotEmpty()) apiKey else old.apiKey,
+                    defaultModel = if (model.isNotEmpty()) model else old.defaultModel,
+                    models = newModels,
+                    enabled = true
+                )
+                updatedProviders = currentList.mapIndexed { idx, p -> if (idx == matchIdx) targetProvider else p }
+            } else {
+                val autoName = provName.ifBlank {
+                    runCatching { Uri.parse(baseUrl).host.orEmpty() }.getOrDefault("").ifBlank { "无线推送服务商" }
+                }
+                val defModel = model.ifBlank { "gpt-6.3-astra" }
+                targetProvider = AiProvider(
+                    id = "p_lan_" + UUID.randomUUID().toString().take(6),
+                    name = autoName,
+                    protocol = parsedProto ?: ApiProtocol.OPENAI_RESPONSES,
+                    baseUrl = baseUrl,
+                    apiKey = apiKey,
+                    defaultModel = defModel,
+                    models = listOf(defModel),
+                    enabled = true
+                )
+                updatedProviders = listOf(targetProvider) + currentList
+            }
+
+            var nextSettings = appData.settings
+            if (voiceKey.isNotEmpty()) {
+                nextSettings = nextSettings.copy(voiceApiKey = voiceKey)
+            }
+            if (voiceEngine in listOf("SILICON_SENSEVOICE", "GROQ_WHISPER", "SYSTEM")) {
+                nextSettings = nextSettings.copy(voiceEngine = voiceEngine)
+            }
+            val nextModel = model.ifBlank { targetProvider.defaultModel }
+            val nextSessions = appData.sessions.map { s ->
+                if (s.id == currentSession.id) {
+                    s.copy(providerId = targetProvider.id, modelName = nextModel)
+                } else {
+                    s
+                }
+            }
+            persist(
+                appData.copy(
+                    providers = updatedProviders,
+                    sessions = nextSessions,
+                    settings = nextSettings
+                )
+            )
+            if (apiKey.isNotEmpty()) {
+                runCatching {
+                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("api_key", apiKey))
+                }
+            }
+            Toast.makeText(
+                ctx,
+                "已收到8766无线配置（${count}项），已切换到 ${targetProvider.name} · ${nextModel}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        count
+    })
+
+    DisposableEffect(Unit) {
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        val server = AiLanConfigServer(8766) { params ->
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var savedCount = 0
+            mainHandler.post {
+                try {
+                    savedCount = latestLanApply(params)
+                } catch (_: Throwable) {
+                } finally {
+                    latch.countDown()
+                }
+            }
+            runCatching { latch.await(4, java.util.concurrent.TimeUnit.SECONDS) }
+            savedCount
+        }
+        server.start()
+        onDispose { server.stop() }
     }
 
     fun createNewSession(assistantId: String = activeAssistant.id) {
@@ -605,7 +730,7 @@ internal fun AiChatRootScreen() {
                             Spacer(Modifier.width(8.dp))
                             Column {
                                 Text("AI软件", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                Text("v1.7.3 · 云端语音修复", color = TextSecondary, fontSize = 10.sp)
+                                Text("v1.7.5 · 极简红绿灯+实时调字+8766推送", color = TextSecondary, fontSize = 10.sp)
                             }
                         }
                         SmallChipButton("＋ 新对话", AccentBlue) {
@@ -802,73 +927,138 @@ internal fun AiChatRootScreen() {
         Scaffold(
             containerColor = BgDark,
             topBar = {
+                val statusLightColor = when {
+                    activeProvider.apiKey.isBlank() -> Color(0xFFEF4444)
+                    isGenerating -> Color(0xFFF59E0B)
+                    else -> Color(0xFF22C55E)
+                }
+                val micLightColor = if (isVoiceListening || isVoiceTranscribing) Color(0xFFEF4444) else Color(0xFF22C55E)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(BgDark)
                         .statusBarsPadding()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .clickable { scope.launch { drawerState.open() } },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            "=",
-                            color = TextPrimary,
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Normal
-                        )
+                    // 左上角：小破手机同款红绿灯状态圆点 + 紧凑下拉小方块 [▾]
+                    Box {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(12.dp)
+                                    .clip(CircleShape)
+                                    .background(statusLightColor)
+                                    .clickable {
+                                        val msg = when {
+                                            activeProvider.apiKey.isBlank() -> "当前服务商未配置 API Key（红灯）"
+                                            isGenerating -> "AI 正在回复中（黄灯）"
+                                            else -> "就绪：${activeProvider.name} · $activeModel（绿灯）"
+                                        }
+                                        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(CardDark)
+                                    .border(1.dp, BorderDark, RoundedCornerShape(7.dp))
+                                    .clickable { showTopMenu = true },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("▾", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = showTopMenu,
+                            onDismissRequest = { showTopMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("📂 历史对话与侧边栏") },
+                                onClick = {
+                                    showTopMenu = false
+                                    scope.launch { drawerState.open() }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("＋ 新建对话") },
+                                onClick = {
+                                    showTopMenu = false
+                                    createNewSession()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (compareEnabled && compareTargets.size >= 2)
+                                            "🤖 模型：一问多答 (${compareTargets.size})"
+                                        else
+                                            "🤖 切换模型 ($activeModel)"
+                                    )
+                                },
+                                onClick = {
+                                    showTopMenu = false
+                                    showModelDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("🎨 实时调字体 / 粗细（边看边调）") },
+                                onClick = {
+                                    showTopMenu = false
+                                    showLiveFontPanel = !showLiveFontPanel
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("🔑 服务商与 API 密钥") },
+                                onClick = {
+                                    showTopMenu = false
+                                    showProvidersDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("🧠 切换助手 (${activeAssistant.name})") },
+                                onClick = {
+                                    showTopMenu = false
+                                    showAssistantDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("⚙ 语音 API 与完整设置") },
+                                onClick = {
+                                    showTopMenu = false
+                                    showParamsDialog = true
+                                }
+                            )
+                        }
                     }
 
-                    Spacer(Modifier.width(6.dp))
-
-                    Row(
+                    // 右上角：麦克风红绿灯指示圆点（绿=安全已释放，红=正在录音占用）
+                    Box(
                         modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { showModelDialog = true }
-                            .padding(horizontal = 6.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            if (compareEnabled && compareTargets.size >= 2) {
-                                "一问多答 (${compareTargets.size})"
-                            } else {
-                                activeModel
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                val micTip = if (isVoiceListening || isVoiceTranscribing) {
+                                    "麦克风正在录音/转写中（红灯）"
+                                } else {
+                                    "麦克风已安全释放（绿灯）· 引擎: ${appData.settings.voiceEngine}"
+                                }
+                                Toast.makeText(ctx, micTip, Toast.LENGTH_SHORT).show()
                             },
-                            color = TextPrimary,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(12.dp)
+                                .clip(CircleShape)
+                                .background(micLightColor)
                         )
-                        Text(" ▾", color = TextSecondary, fontSize = 14.sp)
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .clickable { createNewSession() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("✎", color = TextPrimary, fontSize = 18.sp)
-                    }
-                    Spacer(Modifier.width(2.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .clickable { showParamsDialog = true },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("···", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             },
@@ -881,37 +1071,78 @@ internal fun AiChatRootScreen() {
                         .imePadding()
                         .padding(horizontal = 14.dp, vertical = 8.dp)
                 ) {
-                    if (showAttachMenu) {
-                        Row(
+                    // 边看聊天边实时调节字体大小、正文字重、加粗字重（不遮挡上方聊天正文）
+                    if (showLiveFontPanel) {
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                                .padding(bottom = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                .padding(bottom = 8.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(CardDark)
+                                .border(1.dp, BorderDark, RoundedCornerShape(16.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            SmallChipButton("📷 拍照连拍", AccentTeal) {
-                                showAttachMenu = false
-                                if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                                    showCameraOverlay = true
-                                } else {
-                                    cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "实时调字 · 字号 ${appData.settings.fontScalePct}% / 正文 ${appData.settings.bodyFontWeight} / 加粗 ${appData.settings.boldFontWeight}",
+                                    color = TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    SmallChipButton(if (appData.settings.darkMode) "☀ 白天" else "🌙 夜间", ChipIdleBg) {
+                                        val nextDark = !appData.settings.darkMode
+                                        aiIsDarkTheme = nextDark
+                                        persist(appData.copy(settings = appData.settings.copy(darkMode = nextDark)))
+                                    }
+                                    SmallChipButton("完成", AccentBlue) {
+                                        showLiveFontPanel = false
+                                    }
                                 }
                             }
-                            SmallChipButton("🖼 图片", Color(0xFF334155)) {
-                                showAttachMenu = false
-                                imagePicker.launch("image/*")
+                            Slider(
+                                value = appData.settings.fontScalePct.toFloat().coerceIn(70f, 160f),
+                                onValueChange = { v ->
+                                    val pct = (kotlin.math.round(v / 5f) * 5).toInt().coerceIn(70, 160)
+                                    if (pct != appData.settings.fontScalePct) {
+                                        persist(appData.copy(settings = appData.settings.copy(fontScalePct = pct)))
+                                    }
+                                },
+                                valueRange = 70f..160f,
+                                modifier = Modifier.fillMaxWidth().height(26.dp)
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("正文:", color = TextSecondary, fontSize = 11.sp)
+                                listOf(300 to "细", 400 to "常规", 500 to "中", 600 to "半粗", 700 to "粗").forEach { (w, lbl) ->
+                                    val sel = appData.settings.bodyFontWeight == w
+                                    SmallChipButton(lbl, if (sel) AccentBlue else ChipIdleBg) {
+                                        aiBodyFontWeight = w
+                                        persist(appData.copy(settings = appData.settings.copy(bodyFontWeight = w)))
+                                    }
+                                }
                             }
-                            SmallChipButton("📎 文件", Color(0xFF334155)) {
-                                showAttachMenu = false
-                                filePicker.launch("*/*")
-                            }
-                            SmallChipButton("⚙ 字体/粗细", AccentBlue) {
-                                showAttachMenu = false
-                                showParamsDialog = true
-                            }
-                            SmallChipButton("🤖 助手", Color(0xFF334155)) {
-                                showAttachMenu = false
-                                showAssistantDialog = true
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("加粗:", color = TextSecondary, fontSize = 11.sp)
+                                listOf(600 to "半粗", 700 to "粗", 800 to "特粗", 900 to "超粗").forEach { (w, lbl) ->
+                                    val sel = appData.settings.boldFontWeight == w
+                                    SmallChipButton(lbl, if (sel) AccentTeal else ChipIdleBg) {
+                                        aiBoldFontWeight = w
+                                        persist(appData.copy(settings = appData.settings.copy(boldFontWeight = w)))
+                                    }
+                                }
                             }
                         }
                     }
@@ -983,29 +1214,118 @@ internal fun AiChatRootScreen() {
                             .padding(start = 8.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .clickable {
-                                    if (isVoiceListening) {
+                        if (isVoiceListening) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
                                         voiceHelper.cancel()
                                         isVoiceListening = false
-                                    } else {
-                                        showAttachMenu = !showAttachMenu
-                                        if (showAttachMenu) {
-                                            FastCameraPool.schedulePrewarm(ctx, 0L)
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("×", color = TextPrimary, fontSize = 23.sp, fontWeight = FontWeight.Light)
+                            }
+                        } else {
+                            // 左下角：一键相机连拍直达按钮
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(AccentTeal.copy(alpha = 0.16f))
+                                    .clickable {
+                                        FastCameraPool.schedulePrewarm(ctx, 0L)
+                                        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                                            showCameraOverlay = true
+                                        } else {
+                                            cameraPermLauncher.launch(Manifest.permission.CAMERA)
                                         }
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                if (showAttachMenu || isVoiceListening) "×" else "+",
-                                color = TextPrimary,
-                                fontSize = 23.sp,
-                                fontWeight = FontWeight.Light
-                            )
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Canvas(modifier = Modifier.size(19.dp)) {
+                                    val w = size.width
+                                    val h = size.height
+                                    val sw = 1.8.dp.toPx()
+                                    drawRoundRect(
+                                        color = AccentTeal,
+                                        topLeft = Offset(w * 0.08f, h * 0.24f),
+                                        size = Size(w * 0.84f, h * 0.62f),
+                                        cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
+                                        style = Stroke(width = sw)
+                                    )
+                                    drawRoundRect(
+                                        color = AccentTeal,
+                                        topLeft = Offset(w * 0.34f, h * 0.10f),
+                                        size = Size(w * 0.32f, h * 0.14f),
+                                        cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+                                        style = Stroke(width = sw)
+                                    )
+                                    drawCircle(
+                                        color = AccentTeal,
+                                        radius = w * 0.18f,
+                                        center = Offset(w * 0.50f, h * 0.55f),
+                                        style = Stroke(width = sw)
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.width(4.dp))
+
+                            // 紧挨相机右边：紧凑小加号（点开弹出悬浮菜单，不再占一整行）
+                            Box {
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .clickable { showAttachMenu = true },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("+", color = TextPrimary, fontSize = 21.sp, fontWeight = FontWeight.Light)
+                                }
+
+                                DropdownMenu(
+                                    expanded = showAttachMenu,
+                                    onDismissRequest = { showAttachMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("🖼 选择图片") },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            imagePicker.launch("image/*")
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("📎 选择文件") },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            filePicker.launch("*/*")
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("🎨 实时调字体 / 粗细") },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            showLiveFontPanel = !showLiveFontPanel
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("🤖 切换助手") },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            showAssistantDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("⚙ 语音 API 与完整设置") },
+                                        onClick = {
+                                            showAttachMenu = false
+                                            showParamsDialog = true
+                                        }
+                                    )
+                                }
+                            }
                         }
 
                         Spacer(Modifier.width(4.dp))
