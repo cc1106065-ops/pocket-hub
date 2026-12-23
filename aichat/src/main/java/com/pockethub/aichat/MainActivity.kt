@@ -846,7 +846,7 @@ internal fun AiChatRootScreen() {
     val streamScrollConn = remember {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.Drag) {
+                if (source == NestedScrollSource.UserInput) {
                     if (available.y > 3f) {
                         autoFollowStream = false
                     } else if (available.y < -3f) {

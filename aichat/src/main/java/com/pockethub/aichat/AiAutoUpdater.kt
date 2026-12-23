@@ -49,11 +49,12 @@ internal object AiAutoUpdater {
 
     private const val REPO_LATEST_BASE = "https://github.com/cc1106065-ops/pocket-hub/releases/download/latest"
 
+    @Suppress("DEPRECATION")
     fun getLocalVersion(ctx: Context): Pair<String, Int> {
         return runCatching {
             val pi = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
             val vName = pi.versionName ?: "1.7.8"
-            val vCode = if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode.toInt() else @Suppress("DEPRECATION") pi.versionCode
+            val vCode = if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode.toInt() else pi.versionCode
             vName to vCode
         }.getOrDefault("1.7.8" to 19)
     }
@@ -109,13 +110,12 @@ internal object AiAutoUpdater {
 
         // 2. 没电脑或电脑无更新 -> 自动回退在线 GitHub Releases（直连 + 双镜像兜底）
         val candidates = listOf(
-            "🌐 GitHub 直连" to "$REPO_LATEST_BASE/version.json" to "$REPO_LATEST_BASE/AiChat.apk",
-            "🌐 gh-proxy 镜像" to "https://gh-proxy.com/$REPO_LATEST_BASE/version.json" to "https://gh-proxy.com/$REPO_LATEST_BASE/AiChat.apk",
-            "🌐 ghfast 镜像" to "https://ghfast.top/$REPO_LATEST_BASE/version.json" to "https://ghfast.top/$REPO_LATEST_BASE/AiChat.apk"
+            Triple("🌐 GitHub 直连", "$REPO_LATEST_BASE/version.json", "$REPO_LATEST_BASE/AiChat.apk"),
+            Triple("🌐 gh-proxy 镜像", "https://gh-proxy.com/$REPO_LATEST_BASE/version.json", "https://gh-proxy.com/$REPO_LATEST_BASE/AiChat.apk"),
+            Triple("🌐 ghfast 镜像", "https://ghfast.top/$REPO_LATEST_BASE/version.json", "https://ghfast.top/$REPO_LATEST_BASE/AiChat.apk")
         )
 
-        for ((meta, apkUrl) in candidates) {
-            val (label, verUrl) = meta
+        for ((label, verUrl, apkUrl) in candidates) {
             val obj = fetchJson(verUrl, timeoutMs = 4500) ?: continue
             val rCode = parseAiChatCode(obj)
             val rName = parseAiChatName(obj, rCode)
@@ -301,7 +301,7 @@ internal object AiAutoUpdater {
     fun launchSystemInstaller(ctx: Context, apkPath: String): Boolean {
         return runCatching {
             val file = File(apkPath)
-            if (!file.exists()) return false
+            if (!file.exists()) return@runCatching false
             val uri: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
             } else {

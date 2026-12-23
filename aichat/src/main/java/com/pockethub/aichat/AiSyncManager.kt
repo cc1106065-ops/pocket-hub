@@ -123,9 +123,9 @@ internal object AiSyncSerializer {
             val root = JSONObject(rawJson)
             val remoteDev = root.optString("deviceId", "")
             val remoteTs = root.optLong("updatedAt", 0L)
-            if (remoteTs <= 0L) return null
-            if (!force && remoteDev == localDeviceId) return null
-            if (!force && remoteTs <= local.settings.syncUpdatedAt) return null
+            if (remoteTs <= 0L) return@runCatching null
+            if (!force && remoteDev == localDeviceId) return@runCatching null
+            if (!force && remoteTs <= local.settings.syncUpdatedAt) return@runCatching null
 
             var nextSettings = local.settings.copy(syncUpdatedAt = remoteTs)
             var nextProviders = local.providers
