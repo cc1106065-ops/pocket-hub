@@ -32,8 +32,8 @@ import java.util.zip.ZipFile
 
 internal data class AiUpdateUiState(
     val phase: String = "IDLE", // IDLE, CHECKING, UP_TO_DATE, FOUND, DOWNLOADING, READY, ERROR
-    val localVersionName: String = "1.7.8",
-    val localVersionCode: Int = 19,
+    val localVersionName: String = "1.7.9",
+    val localVersionCode: Int = 20,
     val remoteVersionName: String = "",
     val remoteVersionCode: Int = 0,
     val channelLabel: String = "",
@@ -53,10 +53,10 @@ internal object AiAutoUpdater {
     fun getLocalVersion(ctx: Context): Pair<String, Int> {
         return runCatching {
             val pi = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
-            val vName = pi.versionName ?: "1.7.8"
+            val vName = pi.versionName ?: "1.7.9"
             val vCode = if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode.toInt() else pi.versionCode
             vName to vCode
-        }.getOrDefault("1.7.8" to 19)
+        }.getOrDefault("1.7.9" to 20)
     }
 
     private fun fetchJson(url: String, timeoutMs: Int): JSONObject? {
@@ -66,7 +66,7 @@ internal object AiAutoUpdater {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs + 2000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "AiChat-Updater/1.7.8")
+                setRequestProperty("User-Agent", "AiChat-Updater/1.7.9")
             }
             try {
                 if (conn.responseCode in 200..299) {
@@ -206,7 +206,7 @@ internal object AiAutoUpdater {
                     connectTimeout = 8000
                     readTimeout = 15000
                     instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "AiChat-Updater/1.7.8")
+                    setRequestProperty("User-Agent", "AiChat-Updater/1.7.9")
                 }
                 try {
                     if (conn.responseCode !in 200..299) {

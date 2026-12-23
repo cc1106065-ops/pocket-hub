@@ -1006,8 +1006,8 @@ internal fun ParamsTuningDialog(
     var effort by remember { mutableStateOf(settings.reasoningEffort) }
     var dark by remember { mutableStateOf(settings.darkMode) }
     var fontPct by remember { mutableIntStateOf(settings.fontScalePct.coerceIn(50, 150)) }
-    var bodyWeight by remember { mutableIntStateOf(settings.bodyFontWeight.coerceIn(300, 800)) }
-    var boldWeight by remember { mutableIntStateOf(settings.boldFontWeight.coerceIn(600, 900)) }
+    var bodyWeight by remember { mutableIntStateOf(settings.bodyFontWeight.coerceIn(300, 1200)) }
+    var boldWeight by remember { mutableIntStateOf(settings.boldFontWeight.coerceIn(300, 1200)) }
     var showReasoning by remember { mutableStateOf(settings.showReasoningDetails) }
     var camPrewarmMs by remember { mutableIntStateOf(settings.cameraPrewarmMs) }
     var voiceEngine by remember { mutableStateOf(settings.voiceEngine) }

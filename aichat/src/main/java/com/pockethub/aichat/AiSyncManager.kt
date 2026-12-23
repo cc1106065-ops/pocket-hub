@@ -66,7 +66,7 @@ internal object AiSyncSerializer {
                     put("name", p.name)
                     put("baseUrl", p.baseUrl)
                     put("apiKey", p.apiKey)
-                    put("apiProtocol", p.apiProtocol)
+                    put("protocol", p.protocol.name)
                     put("defaultModel", p.defaultModel)
                     put("models", JSONArray(p.models))
                     put("enabled", p.enabled)
@@ -169,7 +169,11 @@ internal object AiSyncSerializer {
                                 name = o.optString("name", "自定义接口"),
                                 baseUrl = o.optString("baseUrl", ""),
                                 apiKey = o.optString("apiKey", ""),
-                                apiProtocol = o.optString("apiProtocol", "OPENAI_CHAT"),
+                                protocol = when (o.optString("protocol", o.optString("apiProtocol", "OPENAI")).uppercase(Locale.US)) {
+                                    "GEMINI" -> ApiProtocol.GEMINI
+                                    "OPENAI_RESPONSES", "RESPONSES" -> ApiProtocol.OPENAI_RESPONSES
+                                    else -> ApiProtocol.OPENAI
+                                },
                                 defaultModel = defM,
                                 models = models,
                                 enabled = o.optBoolean("enabled", true)
@@ -307,16 +311,16 @@ internal class AiCloudSyncEngine(
             val url = data.settings.syncServerUrl.trim()
             if (url.isEmpty()) {
                 onDone?.invoke("请先填入云端中转地址")
-                return@Thread
-            }
-            val token = data.settings.syncServerToken.trim()
-            val roomId = data.settings.syncRoomId.trim().ifBlank { "default" }
-            val payload = AiSyncSerializer.buildSyncJson(data, deviceId)
-            val err = pushToCloud(url, token, roomId, payload)
-            if (err == null) {
-                onDone?.invoke("☁ 已上传到云端中转，其他手机打开将自动同步")
             } else {
-                onDone?.invoke("云端上传失败：$err")
+                val token = data.settings.syncServerToken.trim()
+                val roomId = data.settings.syncRoomId.trim().ifBlank { "default" }
+                val payload = AiSyncSerializer.buildSyncJson(data, deviceId)
+                val err = pushToCloud(url, token, roomId, payload)
+                if (err == null) {
+                    onDone?.invoke("☁ 已上传到云端中转，其他手机打开将自动同步")
+                } else {
+                    onDone?.invoke("云端上传失败：$err")
+                }
             }
         }, "AiChat-CloudPush").start()
     }
@@ -326,12 +330,12 @@ internal class AiCloudSyncEngine(
             val url = data.settings.syncServerUrl.trim()
             if (url.isEmpty()) {
                 onDone?.invoke("请先填入云端中转地址")
-                return@Thread
+            } else {
+                val token = data.settings.syncServerToken.trim()
+                val roomId = data.settings.syncRoomId.trim().ifBlank { "default" }
+                val (ok, msg) = pullFromCloud(url, token, roomId, force)
+                onDone?.invoke(if (ok) msg else "云端拉取提示：$msg")
             }
-            val token = data.settings.syncServerToken.trim()
-            val roomId = data.settings.syncRoomId.trim().ifBlank { "default" }
-            val (ok, msg) = pullFromCloud(url, token, roomId, force)
-            onDone?.invoke(if (ok) msg else "云端拉取提示：$msg")
         }, "AiChat-CloudPull").start()
     }
 
