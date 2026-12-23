@@ -101,7 +101,16 @@ internal data class AiGlobalSettings(
     val voiceEngine: String = "SILICON_SENSEVOICE",
     val voiceApiKey: String = "",
     val themePreset: String = "PURE_LIGHT",
-    val accentPreset: String = "SKY_BLUE"
+    val accentPreset: String = "SKY_BLUE",
+    val syncEnabled: Boolean = true,
+    val syncProviders: Boolean = true,
+    val syncVoice: Boolean = true,
+    val syncTypography: Boolean = true,
+    val syncTheme: Boolean = true,
+    val syncParams: Boolean = true,
+    val syncServerUrl: String = "",
+    val syncServerToken: String = "",
+    val syncUpdatedAt: Long = 0L
 )
 
 internal data class AiAppStateData(
@@ -373,14 +382,23 @@ internal object AiStore {
                 maxTokens = so.optInt("maxTokens", 4096),
                 darkMode = so.optBoolean("darkMode", false),
                 fontScalePct = so.optInt("fontScalePct", 100).coerceIn(60, 180),
-                bodyFontWeight = so.optInt("bodyFontWeight", 500).coerceIn(300, 900),
-                boldFontWeight = so.optInt("boldFontWeight", 900).coerceIn(300, 900),
+                bodyFontWeight = so.optInt("bodyFontWeight", 500).coerceIn(300, 1200),
+                boldFontWeight = so.optInt("boldFontWeight", 900).coerceIn(300, 1200),
                 showReasoningDetails = so.optBoolean("showReasoningDetails", true),
                 cameraPrewarmMs = so.optInt("cameraPrewarmMs", 500),
                 voiceEngine = so.optString("voiceEngine", "SILICON_SENSEVOICE").ifBlank { "SILICON_SENSEVOICE" },
                 voiceApiKey = so.optString("voiceApiKey", ""),
                 themePreset = so.optString("themePreset", "").ifBlank { if (so.optBoolean("darkMode", false)) "SLATE_DARK" else "PURE_LIGHT" },
-                accentPreset = so.optString("accentPreset", "SKY_BLUE").ifBlank { "SKY_BLUE" }
+                accentPreset = so.optString("accentPreset", "SKY_BLUE").ifBlank { "SKY_BLUE" },
+                syncEnabled = so.optBoolean("syncEnabled", true),
+                syncProviders = so.optBoolean("syncProviders", true),
+                syncVoice = so.optBoolean("syncVoice", true),
+                syncTypography = so.optBoolean("syncTypography", true),
+                syncTheme = so.optBoolean("syncTheme", true),
+                syncParams = so.optBoolean("syncParams", true),
+                syncServerUrl = so.optString("syncServerUrl", ""),
+                syncServerToken = so.optString("syncServerToken", ""),
+                syncUpdatedAt = so.optLong("syncUpdatedAt", 0L)
             )
             AiAppStateData(providers, assistants, sessions, settings)
         }.getOrElse {
@@ -482,6 +500,15 @@ internal object AiStore {
                 put("voiceApiKey", data.settings.voiceApiKey.trim())
                 put("themePreset", data.settings.themePreset)
                 put("accentPreset", data.settings.accentPreset)
+                put("syncEnabled", data.settings.syncEnabled)
+                put("syncProviders", data.settings.syncProviders)
+                put("syncVoice", data.settings.syncVoice)
+                put("syncTypography", data.settings.syncTypography)
+                put("syncTheme", data.settings.syncTheme)
+                put("syncParams", data.settings.syncParams)
+                put("syncServerUrl", data.settings.syncServerUrl)
+                put("syncServerToken", data.settings.syncServerToken)
+                put("syncUpdatedAt", data.settings.syncUpdatedAt)
             })
 
             val tmp = File(context.filesDir, "$FILE_NAME.tmp")

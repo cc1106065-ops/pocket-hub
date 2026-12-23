@@ -10,7 +10,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 internal class AiLanConfigServer(
     private val port: Int = 8766,
-    private val onPushConfig: (Map<String, String>) -> Int
+    private val onPushConfig: (Map<String, String>) -> Int,
+    private val onGetSyncState: () -> String = { "{}" },
+    private val onReceiveSyncPush: (String) -> Boolean = { false }
 ) {
     private val running = AtomicBoolean(false)
     @Volatile
@@ -79,7 +81,7 @@ internal class AiLanConfigServer(
                         contentLen = lines[i].substring(15).trim().toIntOrNull() ?: 0
                     }
                 }
-                val bodyCap = contentLen.coerceIn(0, 65536)
+                val bodyCap = contentLen.coerceIn(0, 524288)
                 val bodyBytes = ByteArray(bodyCap)
                 var got = 0
                 while (got < bodyCap) {
@@ -88,6 +90,26 @@ internal class AiLanConfigServer(
                     got += r
                 }
                 val body = String(bodyBytes, 0, got, Charsets.UTF_8).trim()
+
+                if (method == "GET" && path.startsWith("/sync_state")) {
+                    val jsonBytes = onGetSyncState().toByteArray(Charsets.UTF_8)
+                    val outHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${jsonBytes.size}\r\nConnection: close\r\n\r\n"
+                    socket.getOutputStream().write(outHdr.toByteArray(Charsets.US_ASCII))
+                    socket.getOutputStream().write(jsonBytes)
+                    socket.getOutputStream().flush()
+                    return@Thread
+                }
+
+                if (method == "POST" && path.startsWith("/sync_push")) {
+                    val applied = runCatching { onReceiveSyncPush(body) }.getOrDefault(false)
+                    val respText = if (applied) "SYNC_APPLIED" else "SYNC_IGNORED"
+                    val respBytes = respText.toByteArray(Charsets.UTF_8)
+                    val outHdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${respBytes.size}\r\nConnection: close\r\n\r\n"
+                    socket.getOutputStream().write(outHdr.toByteArray(Charsets.US_ASCII))
+                    socket.getOutputStream().write(respBytes)
+                    socket.getOutputStream().flush()
+                    return@Thread
+                }
 
                 if (method == "GET" && (path == "/" || path.startsWith("/index"))) {
                     val html = buildWebFormHtml().toByteArray(Charsets.UTF_8)

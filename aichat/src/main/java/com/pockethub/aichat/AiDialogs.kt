@@ -180,12 +180,12 @@ internal fun currentAiAccent(): AiAccentSpec =
     AI_ACCENT_PRESETS.firstOrNull { it.id == aiAccentPreset } ?: AI_ACCENT_PRESETS[0]
 
 internal fun weightToPct(w: Int): Int =
-    ((w.coerceIn(300, 900) - 300) / 6f).let { kotlin.math.round(it / 5f).toInt() * 5 }.coerceIn(0, 100)
+    ((w.coerceIn(300, 1200) - 300) / 6f).let { kotlin.math.round(it / 5f).toInt() * 5 }.coerceIn(0, 150)
 
 internal fun pctToWeight(pct: Int): Int =
-    (300 + pct.coerceIn(0, 100) * 6).coerceIn(300, 900)
+    (300 + pct.coerceIn(0, 150) * 6).coerceIn(300, 1200)
 
-internal fun toComposeFontWeight(w: Int): FontWeight = when (w.coerceIn(300, 900)) {
+internal fun toComposeFontWeight(w: Int): FontWeight = when (w.coerceIn(300, 1200)) {
     in 0..359 -> FontWeight.Light
     in 360..449 -> FontWeight.Normal
     in 450..549 -> FontWeight.Medium
@@ -196,17 +196,27 @@ internal fun toComposeFontWeight(w: Int): FontWeight = when (w.coerceIn(300, 900
 }
 
 internal fun weightBoostShadow(weight: Int, textColor: Color): Shadow? {
-    val clamped = weight.coerceIn(300, 900)
+    val clamped = weight.coerceIn(300, 1200)
     if (clamped <= 360) return null
-    val t = (clamped - 360) / 540f
-    return Shadow(
-        color = textColor.copy(alpha = (0.14f + t * 0.80f).coerceIn(0.14f, 0.94f)),
-        offset = Offset(0.16f + t * 0.84f, t * 0.28f),
-        blurRadius = 0f
-    )
+    return if (clamped <= 900) {
+        val t = (clamped - 360) / 540f
+        Shadow(
+            color = textColor.copy(alpha = (0.14f + t * 0.80f).coerceIn(0.14f, 0.94f)),
+            offset = Offset(0.16f + t * 0.84f, t * 0.28f),
+            blurRadius = 0f
+        )
+    } else {
+        // 105% ~ 150% 超强加粗档位：增强偏移与微柔化描边，肉眼明显更粗更醒目
+        val extra = (clamped - 900) / 300f
+        Shadow(
+            color = textColor.copy(alpha = (0.95f + extra * 0.05f).coerceIn(0.95f, 1.0f)),
+            offset = Offset(1.05f + extra * 0.95f, 0.30f + extra * 0.55f),
+            blurRadius = (0.35f + extra * 0.95f)
+        )
+    }
 }
 
-internal fun fontWeightLabel(w: Int): String = "${weightToPct(w)}% (${w.coerceIn(300, 900)})"
+internal fun fontWeightLabel(w: Int): String = "${weightToPct(w)}% (${w.coerceIn(300, 1200)})"
 
 internal val BgDark: Color get() = currentAiTheme().bg
 internal val SurfaceDark: Color get() = currentAiTheme().surface

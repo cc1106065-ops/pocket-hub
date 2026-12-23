@@ -11,6 +11,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.view.View
+import android.view.WindowManager
 import android.provider.Settings
 import android.provider.OpenableColumns
 import android.util.Base64
@@ -53,7 +55,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -72,8 +79,30 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
+    @Suppress("DEPRECATION")
+    private fun applyImmersiveFullscreen() {
+        window.decorView.systemUiVisibility = (
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                or View.SYSTEM_UI_FLAG_FULLSCREEN
+                or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            )
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyImmersiveFullscreen()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        )
+        applyImmersiveFullscreen()
         setContent {
             MaterialTheme(
                 colorScheme = if (aiIsDarkTheme) {
@@ -111,6 +140,10 @@ class MainActivity : ComponentActivity() {
 internal fun AiChatRootScreen() {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val deviceId = remember { AiSyncSerializer.getOrCreateDeviceId(ctx) }
+    var showSyncDialog by remember { mutableStateOf(false) }
 
     var appData by remember { mutableStateOf(AiStore.load(ctx)) }
     SideEffect {
@@ -162,6 +195,8 @@ internal fun AiChatRootScreen() {
     }
 
     fun beginVoiceInput() {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
         if (isVoiceTranscribing) return
         val engine = appData.settings.voiceEngine
         val key = resolveVoiceKey(engine)
@@ -267,12 +302,50 @@ internal fun AiChatRootScreen() {
 
     var saveJob by remember { mutableStateOf<Job?>(null) }
 
-    fun persist(updated: AiAppStateData) {
-        appData = updated
-        val snap = updated
+    var syncEngineRef by remember { mutableStateOf<AiLanSyncEngine?>(null) }
+    var syncPushJob by remember { mutableStateOf<Job?>(null) }
+
+    fun persist(updated: AiAppStateData, fromRemoteSync: Boolean = false) {
+        val prev = appData
+        val configChanged = !fromRemoteSync && (
+            prev.providers != updated.providers ||
+                prev.settings.voiceEngine != updated.settings.voiceEngine ||
+                prev.settings.voiceApiKey != updated.settings.voiceApiKey ||
+                prev.settings.fontScalePct != updated.settings.fontScalePct ||
+                prev.settings.bodyFontWeight != updated.settings.bodyFontWeight ||
+                prev.settings.boldFontWeight != updated.settings.boldFontWeight ||
+                prev.settings.darkMode != updated.settings.darkMode ||
+                prev.settings.themePreset != updated.settings.themePreset ||
+                prev.settings.accentPreset != updated.settings.accentPreset ||
+                prev.settings.reasoningEffort != updated.settings.reasoningEffort ||
+                prev.settings.temperature != updated.settings.temperature ||
+                prev.settings.topP != updated.settings.topP ||
+                prev.settings.contextTurns != updated.settings.contextTurns ||
+                prev.settings.maxTokens != updated.settings.maxTokens ||
+                prev.settings.syncEnabled != updated.settings.syncEnabled ||
+                prev.settings.syncProviders != updated.settings.syncProviders ||
+                prev.settings.syncVoice != updated.settings.syncVoice ||
+                prev.settings.syncTypography != updated.settings.syncTypography ||
+                prev.settings.syncTheme != updated.settings.syncTheme ||
+                prev.settings.syncParams != updated.settings.syncParams
+            )
+        val finalData = if (configChanged && updated.settings.syncEnabled) {
+            updated.copy(settings = updated.settings.copy(syncUpdatedAt = System.currentTimeMillis()))
+        } else {
+            updated
+        }
+        appData = finalData
+        val snap = finalData
         saveJob?.cancel()
         saveJob = scope.launch(Dispatchers.IO) {
             AiStore.save(ctx, snap)
+        }
+        if (configChanged && snap.settings.syncEnabled) {
+            syncPushJob?.cancel()
+            syncPushJob = scope.launch {
+                delay(450L)
+                syncEngineRef?.pushToAll(snap)
+            }
         }
     }
 
@@ -411,22 +484,65 @@ internal fun AiChatRootScreen() {
 
     DisposableEffect(Unit) {
         val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-        val server = AiLanConfigServer(8766) { params ->
-            val latch = java.util.concurrent.CountDownLatch(1)
-            var savedCount = 0
-            mainHandler.post {
-                try {
-                    savedCount = latestLanApply(params)
-                } catch (_: Throwable) {
-                } finally {
-                    latch.countDown()
+        val syncEngine = AiLanSyncEngine(
+            deviceId = deviceId,
+            httpPort = 8766,
+            udpPort = 8767,
+            getLatestData = { appData },
+            onRemoteStateReceived = { rawJson, source ->
+                mainHandler.post {
+                    val merged = AiSyncSerializer.applySyncJson(appData, rawJson, deviceId, force = false)
+                    if (merged != null) {
+                        persist(merged, fromRemoteSync = true)
+                        Toast.makeText(ctx, "☁ 已自动同步配置（来自 $source）", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
-            runCatching { latch.await(4, java.util.concurrent.TimeUnit.SECONDS) }
-            savedCount
-        }
+        )
+        syncEngineRef = syncEngine
+        val server = AiLanConfigServer(
+            port = 8766,
+            onPushConfig = { params ->
+                val latch = java.util.concurrent.CountDownLatch(1)
+                var savedCount = 0
+                mainHandler.post {
+                    try {
+                        savedCount = latestLanApply(params)
+                    } catch (_: Throwable) {
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                runCatching { latch.await(4, java.util.concurrent.TimeUnit.SECONDS) }
+                savedCount
+            },
+            onGetSyncState = { AiSyncSerializer.buildSyncJson(appData, deviceId) },
+            onReceiveSyncPush = { rawJson ->
+                val latch = java.util.concurrent.CountDownLatch(1)
+                var applied = false
+                mainHandler.post {
+                    try {
+                        val merged = AiSyncSerializer.applySyncJson(appData, rawJson, deviceId, force = false)
+                        if (merged != null) {
+                            persist(merged, fromRemoteSync = true)
+                            Toast.makeText(ctx, "☁ 收到其他设备自动同步更新", Toast.LENGTH_SHORT).show()
+                            applied = true
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                runCatching { latch.await(4, java.util.concurrent.TimeUnit.SECONDS) }
+                applied
+            }
+        )
         server.start()
-        onDispose { server.stop() }
+        syncEngine.start()
+        onDispose {
+            syncEngine.stop()
+            server.stop()
+        }
     }
 
     fun createNewSession(assistantId: String = activeAssistant.id) {
@@ -623,6 +739,8 @@ internal fun AiChatRootScreen() {
 
     fun finishVoiceInput(autoSend: Boolean) {
         if (!isVoiceListening) return
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
         val engine = appData.settings.voiceEngine
         val key = resolveVoiceKey(engine)
         val existing = inputText.trim()
@@ -630,23 +748,29 @@ internal fun AiChatRootScreen() {
         isVoiceTranscribing = true
         voiceHelper.stopAndTranscribe(engine = engine, apiKey = key) { res ->
             isVoiceTranscribing = false
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
             res.onSuccess { spoken ->
                 val clean = spoken.trim()
                 val combined = when {
-                    engine == "SYSTEM" -> clean
-                    existing.isBlank() -> clean
                     clean.isBlank() -> existing
+                    existing.isBlank() -> clean
+                    engine == "SYSTEM" && clean.startsWith(existing) -> clean
                     else -> "$existing $clean"
                 }
                 if (combined.isBlank()) {
                     Toast.makeText(ctx, "未识别到清晰语音", Toast.LENGTH_SHORT).show()
-                } else if (autoSend) {
+                } else if (autoSend && !isGenerating) {
                     inputText = ""
                     sendUserMessage(combined)
                 } else {
                     inputText = combined
+                    if (autoSend && isGenerating) {
+                        Toast.makeText(ctx, "AI 正在回复，语音已保留在输入框", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }.onFailure { err ->
+                if (existing.isNotBlank()) inputText = existing
                 Toast.makeText(ctx, err.message ?: "语音识别失败", Toast.LENGTH_LONG).show()
             }
         }
@@ -682,19 +806,37 @@ internal fun AiChatRootScreen() {
         }
     }
 
+    var autoFollowStream by remember { mutableStateOf(true) }
+    val streamScrollConn = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.Drag) {
+                    if (available.y > 3f) {
+                        autoFollowStream = false
+                    } else if (available.y < -3f) {
+                        autoFollowStream = true
+                    }
+                }
+                return Offset.Zero
+            }
+        }
+    }
     val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
-    LaunchedEffect(currentSession.messages.size, imeBottomPx) {
+    LaunchedEffect(currentSession.messages.size) {
+        autoFollowStream = true
         if (currentSession.messages.isNotEmpty()) {
             listState.scrollToItem(currentSession.messages.lastIndex, 100_000)
         }
     }
+    LaunchedEffect(imeBottomPx) {
+        if (imeBottomPx > 0 && autoFollowStream && currentSession.messages.isNotEmpty()) {
+            listState.scrollToItem(currentSession.messages.lastIndex, 100_000)
+        }
+    }
     val lastMsgLen = currentSession.messages.lastOrNull()?.content?.length ?: 0
-    LaunchedEffect(lastMsgLen) {
-        if (isGenerating && currentSession.messages.isNotEmpty() && lastMsgLen > 0) {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            if (lastVisible >= currentSession.messages.lastIndex - 1) {
-                listState.scrollToItem(currentSession.messages.lastIndex, 100_000)
-            }
+    LaunchedEffect(lastMsgLen, autoFollowStream) {
+        if (isGenerating && autoFollowStream && !listState.isScrollInProgress && currentSession.messages.isNotEmpty() && lastMsgLen > 0) {
+            listState.scrollToItem(currentSession.messages.lastIndex, 100_000)
         }
     }
 
@@ -733,7 +875,7 @@ internal fun AiChatRootScreen() {
                             Spacer(Modifier.width(8.dp))
                             Column {
                                 Text("AI软件", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                Text("v1.7.6 · 精致主题+1%调字+8766推送", color = TextSecondary, fontSize = 10.sp)
+                                Text("v1.7.7 · 全屏极简+对焦+多设备同步", color = TextSecondary, fontSize = 10.sp)
                             }
                         }
                         SmallChipButton("＋ 新对话", AccentBlue) {
@@ -931,151 +1073,119 @@ internal fun AiChatRootScreen() {
     ) {
         Scaffold(
             containerColor = BgDark,
-            topBar = {
+            topBar = {},
+            bottomBar = {
                 val statusLightColor = when {
                     activeProvider.apiKey.isBlank() -> Color(0xFFEF4444)
                     isGenerating -> Color(0xFFF59E0B)
                     else -> Color(0xFF22C55E)
                 }
                 val micLightColor = if (isVoiceListening || isVoiceTranscribing) Color(0xFFEF4444) else Color(0xFF22C55E)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(BgDark)
-                        .statusBarsPadding()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    // 左上角：小破手机同款红绿灯状态圆点 + 紧凑下拉小方块 [▾]
-                    Box {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(12.dp)
-                                    .clip(CircleShape)
-                                    .background(statusLightColor)
-                                    .clickable {
-                                        val msg = when {
-                                            activeProvider.apiKey.isBlank() -> "当前服务商未配置 API Key（红灯）"
-                                            isGenerating -> "AI 正在回复中（黄灯）"
-                                            else -> "就绪：${activeProvider.name} · $activeModel（绿灯）"
-                                        }
-                                        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
-                                    }
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(RoundedCornerShape(7.dp))
-                                    .background(CardDark)
-                                    .border(1.dp, BorderDark, RoundedCornerShape(7.dp))
-                                    .clickable { showTopMenu = true },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("▾", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-
-                        DropdownMenu(
-                            expanded = showTopMenu,
-                            onDismissRequest = { showTopMenu = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("📂 历史对话与侧边栏") },
-                                onClick = {
-                                    showTopMenu = false
-                                    scope.launch { drawerState.open() }
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("＋ 新建对话") },
-                                onClick = {
-                                    showTopMenu = false
-                                    createNewSession()
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        if (compareEnabled && compareTargets.size >= 2)
-                                            "🤖 模型：一问多答 (${compareTargets.size})"
-                                        else
-                                            "🤖 切换模型 ($activeModel)"
-                                    )
-                                },
-                                onClick = {
-                                    showTopMenu = false
-                                    showModelDialog = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("🎨 实时调字体 / 粗细（边看边调）") },
-                                onClick = {
-                                    showTopMenu = false
-                                    showLiveFontPanel = !showLiveFontPanel
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("🔑 服务商与 API 密钥") },
-                                onClick = {
-                                    showTopMenu = false
-                                    showProvidersDialog = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("🧠 切换助手 (${activeAssistant.name})") },
-                                onClick = {
-                                    showTopMenu = false
-                                    showAssistantDialog = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("⚙ 语音 API 与完整设置") },
-                                onClick = {
-                                    showTopMenu = false
-                                    showParamsDialog = true
-                                }
-                            )
-                        }
-                    }
-
-                    // 右上角：麦克风红绿灯指示圆点（绿=安全已释放，红=正在录音占用）
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .clickable {
-                                val micTip = if (isVoiceListening || isVoiceTranscribing) {
-                                    "麦克风正在录音/转写中（红灯）"
-                                } else {
-                                    "麦克风已安全释放（绿灯）· 引擎: ${appData.settings.voiceEngine}"
-                                }
-                                Toast.makeText(ctx, micTip, Toast.LENGTH_SHORT).show()
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(12.dp)
-                                .clip(CircleShape)
-                                .background(micLightColor)
-                        )
-                    }
-                }
-            },
-            bottomBar = {
-                Column(
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color.Transparent)
-                        .navigationBarsPadding()
                         .imePadding()
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
                 ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 10.dp)
+                    ) {
+                        // 发送键右上方一小点的极简悬浮下拉菜单入口（顶部完全留白）
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 5.dp, end = 4.dp),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box {
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = 32.dp, height = 22.dp)
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(CardDark.copy(alpha = 0.88f))
+                                        .border(1.dp, BorderDark, RoundedCornerShape(11.dp))
+                                        .clickable {
+                                            focusManager.clearFocus(force = true)
+                                            keyboardController?.hide()
+                                            showTopMenu = true
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("▾", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                }
+                                DropdownMenu(
+                                    expanded = showTopMenu,
+                                    onDismissRequest = { showTopMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("📂 历史对话与侧边栏") },
+                                        onClick = {
+                                            showTopMenu = false
+                                            scope.launch { drawerState.open() }
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("＋ 新建对话") },
+                                        onClick = {
+                                            showTopMenu = false
+                                            createNewSession()
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (compareEnabled && compareTargets.size >= 2)
+                                                    "🤖 模型：一问多答 (${compareTargets.size})"
+                                                else
+                                                    "🤖 切换模型 ($activeModel)"
+                                            )
+                                        },
+                                        onClick = {
+                                            showTopMenu = false
+                                            showModelDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("🎨 外观、背景主题与字号粗细") },
+                                        onClick = {
+                                            showTopMenu = false
+                                            showLiveFontPanel = !showLiveFontPanel
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("☁ 多设备自动同步") },
+                                        onClick = {
+                                            showTopMenu = false
+                                            showSyncDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("🔑 服务商与 API 密钥") },
+                                        onClick = {
+                                            showTopMenu = false
+                                            showProvidersDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("🧠 切换助手 (${activeAssistant.name})") },
+                                        onClick = {
+                                            showTopMenu = false
+                                            showAssistantDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("⚙ 语音 API 与完整设置") },
+                                        onClick = {
+                                            showTopMenu = false
+                                            showParamsDialog = true
+                                        }
+                                    )
+                                }
+                            }
+                        }
                     // 边看聊天边实时调节字体大小、正文字重、加粗字重（不遮挡上方聊天正文）
                     if (showLiveFontPanel) {
                         Column(
@@ -1223,23 +1333,23 @@ internal fun AiChatRootScreen() {
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Text("正文 ${bodyPct}%", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, modifier = Modifier.width(62.dp))
+                                        Text("正文 ${bodyPct}%", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, modifier = Modifier.width(68.dp))
                                         SmallChipButton("-5%", ChipIdleBg) {
-                                            val w = pctToWeight((bodyPct - 5).coerceIn(0, 100))
+                                            val w = pctToWeight((bodyPct - 5).coerceIn(0, 150))
                                             aiBodyFontWeight = w
                                             persist(appData.copy(settings = appData.settings.copy(bodyFontWeight = w)))
                                         }
                                         Slider(
                                             value = bodyPct.toFloat(),
                                             onValueChange = { v ->
-                                                val p = (kotlin.math.round(v / 5f).toInt() * 5).coerceIn(0, 100)
+                                                val p = (kotlin.math.round(v / 5f).toInt() * 5).coerceIn(0, 150)
                                                 val w = pctToWeight(p)
                                                 if (w != appData.settings.bodyFontWeight) {
                                                     aiBodyFontWeight = w
                                                     persist(appData.copy(settings = appData.settings.copy(bodyFontWeight = w)))
                                                 }
                                             },
-                                            valueRange = 0f..100f,
+                                            valueRange = 0f..150f,
                                             colors = SliderDefaults.colors(
                                                 thumbColor = AccentBlue,
                                                 activeTrackColor = AccentBlue,
@@ -1248,7 +1358,7 @@ internal fun AiChatRootScreen() {
                                             modifier = Modifier.weight(1f).height(24.dp)
                                         )
                                         SmallChipButton("+5%", AccentBlue) {
-                                            val w = pctToWeight((bodyPct + 5).coerceIn(0, 100))
+                                            val w = pctToWeight((bodyPct + 5).coerceIn(0, 150))
                                             aiBodyFontWeight = w
                                             persist(appData.copy(settings = appData.settings.copy(bodyFontWeight = w)))
                                         }
@@ -1260,23 +1370,23 @@ internal fun AiChatRootScreen() {
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Text("加粗 ${boldPct}%", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, modifier = Modifier.width(62.dp))
+                                        Text("加粗 ${boldPct}%", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, modifier = Modifier.width(68.dp))
                                         SmallChipButton("-5%", ChipIdleBg) {
-                                            val w = pctToWeight((boldPct - 5).coerceIn(0, 100))
+                                            val w = pctToWeight((boldPct - 5).coerceIn(0, 150))
                                             aiBoldFontWeight = w
                                             persist(appData.copy(settings = appData.settings.copy(boldFontWeight = w)))
                                         }
                                         Slider(
                                             value = boldPct.toFloat(),
                                             onValueChange = { v ->
-                                                val p = (kotlin.math.round(v / 5f).toInt() * 5).coerceIn(0, 100)
+                                                val p = (kotlin.math.round(v / 5f).toInt() * 5).coerceIn(0, 150)
                                                 val w = pctToWeight(p)
                                                 if (w != appData.settings.boldFontWeight) {
                                                     aiBoldFontWeight = w
                                                     persist(appData.copy(settings = appData.settings.copy(boldFontWeight = w)))
                                                 }
                                             },
-                                            valueRange = 0f..100f,
+                                            valueRange = 0f..150f,
                                             colors = SliderDefaults.colors(
                                                 thumbColor = AccentBlue,
                                                 activeTrackColor = AccentBlue,
@@ -1285,7 +1395,7 @@ internal fun AiChatRootScreen() {
                                             modifier = Modifier.weight(1f).height(24.dp)
                                         )
                                         SmallChipButton("+5%", AccentBlue) {
-                                            val w = pctToWeight((boldPct + 5).coerceIn(0, 100))
+                                            val w = pctToWeight((boldPct + 5).coerceIn(0, 150))
                                             aiBoldFontWeight = w
                                             persist(appData.copy(settings = appData.settings.copy(boldFontWeight = w)))
                                         }
@@ -1701,6 +1811,8 @@ internal fun AiChatRootScreen() {
                                     .size(36.dp)
                                     .clip(CircleShape)
                                     .clickable {
+                                        focusManager.clearFocus(force = true)
+                                        keyboardController?.hide()
                                         if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                                             beginVoiceInput()
                                         } else {
@@ -1740,6 +1852,41 @@ internal fun AiChatRootScreen() {
                         }
                     }
                 }
+                // 左下角边角：AI 状态红绿灯圆点
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 3.dp, bottom = 3.dp)
+                        .size(11.dp)
+                        .clip(CircleShape)
+                        .background(statusLightColor)
+                        .clickable {
+                            val msg = when {
+                                activeProvider.apiKey.isBlank() -> "当前服务商未配置 API Key（红灯）"
+                                isGenerating -> "AI 正在回复中（黄灯）"
+                                else -> "就绪：${activeProvider.name} · $activeModel（绿灯）"
+                            }
+                            Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                        }
+                )
+                // 右下角边角：麦克风红绿灯圆点（绿=已释放，红=录音/转写中）
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 3.dp, bottom = 3.dp)
+                        .size(11.dp)
+                        .clip(CircleShape)
+                        .background(micLightColor)
+                        .clickable {
+                            val micTip = if (isVoiceListening || isVoiceTranscribing) {
+                                "麦克风正在录音/转写中（红灯）"
+                            } else {
+                                "麦克风已安全释放（绿灯）· 引擎: ${appData.settings.voiceEngine}"
+                            }
+                            Toast.makeText(ctx, micTip, Toast.LENGTH_SHORT).show()
+                        }
+                )
+                }
             }
         ) { padding ->
             Box(
@@ -1758,7 +1905,7 @@ internal fun AiChatRootScreen() {
                 } else {
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.fillMaxSize().nestedScroll(streamScrollConn),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -1866,6 +2013,33 @@ internal fun AiChatRootScreen() {
             },
             onSaveAssistants = { updated ->
                 persist(appData.copy(assistants = updated))
+            }
+        )
+    }
+
+    if (showSyncDialog) {
+        SyncSettingsDialog(
+            settings = appData.settings,
+            peerCount = syncEngineRef?.peers?.size ?: 0,
+            onDismiss = { showSyncDialog = false },
+            onSaveAndUpload = { nextSettings ->
+                val updated = appData.copy(settings = nextSettings)
+                persist(updated, fromRemoteSync = true)
+                syncEngineRef?.pushToAll(updated) { msg ->
+                    scope.launch(Dispatchers.Main) {
+                        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
+                showSyncDialog = false
+            },
+            onPullNow = { nextSettings ->
+                val updated = appData.copy(settings = nextSettings)
+                persist(updated, fromRemoteSync = true)
+                syncEngineRef?.pullFromAll(updated) { msg ->
+                    scope.launch(Dispatchers.Main) {
+                        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         )
     }

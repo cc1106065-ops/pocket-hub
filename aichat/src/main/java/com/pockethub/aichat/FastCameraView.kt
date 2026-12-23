@@ -6,6 +6,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.Camera
 import android.os.Handler
@@ -17,6 +18,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -29,8 +31,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -285,13 +293,78 @@ internal fun FastMultiCameraOverlay(
                 SmallChipButton("返回", AccentBlue) { onCancel() }
             }
         } else {
-            AndroidView(
+            var previewSize by remember { mutableStateOf(IntSize.Zero) }
+            var focusTapPos by remember { mutableStateOf<Offset?>(null) }
+            var focusLocked by remember { mutableStateOf(false) }
+            var focusSeq by remember { mutableIntStateOf(0) }
+
+            LaunchedEffect(focusSeq) {
+                if (focusSeq > 0) {
+                    delay(1200L)
+                    focusTapPos = null
+                }
+            }
+
+            fun triggerTapFocus(tap: Offset) {
+                val cam = cameraRef ?: return
+                focusTapPos = tap
+                focusLocked = false
+                focusSeq++
+                val w = previewSize.width.coerceAtLeast(1)
+                val h = previewSize.height.coerceAtLeast(1)
+                runCatching {
+                    cam.cancelAutoFocus()
+                    val params = cam.parameters
+                    val cx = ((tap.y / h.toFloat()) * 2000f - 1000f).toInt().coerceIn(-880, 880)
+                    val cy = (((1f - tap.x / w.toFloat()) * 2000f) - 1000f).toInt().coerceIn(-880, 880)
+                    val areaRect = Rect(
+                        (cx - 120).coerceAtLeast(-1000),
+                        (cy - 120).coerceAtLeast(-1000),
+                        (cx + 120).coerceAtMost(1000),
+                        (cy + 120).coerceAtMost(1000)
+                    )
+                    val areas = listOf(Camera.Area(areaRect, 1000))
+                    if (params.maxNumFocusAreas > 0) {
+                        params.focusAreas = areas
+                    }
+                    if (params.maxNumMeteringAreas > 0) {
+                        params.meteringAreas = areas
+                    }
+                    val modes = params.supportedFocusModes
+                    if (modes != null && Camera.Parameters.FOCUS_MODE_AUTO in modes) {
+                        params.focusMode = Camera.Parameters.FOCUS_MODE_AUTO
+                    }
+                    cam.parameters = params
+                    cam.autoFocus { success, c ->
+                        focusLocked = success
+                        scope.launch {
+                            delay(2400L)
+                            runCatching {
+                                val p2 = c.parameters
+                                val m2 = p2.supportedFocusModes
+                                if (m2 != null && Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE in m2) {
+                                    p2.focusMode = Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE
+                                    c.parameters = p2
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clickable {
-                        runCatching { cameraRef?.autoFocus { _, _ -> } }
-                    },
-                factory = { context ->
+                    .onSizeChanged { previewSize = it }
+                    .pointerInput(Unit) {
+                        detectTapGestures { offset ->
+                            triggerTapFocus(offset)
+                        }
+                    }
+            ) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { context ->
                     TextureView(context).apply {
                         textureRef = this
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -311,7 +384,27 @@ internal fun FastMultiCameraOverlay(
                         }
                     }
                 }
-            )
+                )
+                val ringPos = focusTapPos
+                if (ringPos != null) {
+                    val halfPx = with(LocalDensity.current) { 30.dp.toPx() }
+                    Box(
+                        modifier = Modifier
+                            .offset {
+                                IntOffset(
+                                    (ringPos.x - halfPx).toInt(),
+                                    (ringPos.y - halfPx).toInt()
+                                )
+                            }
+                            .size(60.dp)
+                            .border(
+                                width = 2.dp,
+                                color = if (focusLocked) Color(0xFF22C55E) else Color(0xFFFACC15),
+                                shape = RoundedCornerShape(8.dp)
+                            )
+                    )
+                }
+            }
         }
 
         if (flashAlpha) {
