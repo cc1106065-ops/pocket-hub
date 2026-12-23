@@ -147,7 +147,7 @@ internal class AiLanConfigServer(
         <label>API 密钥 (Key)</label><input name="api_key" placeholder="sk-...">
         <label>接口协议</label><select name="api_protocol"><option value="OPENAI_RESPONSES">OPENAI_RESPONSES (Responses API)</option><option value="OPENAI">OPENAI (Chat Completions)</option><option value="GEMINI">GEMINI</option></select>
         <label>默认模型</label><input name="model" placeholder="gpt-6.3-astra">
-        <label>语音引擎 (可选)</label><select name="voice_engine"><option value="">不修改</option><option value="SILICON_SENSEVOICE">硅基流动 SenseVoice (云端高精度)</option><option value="GROQ_WHISPER">Groq Whisper (云端)</option><option value="SYSTEM">系统内置语音</option></select>
+        <label>语音引擎 (可选)</label><select name="voice_engine"><option value="">不修改</option><option value="SILICON_SENSEVOICE">硅基流动 SenseVoice (云端高精度)</option><option value="GROQ_TURBO">Groq Whisper-Turbo (云端极速)</option><option value="GROQ_V3">Groq Whisper-V3 (云端最准)</option><option value="SYSTEM">系统内置语音</option></select>
         <label>语音 API Key (可选)</label><input name="voice_key" placeholder="留空不修改">
         <button type="submit">一键推送到手机并生效</button></form></body></html>
     """.trimIndent()

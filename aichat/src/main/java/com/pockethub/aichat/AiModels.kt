@@ -99,7 +99,9 @@ internal data class AiGlobalSettings(
     val showReasoningDetails: Boolean = true,
     val cameraPrewarmMs: Int = 500,
     val voiceEngine: String = "SILICON_SENSEVOICE",
-    val voiceApiKey: String = ""
+    val voiceApiKey: String = "",
+    val themePreset: String = "PURE_LIGHT",
+    val accentPreset: String = "SKY_BLUE"
 )
 
 internal data class AiAppStateData(
@@ -370,13 +372,15 @@ internal object AiStore {
                 contextTurns = so.optInt("contextTurns", 12),
                 maxTokens = so.optInt("maxTokens", 4096),
                 darkMode = so.optBoolean("darkMode", false),
-                fontScalePct = so.optInt("fontScalePct", 100).coerceIn(50, 150),
-                bodyFontWeight = so.optInt("bodyFontWeight", 500).coerceIn(300, 800),
-                boldFontWeight = so.optInt("boldFontWeight", 900).coerceIn(600, 900),
+                fontScalePct = so.optInt("fontScalePct", 100).coerceIn(60, 180),
+                bodyFontWeight = so.optInt("bodyFontWeight", 500).coerceIn(300, 900),
+                boldFontWeight = so.optInt("boldFontWeight", 900).coerceIn(300, 900),
                 showReasoningDetails = so.optBoolean("showReasoningDetails", true),
                 cameraPrewarmMs = so.optInt("cameraPrewarmMs", 500),
                 voiceEngine = so.optString("voiceEngine", "SILICON_SENSEVOICE").ifBlank { "SILICON_SENSEVOICE" },
-                voiceApiKey = so.optString("voiceApiKey", "")
+                voiceApiKey = so.optString("voiceApiKey", ""),
+                themePreset = so.optString("themePreset", "").ifBlank { if (so.optBoolean("darkMode", false)) "SLATE_DARK" else "PURE_LIGHT" },
+                accentPreset = so.optString("accentPreset", "SKY_BLUE").ifBlank { "SKY_BLUE" }
             )
             AiAppStateData(providers, assistants, sessions, settings)
         }.getOrElse {
@@ -476,6 +480,8 @@ internal object AiStore {
                 put("cameraPrewarmMs", data.settings.cameraPrewarmMs)
                 put("voiceEngine", data.settings.voiceEngine)
                 put("voiceApiKey", data.settings.voiceApiKey.trim())
+                put("themePreset", data.settings.themePreset)
+                put("accentPreset", data.settings.accentPreset)
             })
 
             val tmp = File(context.filesDir, "$FILE_NAME.tmp")

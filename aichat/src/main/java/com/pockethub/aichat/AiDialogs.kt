@@ -39,61 +39,196 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 
 internal var aiIsDarkTheme by mutableStateOf(false)
+internal var aiThemePreset by mutableStateOf("PURE_LIGHT")
+internal var aiAccentPreset by mutableStateOf("SKY_BLUE")
 internal var aiBodyFontWeight by mutableIntStateOf(500)
 internal var aiBoldFontWeight by mutableIntStateOf(900)
 
+internal data class AiThemeSpec(
+    val id: String,
+    val name: String,
+    val isDark: Boolean,
+    val bg: Color,
+    val surface: Color,
+    val card: Color,
+    val border: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val chipIdle: Color,
+    val reasoningBg: Color,
+    val reasoningBorder: Color,
+    val pillBg: Color,
+    val inlineCodeBg: Color,
+    val inlineCodeFg: Color,
+    val previewSwatch: Color
+)
+
+internal data class AiAccentSpec(
+    val id: String,
+    val name: String,
+    val primary: Color,
+    val darkPrimary: Color,
+    val activeLightBg: Color,
+    val activeDarkBg: Color,
+    val sendLightBg: Color,
+    val sendLightFg: Color,
+    val sendDarkBg: Color,
+    val sendDarkFg: Color
+)
+
+internal val AI_THEME_PRESETS = listOf(
+    AiThemeSpec(
+        id = "PURE_LIGHT", name = "纯净雪白", isDark = false,
+        bg = Color(0xFFFAFBFD), surface = Color(0xFFFFFFFF), card = Color(0xFFEFF4FA),
+        border = Color(0xFFE2E8F0), textPrimary = Color(0xFF1A1D21), textSecondary = Color(0xFF64748B),
+        chipIdle = Color(0xFF334155), reasoningBg = Color(0xFFF3F6FC), reasoningBorder = Color(0xFFD6E2F5),
+        pillBg = Color(0xFFFFFFFF), inlineCodeBg = Color(0xFFEEF2F6), inlineCodeFg = Color(0xFF334155),
+        previewSwatch = Color(0xFFFAFBFD)
+    ),
+    AiThemeSpec(
+        id = "WARM_PAPER", name = "护眼纸黄", isDark = false,
+        bg = Color(0xFFF6F1E6), surface = Color(0xFFFCF9F2), card = Color(0xFFEAE1CF),
+        border = Color(0xFFDDD1BC), textPrimary = Color(0xFF2B241B), textSecondary = Color(0xFF746653),
+        chipIdle = Color(0xFF574B3C), reasoningBg = Color(0xFFF0E8D8), reasoningBorder = Color(0xFFD9CBB3),
+        pillBg = Color(0xFFFCF9F2), inlineCodeBg = Color(0xFFE6DCC8), inlineCodeFg = Color(0xFF3B3022),
+        previewSwatch = Color(0xFFF2E6CE)
+    ),
+    AiThemeSpec(
+        id = "MINT_MIST", name = "清雅薄荷", isDark = false,
+        bg = Color(0xFFEEF5F2), surface = Color(0xFFF7FBF9), card = Color(0xFFDCEBE4),
+        border = Color(0xFFC7DFD4), textPrimary = Color(0xFF182A24), textSecondary = Color(0xFF4D6B60),
+        chipIdle = Color(0xFF2F4F44), reasoningBg = Color(0xFFE4F0EB), reasoningBorder = Color(0xFFC2DDD1),
+        pillBg = Color(0xFFF7FBF9), inlineCodeBg = Color(0xFFD8E8E0), inlineCodeFg = Color(0xFF1E3830),
+        previewSwatch = Color(0xFFD5EBE0)
+    ),
+    AiThemeSpec(
+        id = "SLATE_DARK", name = "深邃石墨", isDark = true,
+        bg = Color(0xFF14171D), surface = Color(0xFF1B1F27), card = Color(0xFF232833),
+        border = Color(0xFF323947), textPrimary = Color(0xFFE6EAF2), textSecondary = Color(0xFF94A3B8),
+        chipIdle = Color(0xFF2C3340), reasoningBg = Color(0xFF1A1F29), reasoningBorder = Color(0xFF333C4D),
+        pillBg = Color(0xFF1C212A), inlineCodeBg = Color(0xFF262C38), inlineCodeFg = Color(0xFFE2E8F0),
+        previewSwatch = Color(0xFF1E2430)
+    ),
+    AiThemeSpec(
+        id = "AMOLED_BLACK", name = "纯粹暗夜", isDark = true,
+        bg = Color(0xFF000000), surface = Color(0xFF0D0F12), card = Color(0xFF171A20),
+        border = Color(0xFF262A33), textPrimary = Color(0xFFE2E5EC), textSecondary = Color(0xFF8B93A1),
+        chipIdle = Color(0xFF22262F), reasoningBg = Color(0xFF101318), reasoningBorder = Color(0xFF272C36),
+        pillBg = Color(0xFF12151A), inlineCodeBg = Color(0xFF1C2028), inlineCodeFg = Color(0xFFE2E5EC),
+        previewSwatch = Color(0xFF08090B)
+    ),
+    AiThemeSpec(
+        id = "MIDNIGHT_BLUE", name = "午夜靛蓝", isDark = true,
+        bg = Color(0xFF0D1526), surface = Color(0xFF131E35), card = Color(0xFF1A2845),
+        border = Color(0xFF2A3E66), textPrimary = Color(0xFFE5EEFC), textSecondary = Color(0xFF93A8CC),
+        chipIdle = Color(0xFF223354), reasoningBg = Color(0xFF121D33), reasoningBorder = Color(0xFF2B416B),
+        pillBg = Color(0xFF142038), inlineCodeBg = Color(0xFF1D2C4D), inlineCodeFg = Color(0xFFE2ECFC),
+        previewSwatch = Color(0xFF152545)
+    )
+)
+
+internal val AI_ACCENT_PRESETS = listOf(
+    AiAccentSpec(
+        id = "SKY_BLUE", name = "晴空蓝",
+        primary = Color(0xFF2563EB), darkPrimary = Color(0xFF60A5FA),
+        activeLightBg = Color(0xFFE8F0FE), activeDarkBg = Color(0xFF1E2E4A),
+        sendLightBg = Color(0xFFCBE4FF), sendLightFg = Color(0xFF0A2A5E),
+        sendDarkBg = Color(0xFF1D4ED8), sendDarkFg = Color(0xFFEBF5FF)
+    ),
+    AiAccentSpec(
+        id = "TEAL_JADE", name = "青碧绿",
+        primary = Color(0xFF0D9488), darkPrimary = Color(0xFF2DD4BF),
+        activeLightBg = Color(0xFFE2F7F4), activeDarkBg = Color(0xFF133835),
+        sendLightBg = Color(0xFFC2F0E8), sendLightFg = Color(0xFF083A35),
+        sendDarkBg = Color(0xFF0F766E), sendDarkFg = Color(0xFFE6FFFA)
+    ),
+    AiAccentSpec(
+        id = "IRIS_PURPLE", name = "优雅紫",
+        primary = Color(0xFF7C3AED), darkPrimary = Color(0xFFA78BFA),
+        activeLightBg = Color(0xFFF0EBFE), activeDarkBg = Color(0xFF2E214F),
+        sendLightBg = Color(0xFFE2D4FE), sendLightFg = Color(0xFF33146E),
+        sendDarkBg = Color(0xFF6D28D9), sendDarkFg = Color(0xFFF5F3FF)
+    ),
+    AiAccentSpec(
+        id = "AMBER_GOLD", name = "琥珀金",
+        primary = Color(0xFFD97706), darkPrimary = Color(0xFFFBBF24),
+        activeLightBg = Color(0xFFFEF3DC), activeDarkBg = Color(0xFF422F12),
+        sendLightBg = Color(0xFFFDE3B4), sendLightFg = Color(0xFF5C3103),
+        sendDarkBg = Color(0xFFB45309), sendDarkFg = Color(0xFFFFFBEB)
+    ),
+    AiAccentSpec(
+        id = "CORAL_ROSE", name = "珊瑚红",
+        primary = Color(0xFFE11D48), darkPrimary = Color(0xFFFB7185),
+        activeLightBg = Color(0xFFFEEBEF), activeDarkBg = Color(0xFF471A26),
+        sendLightBg = Color(0xFFFECDD8), sendLightFg = Color(0xFF6B0B23),
+        sendDarkBg = Color(0xFFBE123C), sendDarkFg = Color(0xFFFFF1F2)
+    ),
+    AiAccentSpec(
+        id = "GRAPHITE", name = "极简灰",
+        primary = Color(0xFF475569), darkPrimary = Color(0xFF94A3B8),
+        activeLightBg = Color(0xFFECEFF4), activeDarkBg = Color(0xFF28303D),
+        sendLightBg = Color(0xFFDCE2EB), sendLightFg = Color(0xFF1E293B),
+        sendDarkBg = Color(0xFF334155), sendDarkFg = Color(0xFFF1F5F9)
+    )
+)
+
+internal fun currentAiTheme(): AiThemeSpec =
+    AI_THEME_PRESETS.firstOrNull { it.id == aiThemePreset }
+        ?: if (aiIsDarkTheme) AI_THEME_PRESETS[3] else AI_THEME_PRESETS[0]
+
+internal fun currentAiAccent(): AiAccentSpec =
+    AI_ACCENT_PRESETS.firstOrNull { it.id == aiAccentPreset } ?: AI_ACCENT_PRESETS[0]
+
+internal fun weightToPct(w: Int): Int =
+    ((w.coerceIn(300, 900) - 300) / 6f).let { kotlin.math.round(it / 5f).toInt() * 5 }.coerceIn(0, 100)
+
+internal fun pctToWeight(pct: Int): Int =
+    (300 + pct.coerceIn(0, 100) * 6).coerceIn(300, 900)
+
 internal fun toComposeFontWeight(w: Int): FontWeight = when (w.coerceIn(300, 900)) {
-    in 0..349 -> FontWeight.Light
-    in 350..449 -> FontWeight.Normal
+    in 0..359 -> FontWeight.Light
+    in 360..449 -> FontWeight.Normal
     in 450..549 -> FontWeight.Medium
     in 550..649 -> FontWeight.SemiBold
     in 650..749 -> FontWeight.Bold
-    in 750..849 -> FontWeight.ExtraBold
+    in 750..839 -> FontWeight.ExtraBold
     else -> FontWeight.Black
 }
 
 internal fun weightBoostShadow(weight: Int, textColor: Color): Shadow? {
-    return when {
-        weight >= 900 -> Shadow(color = textColor.copy(alpha = 0.90f), offset = Offset(0.95f, 0.25f), blurRadius = 0f)
-        weight >= 800 -> Shadow(color = textColor.copy(alpha = 0.68f), offset = Offset(0.65f, 0.15f), blurRadius = 0f)
-        weight >= 600 && weight < 700 -> Shadow(color = textColor.copy(alpha = 0.42f), offset = Offset(0.45f, 0f), blurRadius = 0f)
-        weight >= 500 && weight < 600 -> Shadow(color = textColor.copy(alpha = 0.30f), offset = Offset(0.30f, 0f), blurRadius = 0f)
-        else -> null
-    }
+    val clamped = weight.coerceIn(300, 900)
+    if (clamped <= 360) return null
+    val t = (clamped - 360) / 540f
+    return Shadow(
+        color = textColor.copy(alpha = (0.14f + t * 0.80f).coerceIn(0.14f, 0.94f)),
+        offset = Offset(0.16f + t * 0.84f, t * 0.28f),
+        blurRadius = 0f
+    )
 }
 
-internal fun fontWeightLabel(w: Int): String = when (w) {
-    300 -> "300 细"
-    400 -> "400 常规"
-    500 -> "500 偏粗"
-    600 -> "600 半粗"
-    700 -> "700 粗"
-    800 -> "800 特粗"
-    900 -> "900 超粗黑"
-    else -> "$w"
-}
+internal fun fontWeightLabel(w: Int): String = "${weightToPct(w)}% (${w.coerceIn(300, 900)})"
 
-internal val BgDark: Color get() = if (aiIsDarkTheme) Color(0xFF131314) else Color(0xFFFFFFFF)
-internal val SurfaceDark: Color get() = if (aiIsDarkTheme) Color(0xFF1E1F20) else Color(0xFFFFFFFF)
-internal val CardDark: Color get() = if (aiIsDarkTheme) Color(0xFF282A2C) else Color(0xFFF0F4F9)
-internal val BorderDark: Color get() = if (aiIsDarkTheme) Color(0xFF333537) else Color(0xFFE3E7EE)
-internal val AccentCyan: Color get() = if (aiIsDarkTheme) Color(0xFF8AB4F8) else Color(0xFF1A73E8)
-internal val AccentBlue = Color(0xFF1A73E8)
+internal val BgDark: Color get() = currentAiTheme().bg
+internal val SurfaceDark: Color get() = currentAiTheme().surface
+internal val CardDark: Color get() = currentAiTheme().card
+internal val BorderDark: Color get() = currentAiTheme().border
+internal val AccentCyan: Color get() = if (currentAiTheme().isDark) currentAiAccent().darkPrimary else currentAiAccent().primary
+internal val AccentBlue: Color get() = currentAiAccent().primary
 internal val AccentTeal = Color(0xFF0D9488)
 internal val AccentAmber = Color(0xFFD97706)
 internal val AccentRose = Color(0xFFE11D48)
-internal val TextPrimary: Color get() = if (aiIsDarkTheme) Color(0xFFE3E3E3) else Color(0xFF1F1F1F)
-internal val TextSecondary: Color get() = if (aiIsDarkTheme) Color(0xFF9AA0A6) else Color(0xFF5F6368)
-internal val ChipIdleBg: Color get() = if (aiIsDarkTheme) Color(0xFF282A2C) else Color(0xFF3C4043)
-internal val ActiveCardBg: Color get() = if (aiIsDarkTheme) Color(0xFF1F2D42) else Color(0xFFE8F0FE)
-internal val ReasoningBg: Color get() = if (aiIsDarkTheme) Color(0xFF1E1F20) else Color(0xFFF3F6FC)
-internal val ReasoningBorder: Color get() = if (aiIsDarkTheme) Color(0xFF3C4043) else Color(0xFFD2E3FC)
-internal val ReasoningTitle: Color get() = if (aiIsDarkTheme) Color(0xFFA8C7FA) else Color(0xFF1967D2)
-internal val GeminiPillBg: Color get() = if (aiIsDarkTheme) Color(0xFF1E1F20) else Color(0xFFFFFFFF)
-internal val GeminiSendBg: Color get() = if (aiIsDarkTheme) Color(0xFF004A77) else Color(0xFFC2E7FF)
-internal val GeminiSendFg: Color get() = if (aiIsDarkTheme) Color(0xFFC2E7FF) else Color(0xFF001D35)
-internal val InlineCodeBg: Color get() = if (aiIsDarkTheme) Color(0xFF2B2D30) else Color(0xFFF0F2F5)
-internal val InlineCodeFg: Color get() = if (aiIsDarkTheme) Color(0xFFE3E3E3) else Color(0xFF3C4043)
+internal val TextPrimary: Color get() = currentAiTheme().textPrimary
+internal val TextSecondary: Color get() = currentAiTheme().textSecondary
+internal val ChipIdleBg: Color get() = currentAiTheme().chipIdle
+internal val ActiveCardBg: Color get() = if (currentAiTheme().isDark) currentAiAccent().activeDarkBg else currentAiAccent().activeLightBg
+internal val ReasoningBg: Color get() = currentAiTheme().reasoningBg
+internal val ReasoningBorder: Color get() = currentAiTheme().reasoningBorder
+internal val ReasoningTitle: Color get() = AccentCyan
+internal val GeminiPillBg: Color get() = currentAiTheme().pillBg
+internal val GeminiSendBg: Color get() = if (currentAiTheme().isDark) currentAiAccent().sendDarkBg else currentAiAccent().sendLightBg
+internal val GeminiSendFg: Color get() = if (currentAiTheme().isDark) currentAiAccent().sendDarkFg else currentAiAccent().sendLightFg
+internal val InlineCodeBg: Color get() = currentAiTheme().inlineCodeBg
+internal val InlineCodeFg: Color get() = currentAiTheme().inlineCodeFg
 
 @Composable
 internal fun ProviderManagerDialog(
@@ -1211,7 +1346,7 @@ internal fun SmallChipButton(
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
-        Text(text, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+        Text(text, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
     }
 }
 

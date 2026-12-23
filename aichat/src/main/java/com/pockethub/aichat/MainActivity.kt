@@ -114,7 +114,9 @@ internal fun AiChatRootScreen() {
 
     var appData by remember { mutableStateOf(AiStore.load(ctx)) }
     SideEffect {
-        aiIsDarkTheme = appData.settings.darkMode
+        aiThemePreset = appData.settings.themePreset
+        aiAccentPreset = appData.settings.accentPreset
+        aiIsDarkTheme = currentAiTheme().isDark
         aiBodyFontWeight = appData.settings.bodyFontWeight
         aiBoldFontWeight = appData.settings.boldFontWeight
     }
@@ -319,7 +321,8 @@ internal fun AiChatRootScreen() {
         if (model.isNotEmpty()) count++
         if (provName.isNotEmpty()) count++
         if (voiceKey.isNotEmpty()) count++
-        if (voiceEngine in listOf("SILICON_SENSEVOICE", "GROQ_WHISPER", "SYSTEM")) count++
+        val mappedVoiceEngine = if (voiceEngine == "GROQ_WHISPER") "GROQ_TURBO" else voiceEngine
+        if (mappedVoiceEngine in listOf("SILICON_SENSEVOICE", "GROQ_TURBO", "GROQ_V3", "SYSTEM")) count++
 
         if (count > 0) {
             val parsedProto = when (protoStr) {
@@ -373,8 +376,8 @@ internal fun AiChatRootScreen() {
             if (voiceKey.isNotEmpty()) {
                 nextSettings = nextSettings.copy(voiceApiKey = voiceKey)
             }
-            if (voiceEngine in listOf("SILICON_SENSEVOICE", "GROQ_WHISPER", "SYSTEM")) {
-                nextSettings = nextSettings.copy(voiceEngine = voiceEngine)
+            if (mappedVoiceEngine in listOf("SILICON_SENSEVOICE", "GROQ_TURBO", "GROQ_V3", "SYSTEM")) {
+                nextSettings = nextSettings.copy(voiceEngine = mappedVoiceEngine)
             }
             val nextModel = model.ifBlank { targetProvider.defaultModel }
             val nextSessions = appData.sessions.map { s ->
@@ -699,7 +702,7 @@ internal fun AiChatRootScreen() {
     val scaledDensity = remember(baseDensity, appData.settings.fontScalePct) {
         Density(
             density = baseDensity.density,
-            fontScale = baseDensity.fontScale * (appData.settings.fontScalePct.coerceIn(50, 150) / 100f)
+            fontScale = baseDensity.fontScale * (appData.settings.fontScalePct.coerceIn(60, 180) / 100f)
         )
     }
 
@@ -730,7 +733,7 @@ internal fun AiChatRootScreen() {
                             Spacer(Modifier.width(8.dp))
                             Column {
                                 Text("AI软件", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                Text("v1.7.5 · 极简红绿灯+实时调字+8766推送", color = TextSecondary, fontSize = 10.sp)
+                                Text("v1.7.6 · 精致主题+1%调字+8766推送", color = TextSecondary, fontSize = 10.sp)
                             }
                         }
                         SmallChipButton("＋ 新对话", AccentBlue) {
@@ -909,10 +912,12 @@ internal fun AiChatRootScreen() {
                                 scope.launch { drawerState.close() }
                                 showProvidersDialog = true
                             }
-                            SmallChipButton(if (appData.settings.darkMode) "☀ 白天" else "🌙 夜间", ChipIdleBg) {
-                                val nextDark = !appData.settings.darkMode
+                            SmallChipButton(if (currentAiTheme().isDark) "☀ 浅色" else "🌙 深色", ChipIdleBg) {
+                                val nextPreset = if (currentAiTheme().isDark) "PURE_LIGHT" else "SLATE_DARK"
+                                val nextDark = nextPreset == "SLATE_DARK"
+                                aiThemePreset = nextPreset
                                 aiIsDarkTheme = nextDark
-                                persist(appData.copy(settings = appData.settings.copy(darkMode = nextDark)))
+                                persist(appData.copy(settings = appData.settings.copy(darkMode = nextDark, themePreset = nextPreset)))
                             }
                             SmallChipButton("⚙ 设置", Color(0xFF1E293B)) {
                                 scope.launch { drawerState.close() }
@@ -1083,64 +1088,303 @@ internal fun AiChatRootScreen() {
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            var tuneTab by remember { mutableIntStateOf(0) }
+                            val bodyPct = weightToPct(appData.settings.bodyFontWeight)
+                            val boldPct = weightToPct(appData.settings.boldFontWeight)
+
+                            // 顶栏：单行防挤压 + 右侧固定完成按钮
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    "实时调字 · 字号 ${appData.settings.fontScalePct}% / 正文 ${appData.settings.bodyFontWeight} / 加粗 ${appData.settings.boldFontWeight}",
+                                    "外观与字效",
                                     color = TextPrimary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    SmallChipButton(if (appData.settings.darkMode) "☀ 白天" else "🌙 夜间", ChipIdleBg) {
-                                        val nextDark = !appData.settings.darkMode
-                                        aiIsDarkTheme = nextDark
-                                        persist(appData.copy(settings = appData.settings.copy(darkMode = nextDark)))
-                                    }
-                                    SmallChipButton("完成", AccentBlue) {
-                                        showLiveFontPanel = false
+                                Text(
+                                    "${appData.settings.fontScalePct}% · ${currentAiTheme().name}",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                SmallChipButton("完成", AccentBlue) {
+                                    showLiveFontPanel = false
+                                }
+                            }
+
+                            // 3 分段胶囊标签：字号粗细 / 背景主题 / 点缀配色
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(SurfaceDark)
+                                    .border(1.dp, BorderDark, RoundedCornerShape(10.dp))
+                                    .padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                listOf("字号粗细", "背景主题", "点缀配色").forEachIndexed { idx, title ->
+                                    val sel = tuneTab == idx
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(if (sel) AccentBlue else Color.Transparent)
+                                            .clickable { tuneTab = idx }
+                                            .padding(vertical = 6.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            title,
+                                            color = if (sel) Color.White else TextSecondary,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
                                     }
                                 }
                             }
-                            Slider(
-                                value = appData.settings.fontScalePct.toFloat().coerceIn(70f, 160f),
-                                onValueChange = { v ->
-                                    val pct = (kotlin.math.round(v / 5f) * 5).toInt().coerceIn(70, 160)
-                                    if (pct != appData.settings.fontScalePct) {
-                                        persist(appData.copy(settings = appData.settings.copy(fontScalePct = pct)))
+
+                            when (tuneTab) {
+                                0 -> {
+                                    // 1) 字号：精确 1% 步进
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("字号大小", color = TextSecondary, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                        Text(
+                                            "${appData.settings.fontScalePct}%",
+                                            color = AccentCyan,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
                                     }
-                                },
-                                valueRange = 70f..160f,
-                                modifier = Modifier.fillMaxWidth().height(26.dp)
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("正文:", color = TextSecondary, fontSize = 11.sp)
-                                listOf(300 to "细", 400 to "常规", 500 to "中", 600 to "半粗", 700 to "粗").forEach { (w, lbl) ->
-                                    val sel = appData.settings.bodyFontWeight == w
-                                    SmallChipButton(lbl, if (sel) AccentBlue else ChipIdleBg) {
-                                        aiBodyFontWeight = w
-                                        persist(appData.copy(settings = appData.settings.copy(bodyFontWeight = w)))
+                                    Slider(
+                                        value = appData.settings.fontScalePct.toFloat().coerceIn(60f, 180f),
+                                        onValueChange = { v ->
+                                            val pct = kotlin.math.round(v).toInt().coerceIn(60, 180)
+                                            if (pct != appData.settings.fontScalePct) {
+                                                persist(appData.copy(settings = appData.settings.copy(fontScalePct = pct)))
+                                            }
+                                        },
+                                        valueRange = 60f..180f,
+                                        colors = SliderDefaults.colors(
+                                            thumbColor = AccentBlue,
+                                            activeTrackColor = AccentBlue,
+                                            inactiveTrackColor = BorderDark
+                                        ),
+                                        modifier = Modifier.fillMaxWidth().height(24.dp)
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        listOf(-5 to "-5%", -1 to "-1%", 0 to "100%", 1 to "+1%", 5 to "+5%").forEach { (delta, lbl) ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(if (delta == 0) ActiveCardBg else SurfaceDark)
+                                                    .border(1.dp, BorderDark, RoundedCornerShape(8.dp))
+                                                    .clickable {
+                                                        val next = if (delta == 0) 100 else (appData.settings.fontScalePct + delta).coerceIn(60, 180)
+                                                        persist(appData.copy(settings = appData.settings.copy(fontScalePct = next)))
+                                                    }
+                                                    .padding(vertical = 5.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    lbl,
+                                                    color = if (delta == 0) AccentCyan else TextPrimary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    softWrap = false
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // 2) 正文粗细：每次 5% 递增递减
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text("正文 ${bodyPct}%", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, modifier = Modifier.width(62.dp))
+                                        SmallChipButton("-5%", ChipIdleBg) {
+                                            val w = pctToWeight((bodyPct - 5).coerceIn(0, 100))
+                                            aiBodyFontWeight = w
+                                            persist(appData.copy(settings = appData.settings.copy(bodyFontWeight = w)))
+                                        }
+                                        Slider(
+                                            value = bodyPct.toFloat(),
+                                            onValueChange = { v ->
+                                                val p = (kotlin.math.round(v / 5f).toInt() * 5).coerceIn(0, 100)
+                                                val w = pctToWeight(p)
+                                                if (w != appData.settings.bodyFontWeight) {
+                                                    aiBodyFontWeight = w
+                                                    persist(appData.copy(settings = appData.settings.copy(bodyFontWeight = w)))
+                                                }
+                                            },
+                                            valueRange = 0f..100f,
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = AccentBlue,
+                                                activeTrackColor = AccentBlue,
+                                                inactiveTrackColor = BorderDark
+                                            ),
+                                            modifier = Modifier.weight(1f).height(24.dp)
+                                        )
+                                        SmallChipButton("+5%", AccentBlue) {
+                                            val w = pctToWeight((bodyPct + 5).coerceIn(0, 100))
+                                            aiBodyFontWeight = w
+                                            persist(appData.copy(settings = appData.settings.copy(bodyFontWeight = w)))
+                                        }
+                                    }
+
+                                    // 3) 加粗粗细：每次 5% 递增递减
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text("加粗 ${boldPct}%", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, modifier = Modifier.width(62.dp))
+                                        SmallChipButton("-5%", ChipIdleBg) {
+                                            val w = pctToWeight((boldPct - 5).coerceIn(0, 100))
+                                            aiBoldFontWeight = w
+                                            persist(appData.copy(settings = appData.settings.copy(boldFontWeight = w)))
+                                        }
+                                        Slider(
+                                            value = boldPct.toFloat(),
+                                            onValueChange = { v ->
+                                                val p = (kotlin.math.round(v / 5f).toInt() * 5).coerceIn(0, 100)
+                                                val w = pctToWeight(p)
+                                                if (w != appData.settings.boldFontWeight) {
+                                                    aiBoldFontWeight = w
+                                                    persist(appData.copy(settings = appData.settings.copy(boldFontWeight = w)))
+                                                }
+                                            },
+                                            valueRange = 0f..100f,
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = AccentBlue,
+                                                activeTrackColor = AccentBlue,
+                                                inactiveTrackColor = BorderDark
+                                            ),
+                                            modifier = Modifier.weight(1f).height(24.dp)
+                                        )
+                                        SmallChipButton("+5%", AccentBlue) {
+                                            val w = pctToWeight((boldPct + 5).coerceIn(0, 100))
+                                            aiBoldFontWeight = w
+                                            persist(appData.copy(settings = appData.settings.copy(boldFontWeight = w)))
+                                        }
                                     }
                                 }
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("加粗:", color = TextSecondary, fontSize = 11.sp)
-                                listOf(600 to "半粗", 700 to "粗", 800 to "特粗", 900 to "超粗").forEach { (w, lbl) ->
-                                    val sel = appData.settings.boldFontWeight == w
-                                    SmallChipButton(lbl, if (sel) AccentTeal else ChipIdleBg) {
-                                        aiBoldFontWeight = w
-                                        persist(appData.copy(settings = appData.settings.copy(boldFontWeight = w)))
+                                1 -> {
+                                    // 6 套高颜值背景主题（2x3 网格）
+                                    AI_THEME_PRESETS.chunked(3).forEach { rowItems ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            rowItems.forEach { preset ->
+                                                val sel = currentAiTheme().id == preset.id
+                                                Row(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(if (sel) ActiveCardBg else SurfaceDark)
+                                                        .border(
+                                                            width = if (sel) 1.5.dp else 1.dp,
+                                                            color = if (sel) AccentBlue else BorderDark,
+                                                            shape = RoundedCornerShape(10.dp)
+                                                        )
+                                                        .clickable {
+                                                            aiThemePreset = preset.id
+                                                            aiIsDarkTheme = preset.isDark
+                                                            persist(appData.copy(settings = appData.settings.copy(darkMode = preset.isDark, themePreset = preset.id)))
+                                                        }
+                                                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(16.dp)
+                                                            .clip(CircleShape)
+                                                            .background(preset.previewSwatch)
+                                                            .border(1.dp, BorderDark, CircleShape)
+                                                    )
+                                                    Text(
+                                                        preset.name,
+                                                        color = TextPrimary,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                else -> {
+                                    // 6 种高级点缀强调色（2x3 网格）
+                                    AI_ACCENT_PRESETS.chunked(3).forEach { rowItems ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            rowItems.forEach { accent ->
+                                                val sel = currentAiAccent().id == accent.id
+                                                Row(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(if (sel) ActiveCardBg else SurfaceDark)
+                                                        .border(
+                                                            width = if (sel) 1.5.dp else 1.dp,
+                                                            color = if (sel) accent.primary else BorderDark,
+                                                            shape = RoundedCornerShape(10.dp)
+                                                        )
+                                                        .clickable {
+                                                            aiAccentPreset = accent.id
+                                                            persist(appData.copy(settings = appData.settings.copy(accentPreset = accent.id)))
+                                                        }
+                                                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(16.dp)
+                                                            .clip(CircleShape)
+                                                            .background(accent.primary)
+                                                    )
+                                                    Text(
+                                                        accent.name,
+                                                        color = TextPrimary,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1809,8 +2053,9 @@ private fun ChatMessageCard(
             Column(
                 modifier = Modifier
                     .widthIn(max = 300.dp)
-                    .clip(RoundedCornerShape(22.dp))
+                    .clip(RoundedCornerShape(20.dp))
                     .background(CardDark)
+                    .border(1.dp, AccentBlue.copy(alpha = 0.16f), RoundedCornerShape(20.dp))
                     .clickable { showUserActions = !showUserActions }
                     .padding(horizontal = 16.dp, vertical = 11.dp)
             ) {

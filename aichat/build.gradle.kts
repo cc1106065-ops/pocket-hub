@@ -12,8 +12,8 @@ android {
         applicationId = "com.pockethub.aichat"
         minSdk = 24
         targetSdk = 34
-        versionCode = 16
-        versionName = "1.7.5"
+        versionCode = 17
+        versionName = "1.7.6"
         resourceConfigurations += listOf("zh", "zh-rCN", "en")
     }
 
