@@ -656,6 +656,13 @@ public final class PcRemoteHub {
         }, "RetroRemote-Mic");
         micThread.setDaemon(true);
         micThread.start();
+
+        Thread streamThread = new Thread(new Runnable() {
+            @Override
+            public void run() { runStreamServer(); }
+        }, "RetroRemote-Stream8100");
+        streamThread.setDaemon(true);
+        streamThread.start();
     }
 
     public void stop() {
@@ -1658,23 +1665,30 @@ public final class PcRemoteHub {
     }
 
     private void runStreamServer() {
-        try {
-            ServerSocket ss = new ServerSocket();
-            ss.setReuseAddress(true);
-            ss.bind(new InetSocketAddress(STREAM_PORT));
-            streamServer = ss;
-            while (running.get()) {
-                Socket sock = null;
-                try {
-                    sock = ss.accept();
-                } catch (Throwable t) {
-                    break;
+        while (running.get()) {
+            ServerSocket ss = null;
+            try {
+                ss = new ServerSocket();
+                ss.setReuseAddress(true);
+                ss.bind(new InetSocketAddress(STREAM_PORT));
+                streamServer = ss;
+                while (running.get() && !ss.isClosed()) {
+                    Socket sock = null;
+                    try {
+                        sock = ss.accept();
+                    } catch (Throwable t) {
+                        break;
+                    }
+                    if (sock != null) {
+                        handleStreamSocket(sock);
+                    }
                 }
-                if (sock != null) {
-                    handleStreamSocket(sock);
-                }
+            } catch (Throwable ignored) {
+                try { Thread.sleep(1000L); } catch (Throwable ignored2) {}
+            } finally {
+                try { if (ss != null) ss.close(); } catch (Throwable ignored) {}
+                if (streamServer == ss) streamServer = null;
             }
-        } catch (Throwable ignored) {
         }
     }
 
