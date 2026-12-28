@@ -137,6 +137,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
                         lastBatPct, lastBatCharging, lastBatFull, lastBatVoltMv, screenDimmed);
                 if (remoteView != null) remoteView.updateLivePower(snap);
                 if (mediaView != null) mediaView.updateLivePower(snap);
+                if (sunflowerView != null) sunflowerView.updateLivePower(snap);
             }
             uiHandler.postDelayed(this, 5000L);
         }
@@ -160,6 +161,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
                         lastBatPct, lastBatCharging, lastBatFull, lastBatVoltMv, screenDimmed);
                 if (remoteView != null) remoteView.updateLivePower(snap);
                 if (mediaView != null) mediaView.updateLivePower(snap);
+                if (sunflowerView != null) sunflowerView.updateLivePower(snap);
             }
         }
     };

@@ -1706,6 +1706,9 @@ public final class PcRemoteHub {
 
                     BitmapFactory.Options opts = new BitmapFactory.Options();
                     opts.inPreferredConfig = Bitmap.Config.RGB_565;
+                    opts.inSampleSize = 1;
+                    opts.inScaled = false;
+                    opts.inDither = false;
                     opts.inPurgeable = true;
                     opts.inInputShareable = true;
 

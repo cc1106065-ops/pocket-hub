@@ -6,6 +6,8 @@ import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
@@ -13,16 +15,21 @@ import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.TextUtils;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.List;
+import java.util.Locale;
 
 public final class SunflowerCanvasView extends LinearLayout implements PcRemoteHub.FrameListener, PcRemoteHub.WinListListener {
     public interface OrientationCallback {
@@ -30,25 +37,25 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
     }
 
     private static final String PREFS = "retro_sunflower_prefs";
-    private static final String[] BITRATE_LABELS = { "极省 (Q22)", "省流 (Q32)", "均衡 (Q45)", "高清 (Q60)", "原画 (Q76)" };
-    private static final int[] BITRATE_Q = { 22, 32, 45, 60, 76 };
+    private static final String[] BITRATE_LABELS = { "极省 (Q22)", "省流 (Q34)", "均衡 (Q50)", "高清 (Q68)", "原画 (Q84)" };
+    private static final int[] BITRATE_Q = { 22, 34, 50, 68, 84 };
     private static final String[] QUALITY_MODES = { "1080p", "720p", "480p", "360p", "240p" };
-    private static final String[] QUALITY_LABELS = { "1080P", "720P", "480P (推荐)", "360P (省流)", "240P (极省)" };
+    private static final String[] QUALITY_LABELS = { "1080P (超清)", "720P (高清)", "480P (均衡)", "360P (省流)", "240P (极省)" };
     private static final int[] FPS_VALS = { 12, 15, 24, 30, 60 };
-    private static final String[] FPS_LABELS = { "12帧 (极省)", "15帧 (推荐)", "24帧", "30帧", "60帧" };
+    private static final String[] FPS_LABELS = { "12帧 (极省)", "15帧 (均衡)", "24帧", "30帧", "60帧" };
 
     private final Context ctx;
     private final SharedPreferences prefs;
     private final PcRemoteHub hub;
     private final OrientationCallback orientationCallback;
     private final ScreenCanvas screenCanvas;
+    private final TextView lblStatus;
+    private final TextView lblPower;
     private final Button btnWindow;
-    private final Button btnPointerMode;
-    private final Button btnZoomReset;
-    private final TextView lblFps;
+    private final Button btnSettings;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
 
-    private boolean directTouchMode = true;
+    private boolean directTouchMode = false; // 默认指针模式：单指滑光标，双指滑屏+缩放
     private boolean dataSaverMode;
     private boolean autoWanDataSaver;
     private int bitrateTier;
@@ -59,22 +66,35 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
     private String monitoredHwnd = "0";
     private String monitoredTitle = "";
     private long enteredStreamAtMs = 0L;
+    private int lastFps = 0;
+    private int lastFrameW = 0;
+    private String lastPowerText = "功耗检测中...";
+    private int lastPowerColor = 0xFF94A3B8;
+
+    // 专业屏幕色彩调节（全部以 100% 为基准，支持 80%~120%，即上下各 20 档）
+    private int redPct;      // R 红：80~120
+    private int greenPct;    // G 绿：80~120
+    private int bluePct;     // B 蓝：80~120
+    private int whitePct;    // 白色阶：80~120
+    private int grayPct;     // 灰色阶：80~120
 
     private final Runnable stallWatchdog = new Runnable() {
         @Override
         public void run() {
             if (!streamingWanted || !foregroundActive) return;
+            updateStatusBar();
             if (hub.isConnected()) {
                 long now = System.currentTimeMillis();
                 long last = hub.getLastStreamFrameAtMs();
-                boolean never = (last == 0L && (now - enteredStreamAtMs) > 2500L);
-                boolean stalled = (last > 0L && (now - last) > 2800L);
+                boolean never = (last == 0L && (now - enteredStreamAtMs) > 2600L);
+                boolean stalled = (last > 0L && (now - last) > 3200L);
                 if (never || stalled) {
+                    enteredStreamAtMs = now;
                     hub.kickStreamReconnect();
                     pushEffectiveStreamCmd(true);
                 }
             }
-            uiHandler.postDelayed(this, 1600L);
+            uiHandler.postDelayed(this, 1000L);
         }
     };
 
@@ -84,12 +104,21 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
         this.prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         this.hub = hub;
         this.orientationCallback = orientationCb;
-        this.dataSaverMode = prefs.getBoolean("sf_data_saver", true);
-        this.autoWanDataSaver = prefs.getBoolean("sf_auto_wan_saver", true);
-        this.bitrateTier = prefs.getInt("sf_bitrate_tier", 1);
-        if (this.bitrateTier < 0 || this.bitrateTier >= BITRATE_Q.length) this.bitrateTier = 1;
-        this.qualityMode = prefs.getString("sf_quality_mode", "480p");
-        this.targetFps = prefs.getInt("sf_target_fps", 15);
+
+        // 默认不偷偷降画质，避免用户选了 1080P 原画却被省流压成 480P 糊图
+        this.dataSaverMode = prefs.getBoolean("sf_data_saver_v2", false);
+        this.autoWanDataSaver = prefs.getBoolean("sf_auto_wan_saver_v2", false);
+        this.bitrateTier = prefs.getInt("sf_bitrate_tier", 3);
+        if (this.bitrateTier < 0 || this.bitrateTier >= BITRATE_Q.length) this.bitrateTier = 3;
+        this.qualityMode = prefs.getString("sf_quality_mode", "720p");
+        this.targetFps = prefs.getInt("sf_target_fps", 24);
+        this.directTouchMode = prefs.getBoolean("sf_direct_touch", false);
+
+        this.redPct = clamp80to120(prefs.getInt("sf_r_v2", 100));
+        this.greenPct = clamp80to120(prefs.getInt("sf_g_v2", 98));
+        this.bluePct = clamp80to120(prefs.getInt("sf_b_v2", 94));
+        this.whitePct = clamp80to120(prefs.getInt("sf_white_v2", 88));
+        this.grayPct = clamp80to120(prefs.getInt("sf_gray_v2", 108));
 
         setOrientation(VERTICAL);
         setBackgroundColor(0xFF000000);
@@ -97,84 +126,132 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
         screenCanvas = new ScreenCanvas(context, hub, new ZoomListener() {
             @Override
             public void onZoomChanged(float scale) {
-                if (btnZoomReset != null) {
-                    int tenths = Math.round(scale * 10f);
-                    btnZoomReset.setText((tenths / 10) + "." + (tenths % 10) + "x");
-                    btnZoomReset.setBackgroundColor(scale > 1.05f ? 0xFFD97706 : 0xFF334155);
-                }
+                updateStatusBar();
             }
         });
+        screenCanvas.setDirectTouchMode(directTouchMode);
+        screenCanvas.applyColorTuning(redPct, greenPct, bluePct, whitePct, grayPct);
         addView(screenCanvas, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
 
+        // 精简底栏：左侧两行实时信息（线路/延迟/帧率/网速 + 功耗/预计剩余时间），右侧仅留「切窗口/单窗」与「设置」
         LinearLayout bar = new LinearLayout(context);
         bar.setOrientation(HORIZONTAL);
-        bar.setBackgroundColor(0xFF0F172A);
-        bar.setPadding(2, 3, 2, 3);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(0xFF0B1220);
+        bar.setPadding(5, 2, 5, 2);
 
-        lblFps = new TextView(context);
-        lblFps.setText("0f");
-        lblFps.setTextColor(0xFF34D399);
-        lblFps.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-        lblFps.setPadding(3, 0, 3, 0);
-        bar.addView(lblFps, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        LinearLayout infoCol = new LinearLayout(context);
+        infoCol.setOrientation(VERTICAL);
 
-        btnWindow = makeBarBtn(context, "切窗口", 0xFF0F766E);
+        lblStatus = new TextView(context);
+        lblStatus.setText("○ 直连 · --ms · 0fps · 0KB/s");
+        lblStatus.setTextColor(0xFF34D399);
+        lblStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f);
+        lblStatus.setSingleLine(true);
+        lblStatus.setEllipsize(TextUtils.TruncateAt.END);
+        infoCol.addView(lblStatus, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+
+        lblPower = new TextView(context);
+        lblPower.setText(lastPowerText);
+        lblPower.setTextColor(lastPowerColor);
+        lblPower.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.2f);
+        lblPower.setSingleLine(true);
+        lblPower.setEllipsize(TextUtils.TruncateAt.END);
+        infoCol.addView(lblPower, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+
+        LayoutParams infoLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
+        infoLp.setMargins(2, 0, 4, 0);
+        bar.addView(infoCol, infoLp);
+
+        btnWindow = makeCompactBtn(context, "切窗口", 0xFF0F766E);
         btnWindow.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
                 requestWindowPicker();
             }
         });
-        bar.addView(btnWindow, weightLp());
+        LayoutParams winLp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        winLp.setMargins(0, 0, 4, 0);
+        bar.addView(btnWindow, winLp);
 
-        Button btnRight = makeBarBtn(context, "右键", 0xFF7C3AED);
-        btnRight.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                hub.sendMouseBtn("right", "click");
-            }
-        });
-        bar.addView(btnRight, weightLp());
-
-        Button btnOps = makeBarBtn(context, "操作", 0xFF1D4ED8);
-        btnOps.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showQuickOpsDialog();
-            }
-        });
-        bar.addView(btnOps, weightLp());
-
-        btnPointerMode = makeBarBtn(context, "直点", 0xFF0369A1);
-        btnPointerMode.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                directTouchMode = !directTouchMode;
-                screenCanvas.setDirectTouchMode(directTouchMode);
-                btnPointerMode.setText(directTouchMode ? "直点" : "指针");
-            }
-        });
-        bar.addView(btnPointerMode, weightLp());
-
-        btnZoomReset = makeBarBtn(context, "1.0x", 0xFF334155);
-        btnZoomReset.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                screenCanvas.resetZoom();
-            }
-        });
-        bar.addView(btnZoomReset, weightLp());
-
-        Button btnSet = makeBarBtn(context, "设置", 0xFF475569);
-        btnSet.setOnClickListener(new OnClickListener() {
+        btnSettings = makeCompactBtn(context, "设置", 0xFF0284C7);
+        btnSettings.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
                 showSettingsDialog();
             }
         });
-        bar.addView(btnSet, weightLp());
+        bar.addView(btnSettings, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
 
         addView(bar, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+    }
+
+    private static int clamp80to120(int v) {
+        if (v < 80) return 80;
+        if (v > 120) return 120;
+        return v;
+    }
+
+    private Button makeCompactBtn(Context c, String text, int bg) {
+        Button b = new Button(c);
+        b.setText(text);
+        b.setTextColor(0xFFFFFFFF);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        b.setBackgroundColor(bg);
+        b.setPadding(8, 5, 8, 5);
+        b.setMinimumHeight(0);
+        b.setMinHeight(0);
+        b.setMinimumWidth(0);
+        b.setMinWidth(0);
+        return b;
+    }
+
+    public void updateLivePower(final LiveBatteryPower.Snapshot snap) {
+        if (snap == null) return;
+        lastPowerText = "功耗 " + snap.mediaText;
+        lastPowerColor = snap.color;
+        if (lblPower != null) {
+            uiHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    lblPower.setText(lastPowerText);
+                    lblPower.setTextColor(lastPowerColor);
+                }
+            });
+        }
+    }
+
+    private void updateWindowBtnStyle() {
+        if (btnWindow == null) return;
+        boolean single = !"0".equals(monitoredHwnd);
+        btnWindow.setText(single ? "单窗" : "切窗口");
+        btnWindow.setBackgroundColor(single ? 0xFFD97706 : 0xFF0F766E);
+    }
+
+    private void updateStatusBar() {
+        if (lblStatus == null) return;
+        boolean conn = hub.isConnected();
+        String route = "WAN".equals(hub.getActiveRouteMode()) ? "数据" : "直连";
+        long rtt = hub.getEffectiveRttMs();
+        String rttStr = (!conn || rtt < 0L) ? "--ms" : (rtt + "ms");
+        int kbps = hub.getStreamKbps();
+        String speedStr = (kbps >= 1024)
+                ? String.format(Locale.US, "%.2fMB/s", kbps / 1024f)
+                : (kbps + "KB/s");
+        String zoomStr = screenCanvas.getZoomScale() > 1.05f
+                ? String.format(Locale.US, " · %.1fx", screenCanvas.getZoomScale())
+                : "";
+        String resStr = lastFrameW > 0 ? (" · " + lastFrameW + "w") : "";
+        lblStatus.setText((conn ? "● " : "○ ") + route + " · " + rttStr + " · " + lastFps + "fps · " + speedStr + resStr + zoomStr);
+        if (!conn) {
+            lblStatus.setTextColor(0xFFEF4444);
+        } else if (rtt >= 0L && rtt <= 40L) {
+            lblStatus.setTextColor(0xFF34D399);
+        } else if (rtt <= 100L) {
+            lblStatus.setTextColor(0xFFFBBF24);
+        } else {
+            lblStatus.setTextColor(0xFFF87171);
+        }
     }
 
     private boolean isLowDataEffective() {
@@ -187,7 +264,7 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
         if (low && ("1080p".equals(effMode) || "720p".equals(effMode))) effMode = "480p";
         int effFps = (low && targetFps > 15) ? 15 : targetFps;
         int tierQ = BITRATE_Q[bitrateTier];
-        int effQ = low ? Math.min(tierQ, 32) : tierQ;
+        int effQ = low ? Math.min(tierQ, 34) : tierQ;
         hub.sendStreamCmd(active, effMode, effFps, effQ);
     }
 
@@ -202,8 +279,10 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
         if (!"0".equals(monitoredHwnd)) {
             hub.sendStreamWin(monitoredHwnd);
         }
+        updateWindowBtnStyle();
+        updateStatusBar();
         uiHandler.removeCallbacks(stallWatchdog);
-        uiHandler.postDelayed(stallWatchdog, 1600L);
+        uiHandler.postDelayed(stallWatchdog, 1000L);
     }
 
     public void stopStreaming() {
@@ -236,8 +315,10 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
             if (!"0".equals(monitoredHwnd)) {
                 hub.sendStreamWin(monitoredHwnd);
             }
+            updateWindowBtnStyle();
+            updateStatusBar();
             uiHandler.removeCallbacks(stallWatchdog);
-            uiHandler.postDelayed(stallWatchdog, 1600L);
+            uiHandler.postDelayed(stallWatchdog, 1000L);
         }
     }
 
@@ -255,6 +336,7 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
         if (!streamingWanted) return;
         monitoredHwnd = (activeHwnd == null || activeHwnd.length() == 0) ? "0" : activeHwnd;
         updateWindowBtnStyle();
+        updateStatusBar();
         final int n = titles.size();
         final String[] items = new String[n + 1];
         items[0] = "0".equals(monitoredHwnd)
@@ -283,20 +365,16 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
                     Toast.makeText(ctx, "已锁定监控窗口：" + monitoredTitle, Toast.LENGTH_SHORT).show();
                 }
                 updateWindowBtnStyle();
+                updateStatusBar();
             }
         });
         b.setNegativeButton("取消", null);
         b.show();
     }
 
-    private void updateWindowBtnStyle() {
-        boolean single = !"0".equals(monitoredHwnd);
-        btnWindow.setText(single ? "单窗" : "切窗口");
-        btnWindow.setBackgroundColor(single ? 0xFFD97706 : 0xFF0F766E);
-    }
-
     private void showQuickOpsDialog() {
         final String[] items = {
+                "右键点击（也可双指轻点）",
                 "复制 (Ctrl+C)",
                 "粘贴 (Ctrl+V)",
                 "全选 (Ctrl+A)",
@@ -308,19 +386,21 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
                 "立即刷新画面"
         };
         AlertDialog.Builder b = new AlertDialog.Builder(ctx);
-        b.setTitle("快捷操作（复制/移动文件）");
+        b.setTitle("电脑快捷操作");
         b.setItems(items, new DialogInterface.OnClickListener() {
             @Override
             public void onClick(DialogInterface dialog, int which) {
-                if (which == 0) hub.sendSpecialKey("COPY");
-                else if (which == 1) hub.sendSpecialKey("PASTE");
-                else if (which == 2) hub.sendSpecialKey("SELECT_ALL");
-                else if (which == 3) hub.sendSpecialKey("UNDO");
-                else if (which == 4) hub.sendSpecialKey("ENTER");
-                else if (which == 5) hub.sendSpecialKey("BACKSPACE");
-                else if (which == 6) hub.sendSysCmd("SHOW_DESKTOP");
-                else if (which == 7) hub.sendSysCmd("LOCK_PC");
-                else if (which == 8) {
+                if (which == 0) hub.sendMouseBtn("right", "click");
+                else if (which == 1) hub.sendCombo("CTRL+C");
+                else if (which == 2) hub.sendCombo("CTRL+V");
+                else if (which == 3) hub.sendCombo("CTRL+A");
+                else if (which == 4) hub.sendCombo("CTRL+Z");
+                else if (which == 5) hub.sendKey("ENTER");
+                else if (which == 6) hub.sendKey("BACKSPACE");
+                else if (which == 7) hub.sendSysCmd("SHOW_DESKTOP");
+                else if (which == 8) hub.sendSysCmd("LOCK_PC");
+                else if (which == 9) {
+                    enteredStreamAtMs = System.currentTimeMillis();
                     hub.kickStreamReconnect();
                     pushEffectiveStreamCmd(true);
                     Toast.makeText(ctx, "已强制刷新画面", Toast.LENGTH_SHORT).show();
@@ -332,51 +412,231 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
     }
 
     private void showSettingsDialog() {
-        String route = "WAN".equals(hub.getActiveRouteMode()) ? "跨网/热点" : "本地Wi-Fi";
+        String route = "WAN".equals(hub.getActiveRouteMode()) ? "数据/跨网" : "直连Wi-Fi";
         String wanNow = hub.getWanPcAddr();
         if (wanNow == null || wanNow.length() == 0) wanNow = "未设置";
+        String zoomLabel = String.format(Locale.US, "%.1fx", screenCanvas.getZoomScale());
         final String[] items = {
-                "省流模式：" + (dataSaverMode ? "开（省流量推荐）" : "关"),
-                "出门/热点自动省流：" + (autoWanDataSaver ? "开" : "关"),
-                "画面码率（五档）：" + BITRATE_LABELS[bitrateTier],
+                "屏幕色彩调节（RGB/白阶/灰阶 80%~120%）",
+                "右键 / 电脑快捷操作（复制/粘贴/刷新等）",
+                "操作模式：" + (directTouchMode ? "直点模式（点哪到哪）" : "指针模式（单指滑光标，双指滑屏缩放）"),
+                "重置画面缩放（当前 " + zoomLabel + " → 1.0x）",
                 "画面分辨率（五档）：" + qualityMode.toUpperCase(),
+                "画面码率（五档）：" + BITRATE_LABELS[bitrateTier],
                 "画面帧率（五档）：" + targetFps + "帧",
-                "切窗口监控：" + ("0".equals(monitoredHwnd) ? "当前全屏" : ("单窗(" + monitoredTitle + ")")),
+                "强制省流限画质：" + (dataSaverMode ? "开（限制480P/Q34）" : "关（按所选画质直出）"),
+                "出门/热点自动省流：" + (autoWanDataSaver ? "开" : "关"),
                 "出门跨网直连地址：" + wanNow + " [" + route + "]",
                 "切换横屏 / 竖屏"
         };
         AlertDialog.Builder b = new AlertDialog.Builder(ctx);
-        b.setTitle("向日葵设置（实时 " + hub.getStreamKbps() + "KB/s）");
+        b.setTitle("向日葵设置（" + route + " · " + hub.getStreamKbps() + "KB/s）");
         b.setItems(items, new DialogInterface.OnClickListener() {
             @Override
             public void onClick(DialogInterface dialog, int which) {
                 if (which == 0) {
-                    dataSaverMode = !dataSaverMode;
-                    prefs.edit().putBoolean("sf_data_saver", dataSaverMode).commit();
-                    pushEffectiveStreamCmd(true);
-                    showSettingsDialog();
+                    showColorTuningDialog();
                 } else if (which == 1) {
-                    autoWanDataSaver = !autoWanDataSaver;
-                    prefs.edit().putBoolean("sf_auto_wan_saver", autoWanDataSaver).commit();
+                    showQuickOpsDialog();
+                } else if (which == 2) {
+                    directTouchMode = !directTouchMode;
+                    prefs.edit().putBoolean("sf_direct_touch", directTouchMode).commit();
+                    screenCanvas.setDirectTouchMode(directTouchMode);
+                    Toast.makeText(ctx, directTouchMode ? "已切为直点模式" : "已切为指针模式（单指滑光标，双指滑屏缩放）", Toast.LENGTH_SHORT).show();
+                    showSettingsDialog();
+                } else if (which == 3) {
+                    screenCanvas.resetZoom();
+                    Toast.makeText(ctx, "已重置为 1.0x", Toast.LENGTH_SHORT).show();
+                } else if (which == 4) {
+                    showQualityPicker();
+                } else if (which == 5) {
+                    showBitratePicker();
+                } else if (which == 6) {
+                    showFpsPicker();
+                } else if (which == 7) {
+                    dataSaverMode = !dataSaverMode;
+                    prefs.edit().putBoolean("sf_data_saver_v2", dataSaverMode).commit();
                     pushEffectiveStreamCmd(true);
                     showSettingsDialog();
-                } else if (which == 2) {
-                    showBitratePicker();
-                } else if (which == 3) {
-                    showQualityPicker();
-                } else if (which == 4) {
-                    showFpsPicker();
-                } else if (which == 5) {
-                    requestWindowPicker();
-                } else if (which == 6) {
+                } else if (which == 8) {
+                    autoWanDataSaver = !autoWanDataSaver;
+                    prefs.edit().putBoolean("sf_auto_wan_saver_v2", autoWanDataSaver).commit();
+                    pushEffectiveStreamCmd(true);
+                    showSettingsDialog();
+                } else if (which == 9) {
                     showWanAddrDialog();
-                } else if (which == 7) {
+                } else if (which == 10) {
                     if (orientationCallback != null) orientationCallback.onToggleOrientation();
                 }
             }
         });
         b.setNegativeButton("关闭", null);
         b.show();
+    }
+
+    private void saveAndApplyColor() {
+        prefs.edit()
+                .putInt("sf_r_v2", redPct)
+                .putInt("sf_g_v2", greenPct)
+                .putInt("sf_b_v2", bluePct)
+                .putInt("sf_white_v2", whitePct)
+                .putInt("sf_gray_v2", grayPct)
+                .commit();
+        screenCanvas.applyColorTuning(redPct, greenPct, bluePct, whitePct, grayPct);
+    }
+
+    private String fmtDelta(int pct) {
+        int d = pct - 100;
+        return pct + "% (" + (d >= 0 ? ("+" + d) : String.valueOf(d)) + "档)";
+    }
+
+    private void showColorTuningDialog() {
+        ScrollView sv = new ScrollView(ctx);
+        LinearLayout root = new LinearLayout(ctx);
+        root.setOrientation(VERTICAL);
+        root.setPadding(10, 6, 10, 6);
+
+        // 一键预设（全部在 80%~120% 范围内）
+        LinearLayout presetRow = new LinearLayout(ctx);
+        presetRow.setOrientation(HORIZONTAL);
+        final String[] presetNames = { "默认100", "压白清晰", "深灰护眼", "暖色降蓝" };
+        // { R, G, B, White, Gray }
+        final int[][] presetVals = {
+                { 100, 100, 100, 100, 100 },
+                { 100, 98, 94, 88, 108 },
+                { 96, 95, 90, 82, 116 },
+                { 104, 96, 84, 88, 106 }
+        };
+
+        final TextView[] tvs = new TextView[5];
+        final SeekBar[] sbs = new SeekBar[5];
+        final String[] chNames = { "红色通道 R", "绿色通道 G", "蓝色通道 B", "白色阶（高光）", "灰色阶（灰黑对比）" };
+
+        final Runnable syncAll = new Runnable() {
+            @Override
+            public void run() {
+                int[] vals = { redPct, greenPct, bluePct, whitePct, grayPct };
+                for (int i = 0; i < 5; i++) {
+                    tvs[i].setText(chNames[i] + "：" + fmtDelta(vals[i]));
+                    sbs[i].setProgress(vals[i] - 80);
+                }
+            }
+        };
+
+        for (int i = 0; i < presetNames.length; i++) {
+            final int idx = i;
+            Button pb = new Button(ctx);
+            pb.setText(presetNames[i]);
+            pb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+            pb.setPadding(3, 4, 3, 4);
+            pb.setMinimumHeight(0);
+            pb.setMinHeight(0);
+            pb.setOnClickListener(new OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    redPct = presetVals[idx][0];
+                    greenPct = presetVals[idx][1];
+                    bluePct = presetVals[idx][2];
+                    whitePct = presetVals[idx][3];
+                    grayPct = presetVals[idx][4];
+                    syncAll.run();
+                    saveAndApplyColor();
+                }
+            });
+            presetRow.addView(pb, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+        }
+        root.addView(presetRow, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+
+        for (int i = 0; i < 5; i++) {
+            final int ch = i;
+            tvs[i] = new TextView(ctx);
+            tvs[i].setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            tvs[i].setPadding(0, 6, 0, 1);
+            root.addView(tvs[i]);
+
+            LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+
+            Button btnMinus = new Button(ctx);
+            btnMinus.setText("-");
+            btnMinus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            btnMinus.setPadding(10, 2, 10, 2);
+            btnMinus.setMinimumHeight(0);
+            btnMinus.setMinHeight(0);
+            btnMinus.setMinimumWidth(0);
+            btnMinus.setMinWidth(0);
+
+            sbs[i] = new SeekBar(ctx);
+            sbs[i].setMax(40); // 80..120 (0..40, 20 = 100%)
+
+            Button btnPlus = new Button(ctx);
+            btnPlus.setText("+");
+            btnPlus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            btnPlus.setPadding(10, 2, 10, 2);
+            btnPlus.setMinimumHeight(0);
+            btnPlus.setMinHeight(0);
+            btnPlus.setMinimumWidth(0);
+            btnPlus.setMinWidth(0);
+
+            btnMinus.setOnClickListener(new OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    adjustChannel(ch, -1);
+                    syncAll.run();
+                    saveAndApplyColor();
+                }
+            });
+            btnPlus.setOnClickListener(new OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    adjustChannel(ch, +1);
+                    syncAll.run();
+                    saveAndApplyColor();
+                }
+            });
+            sbs[i].setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override
+                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                    if (!fromUser) return;
+                    setChannel(ch, 80 + progress);
+                    tvs[ch].setText(chNames[ch] + "：" + fmtDelta(80 + progress));
+                    saveAndApplyColor();
+                }
+                @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+                @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+            });
+
+            row.addView(btnMinus, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+            row.addView(sbs[i], new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(btnPlus, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+            root.addView(row, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        }
+
+        syncAll.run();
+        sv.addView(root);
+        AlertDialog.Builder b = new AlertDialog.Builder(ctx);
+        b.setTitle("RGB / 白色阶 / 灰色阶调节（80~120%）");
+        b.setView(sv);
+        b.setPositiveButton("完成", null);
+        b.show();
+    }
+
+    private void setChannel(int ch, int val) {
+        int v = clamp80to120(val);
+        if (ch == 0) redPct = v;
+        else if (ch == 1) greenPct = v;
+        else if (ch == 2) bluePct = v;
+        else if (ch == 3) whitePct = v;
+        else if (ch == 4) grayPct = v;
+    }
+
+    private void adjustChannel(int ch, int delta) {
+        if (ch == 0) redPct = clamp80to120(redPct + delta);
+        else if (ch == 1) greenPct = clamp80to120(greenPct + delta);
+        else if (ch == 2) bluePct = clamp80to120(bluePct + delta);
+        else if (ch == 3) whitePct = clamp80to120(whitePct + delta);
+        else if (ch == 4) grayPct = clamp80to120(grayPct + delta);
     }
 
     private void showBitratePicker() {
@@ -387,8 +647,18 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
             public void onClick(DialogInterface dialog, int which) {
                 bitrateTier = which;
                 prefs.edit().putInt("sf_bitrate_tier", bitrateTier).commit();
+                if (which >= 3 && (dataSaverMode || autoWanDataSaver)) {
+                    dataSaverMode = false;
+                    autoWanDataSaver = false;
+                    prefs.edit()
+                            .putBoolean("sf_data_saver_v2", false)
+                            .putBoolean("sf_auto_wan_saver_v2", false)
+                            .commit();
+                    Toast.makeText(ctx, "已切为" + BITRATE_LABELS[bitrateTier] + "（已自动关闭省流限画质）", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(ctx, "已切换码率：" + BITRATE_LABELS[bitrateTier], Toast.LENGTH_SHORT).show();
+                }
                 pushEffectiveStreamCmd(true);
-                Toast.makeText(ctx, "已切换码率：" + BITRATE_LABELS[bitrateTier], Toast.LENGTH_SHORT).show();
                 showSettingsDialog();
             }
         });
@@ -406,8 +676,18 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
             public void onClick(DialogInterface dialog, int which) {
                 qualityMode = QUALITY_MODES[which];
                 prefs.edit().putString("sf_quality_mode", qualityMode).commit();
+                if (("1080p".equals(qualityMode) || "720p".equals(qualityMode)) && (dataSaverMode || autoWanDataSaver)) {
+                    dataSaverMode = false;
+                    autoWanDataSaver = false;
+                    prefs.edit()
+                            .putBoolean("sf_data_saver_v2", false)
+                            .putBoolean("sf_auto_wan_saver_v2", false)
+                            .commit();
+                    Toast.makeText(ctx, "已切为 " + qualityMode.toUpperCase() + "（已自动关闭省流限画质）", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(ctx, "已切换分辨率：" + qualityMode.toUpperCase(), Toast.LENGTH_SHORT).show();
+                }
                 pushEffectiveStreamCmd(true);
-                Toast.makeText(ctx, "已切换分辨率：" + qualityMode.toUpperCase(), Toast.LENGTH_SHORT).show();
                 showSettingsDialog();
             }
         });
@@ -443,12 +723,12 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
         AlertDialog.Builder b = new AlertDialog.Builder(ctx);
         b.setTitle("出门跨网直连地址（连手机热点自动切）");
         b.setView(et);
-        b.setPositiveButton("保存并重连", new DialogInterface.OnClickListener() {
+        b.setPositiveButton("保存并直连", new DialogInterface.OnClickListener() {
             @Override
             public void onClick(DialogInterface dialog, int which) {
-                hub.setWanPcAddr(et.getText().toString().trim());
-                hub.kickStreamReconnect();
-                Toast.makeText(ctx, "已保存跨网直连地址，离家连热点将自动切换", Toast.LENGTH_SHORT).show();
+                String addr = et.getText() == null ? "" : et.getText().toString().trim();
+                hub.setWanPcAddr(addr);
+                Toast.makeText(ctx, addr.length() > 0 ? "已保存跨网地址，离家自动直连" : "已清空跨网地址", Toast.LENGTH_SHORT).show();
             }
         });
         b.setNegativeButton("取消", null);
@@ -457,35 +737,25 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
 
     @Override
     public void onNewFrame(final Bitmap bmp, final int curX, final int curY, final int curShape, final int fps) {
-        post(new Runnable() {
+        if (!streamingWanted || !foregroundActive) {
+            if (bmp != null && !bmp.isRecycled()) bmp.recycle();
+            return;
+        }
+        uiHandler.post(new Runnable() {
             @Override
             public void run() {
-                int kbps = hub.getStreamKbps();
-                lblFps.setText(fps + "f " + kbps + "K");
+                if (!streamingWanted || !foregroundActive) {
+                    if (bmp != null && !bmp.isRecycled()) bmp.recycle();
+                    return;
+                }
+                lastFps = fps;
+                if (bmp != null && !bmp.isRecycled()) {
+                    lastFrameW = bmp.getWidth();
+                }
                 screenCanvas.updateFrame(bmp, curX, curY, curShape);
+                updateStatusBar();
             }
         });
-    }
-
-    private LayoutParams weightLp() {
-        LayoutParams lp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
-        lp.leftMargin = 1;
-        lp.rightMargin = 1;
-        return lp;
-    }
-
-    private Button makeBarBtn(Context ctx, String label, int bgColor) {
-        Button b = new Button(ctx);
-        b.setText(label);
-        b.setTextColor(0xFFF8FAFC);
-        b.setBackgroundColor(bgColor);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-        b.setPadding(1, 6, 1, 6);
-        b.setMinHeight(0);
-        b.setMinimumHeight(0);
-        b.setMinWidth(0);
-        b.setMinimumWidth(0);
-        return b;
     }
 
     private interface ZoomListener {
@@ -507,16 +777,22 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
         private Bitmap currentBmp = null;
         private int curX = 5000;
         private int curY = 5000;
+        private float localCurX = 0.5f;
+        private float localCurY = 0.5f;
+        private boolean localCurInit = false;
         private int curShape = 0;
-        private boolean directTouchMode = true;
+        private boolean directTouchMode = false;
 
         private float zoomScale = 1.0f;
         private float panX = 0f;
         private float panY = 0f;
         private boolean pinching = false;
         private boolean gestureHadMultiTouch = false;
+        private boolean twoFingerMoved = false;
         private float pinchStartDist = 1f;
         private float pinchStartScale = 1f;
+        private float pinchStartMidX = 0f;
+        private float pinchStartMidY = 0f;
         private float pinchLastMidX = 0f;
         private float pinchLastMidY = 0f;
 
@@ -557,8 +833,35 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
             infoPaint.setTextSize(13f);
         }
 
+        float getZoomScale() {
+            return zoomScale;
+        }
+
         void setDirectTouchMode(boolean direct) {
             this.directTouchMode = direct;
+        }
+
+        void applyColorTuning(int rPct, int gPct, int bPct, int whitePct, int grayPct) {
+            if (rPct == 100 && gPct == 100 && bPct == 100 && whitePct == 100 && grayPct == 100) {
+                bmpPaint.setColorFilter(null);
+            } else {
+                float r = rPct / 100f;
+                float g = gPct / 100f;
+                float bl = bPct / 100f;
+                // 白色阶 80%~120% 控制高光输出比例
+                float w = whitePct / 100f;
+                // 灰色阶 80%~120% 映射为对比度 + 灰阶偏移（>100% 压黑灰字更锐利，<100% 柔和灰阶）
+                float grayFactor = 1.0f + (grayPct - 100) * 0.018f; // 80->0.64, 100->1.0, 120->1.36
+                float t = 128f * (1f - grayFactor);
+                float[] m = new float[] {
+                        grayFactor * w * r, 0f, 0f, 0f, t * w * r,
+                        0f, grayFactor * w * g, 0f, 0f, t * w * g,
+                        0f, 0f, grayFactor * w * bl, 0f, t * w * bl,
+                        0f, 0f, 0f, 1f, 0f
+                };
+                bmpPaint.setColorFilter(new ColorMatrixColorFilter(new ColorMatrix(m)));
+            }
+            invalidate();
         }
 
         void resetZoom() {
@@ -574,6 +877,11 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
             currentBmp = bmp;
             curX = cx;
             curY = cy;
+            if (!localCurInit) {
+                localCurX = Math.max(0f, Math.min(1f, cx / 10000f));
+                localCurY = Math.max(0f, Math.min(1f, cy / 10000f));
+                localCurInit = true;
+            }
             curShape = shape;
             if (old != null && old != bmp && !old.isRecycled()) {
                 old.recycle();
@@ -624,9 +932,39 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
 
         private void sendAbsForPoint(float x, float y) {
             if (dstRect.width() <= 1f || dstRect.height() <= 1f) return;
-            float nx = (x - dstRect.left) / dstRect.width();
-            float ny = (y - dstRect.top) / dstRect.height();
+            float nx = Math.max(0f, Math.min(1f, (x - dstRect.left) / dstRect.width()));
+            float ny = Math.max(0f, Math.min(1f, (y - dstRect.top) / dstRect.height()));
+            localCurX = nx;
+            localCurY = ny;
+            localCurInit = true;
             hub.queueMouseMoveAbs(nx, ny);
+        }
+
+        private void moveLocalCursorByDelta(float dx, float dy) {
+            float rw = dstRect.width();
+            float rh = dstRect.height();
+            if (rw <= 1f || rh <= 1f) return;
+            float gain = 1.25f;
+            localCurX = Math.max(0f, Math.min(1f, localCurX + (dx * gain) / rw));
+            localCurY = Math.max(0f, Math.min(1f, localCurY + (dy * gain) / rh));
+            localCurInit = true;
+            hub.queueMouseMoveAbs(localCurX, localCurY);
+
+            // 放大状态下光标靠近屏幕边缘时自动微推画面跟随，绝不丢失光标
+            if (zoomScale > 1.02f && currentBmp != null && !currentBmp.isRecycled()) {
+                int vw = getWidth();
+                int vh = getHeight();
+                float px = dstRect.left + localCurX * rw;
+                float py = dstRect.top + localCurY * rh;
+                float mx = Math.min(vw * 0.14f, 36f);
+                float my = Math.min(vh * 0.14f, 36f);
+                if (px < mx) panX += (mx - px);
+                else if (px > vw - mx) panX -= (px - (vw - mx));
+                if (py < my) panY += (my - py);
+                else if (py > vh - my) panY -= (py - (vh - my));
+                clampPan(currentBmp.getWidth(), currentBmp.getHeight());
+            }
+            invalidate();
         }
 
         private static float spacing(MotionEvent e) {
@@ -653,8 +991,10 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
             computeDstRect(bw, bh);
             canvas.drawBitmap(currentBmp, srcRect, dstRect, bmpPaint);
 
-            float px = dstRect.left + (curX / 10000f) * dstRect.width();
-            float py = dstRect.top + (curY / 10000f) * dstRect.height();
+            float drawNx = localCurInit ? localCurX : (curX / 10000f);
+            float drawNy = localCurInit ? localCurY : (curY / 10000f);
+            float px = dstRect.left + drawNx * dstRect.width();
+            float py = dstRect.top + drawNy * dstRect.height();
             if (curShape == 1) {
                 cursorStroke.setColor(0xFFFFFFFF);
                 canvas.drawLine(px, py - 7f, px, py + 7f, cursorStroke);
@@ -688,10 +1028,12 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
                 draggingLeft = false;
                 pinching = false;
                 gestureHadMultiTouch = false;
+                twoFingerMoved = false;
                 handler.removeCallbacks(longPressDrag);
                 handler.postDelayed(longPressDrag, 350L);
-                if (directTouchMode && zoomScale <= 1.05f) {
+                if (directTouchMode) {
                     sendAbsForPoint(downX, downY);
+                    invalidate();
                 }
                 return true;
             } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
@@ -703,11 +1045,14 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
                     }
                     pinching = true;
                     gestureHadMultiTouch = true;
+                    twoFingerMoved = false;
                     moved = true;
                     pinchStartDist = spacing(event);
                     pinchStartScale = zoomScale;
-                    pinchLastMidX = (event.getX(0) + event.getX(1)) * 0.5f;
-                    pinchLastMidY = (event.getY(0) + event.getY(1)) * 0.5f;
+                    pinchStartMidX = (event.getX(0) + event.getX(1)) * 0.5f;
+                    pinchStartMidY = (event.getY(0) + event.getY(1)) * 0.5f;
+                    pinchLastMidX = pinchStartMidX;
+                    pinchLastMidY = pinchStartMidY;
                 }
                 return true;
             } else if (action == MotionEvent.ACTION_MOVE) {
@@ -715,9 +1060,14 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
                     float curDist = spacing(event);
                     float midX = (event.getX(0) + event.getX(1)) * 0.5f;
                     float midY = (event.getY(0) + event.getY(1)) * 0.5f;
+                    if (!twoFingerMoved && (Math.abs(curDist - pinchStartDist) > 10f
+                            || Math.abs(midX - pinchStartMidX) > 10f
+                            || Math.abs(midY - pinchStartMidY) > 10f)) {
+                        twoFingerMoved = true;
+                    }
                     float newScale = pinchStartScale * (curDist / Math.max(10f, pinchStartDist));
                     if (newScale < 1.0f) newScale = 1.0f;
-                    if (newScale > 8.0f) newScale = 8.0f;
+                    if (newScale > 12.0f) newScale = 12.0f;
 
                     float ratio = newScale / Math.max(1.0f, zoomScale);
                     float cx = getWidth() * 0.5f;
@@ -750,32 +1100,17 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
                 float dy = y - lastY;
                 lastX = x;
                 lastY = y;
-                if (!moved && (Math.abs(x - downX) > 9f || Math.abs(y - downY) > 9f)) {
+                if (!moved && (Math.abs(x - downX) > 6f || Math.abs(y - downY) > 6f)) {
                     moved = true;
                     handler.removeCallbacks(longPressDrag);
                 }
 
-                if (draggingLeft) {
-                    if (directTouchMode) {
-                        sendAbsForPoint(x, y);
-                    } else {
-                        int mx = Math.round(dx * 1.8f);
-                        int my = Math.round(dy * 1.8f);
-                        if (mx != 0 || my != 0) hub.queueMouseMoveRel(mx, my);
-                    }
-                } else if (zoomScale > 1.05f && moved) {
-                    panX += dx;
-                    panY += dy;
-                    if (currentBmp != null && !currentBmp.isRecycled()) {
-                        clampPan(currentBmp.getWidth(), currentBmp.getHeight());
-                    }
-                    invalidate();
-                } else if (directTouchMode) {
+                // 单指滑动始终控制光标移动（无论是否放大），绝不误滑屏幕；双指才控制画面平移与缩放！
+                if (directTouchMode) {
                     sendAbsForPoint(x, y);
-                } else {
-                    int mx = Math.round(dx * 1.8f);
-                    int my = Math.round(dy * 1.8f);
-                    if (mx != 0 || my != 0) hub.queueMouseMoveRel(mx, my);
+                    invalidate();
+                } else if (moved || draggingLeft) {
+                    moveLocalCursorByDelta(dx, dy);
                 }
                 return true;
             } else if (action == MotionEvent.ACTION_POINTER_UP) {
@@ -790,14 +1125,20 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
                     draggingLeft = false;
                     hub.sendMouseBtn("left", "up");
                     invalidate();
+                } else if (action == MotionEvent.ACTION_UP && gestureHadMultiTouch && !twoFingerMoved
+                        && (SystemClock.uptimeMillis() - downTime) < 420L) {
+                    // 双指轻点 = 右键点击
+                    hub.sendMouseBtn("right", "click");
                 } else if (action == MotionEvent.ACTION_UP && !gestureHadMultiTouch && !moved
                         && (SystemClock.uptimeMillis() - downTime) < 340L) {
                     if (directTouchMode) {
                         sendAbsForPoint(event.getX(), event.getY());
+                        invalidate();
                     }
                     hub.sendMouseBtn("left", "click");
                 }
                 gestureHadMultiTouch = false;
+                twoFingerMoved = false;
                 return true;
             }
             return super.onTouchEvent(event);
