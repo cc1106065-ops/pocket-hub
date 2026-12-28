@@ -409,12 +409,12 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
             @Override
             public void onClick(DialogInterface dialog, int which) {
                 if (which == 0) hub.sendMouseBtn("right", "click");
-                else if (which == 1) hub.sendCombo("CTRL+C");
-                else if (which == 2) hub.sendCombo("CTRL+V");
-                else if (which == 3) hub.sendCombo("CTRL+A");
-                else if (which == 4) hub.sendCombo("CTRL+Z");
-                else if (which == 5) hub.sendKey("ENTER");
-                else if (which == 6) hub.sendKey("BACKSPACE");
+                else if (which == 1) hub.sendSpecialKey("COPY");
+                else if (which == 2) hub.sendSpecialKey("PASTE");
+                else if (which == 3) hub.sendSpecialKey("SELECT_ALL");
+                else if (which == 4) hub.sendSpecialKey("UNDO");
+                else if (which == 5) hub.sendSpecialKey("ENTER");
+                else if (which == 6) hub.sendSpecialKey("BACKSPACE");
                 else if (which == 7) hub.sendSysCmd("SHOW_DESKTOP");
                 else if (which == 8) hub.sendSysCmd("LOCK_PC");
                 else if (which == 9) {
