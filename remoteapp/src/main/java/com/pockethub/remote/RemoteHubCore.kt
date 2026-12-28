@@ -276,17 +276,26 @@ internal object RemoteControlServer {
         acquireHighPerfWifiLock()
         VpnBypassNet.ensureProcessBypassesVpn(appCtx)
         Thread({
-            runCatching {
+            try {
                 val ss = ServerSocket()
                 ss.reuseAddress = true
                 ss.bind(InetSocketAddress(TCP_PORT))
                 serverSocket = ss
-                while (running.get()) {
-                    val sock = runCatching { ss.accept() }.getOrNull() ?: break
+                while (running.get() && !ss.isClosed) {
+                    val sock = try {
+                        ss.accept()
+                    } catch (_: Throwable) {
+                        if (!running.get() || ss.isClosed) break
+                        runCatching { Thread.sleep(150L) }
+                        continue
+                    }
                     handleNewClient(sock)
                 }
-            }.onFailure {
+            } catch (_: Throwable) {
+            } finally {
                 running.set(false)
+                runCatching { serverSocket?.close() }
+                serverSocket = null
                 notifyStatus()
             }
         }, "RemoteHub-TCP").start()
@@ -712,7 +721,8 @@ internal object RemoteStreamServer {
     const val STREAM_PORT = 8100
 
     private val running = AtomicBoolean(false)
-    private var serverSocket: ServerSocket? = null
+    private val acceptLoopAlive = AtomicBoolean(false)
+    @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var activeStreamSocket: Socket? = null
     @Volatile var lastFrameAtMs: Long = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -730,12 +740,23 @@ internal object RemoteStreamServer {
 
     fun ensureStarted() {
         val ss = serverSocket
-        if (!running.get() || ss == null || ss.isClosed) {
+        if (!running.get() || !acceptLoopAlive.get() || ss == null || ss.isClosed) {
             running.set(false)
+            acceptLoopAlive.set(false)
             runCatching { ss?.close() }
             serverSocket = null
             start()
         }
+    }
+
+    fun forceRestartServer() {
+        running.set(false)
+        acceptLoopAlive.set(false)
+        val oldSs = serverSocket
+        serverSocket = null
+        runCatching { oldSs?.close() }
+        kickReconnect()
+        start()
     }
 
     fun kickReconnect() {
@@ -753,17 +774,42 @@ internal object RemoteStreamServer {
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
+        acceptLoopAlive.set(true)
         Thread({
-            runCatching {
-                val ss = ServerSocket()
-                ss.reuseAddress = true
-                ss.bind(InetSocketAddress(STREAM_PORT))
-                serverSocket = ss
+            var ss: ServerSocket? = null
+            try {
                 while (running.get()) {
-                    val sock = runCatching { ss.accept() }.getOrNull() ?: break
-                    handleStream(sock)
+                    try {
+                        val bound = ServerSocket()
+                        bound.reuseAddress = true
+                        bound.bind(InetSocketAddress(STREAM_PORT))
+                        ss = bound
+                        serverSocket = bound
+                        while (running.get() && !bound.isClosed) {
+                            val sock = try {
+                                bound.accept()
+                            } catch (_: Throwable) {
+                                if (!running.get() || bound.isClosed) break
+                                runCatching { Thread.sleep(150L) }
+                                break
+                            }
+                            handleStream(sock)
+                        }
+                    } catch (_: Throwable) {
+                        if (!running.get()) break
+                        runCatching { Thread.sleep(250L) }
+                    } finally {
+                        runCatching { ss?.close() }
+                        if (serverSocket === ss) serverSocket = null
+                        ss = null
+                    }
                 }
-            }.onFailure { running.set(false) }
+            } finally {
+                acceptLoopAlive.set(false)
+                running.set(false)
+                runCatching { ss?.close() }
+                if (serverSocket === ss) serverSocket = null
+            }
         }, "RemoteHub-Stream-TCP").start()
     }
 
@@ -843,7 +889,9 @@ internal object RemoteStreamServer {
                     }
                 }
             }
-            mainHandler.post { currentFpsState.intValue = 0 }
+            if (activeStreamSocket === sock || activeStreamSocket == null) {
+                mainHandler.post { currentFpsState.intValue = 0 }
+            }
         }, "RemoteHub-Stream-Decoder")
         decoderThread.start()
 
@@ -889,8 +937,11 @@ internal object RemoteStreamServer {
             }
             streamAlive.set(false)
             synchronized(mailLock) { mailLock.notifyAll() }
+            if (activeStreamSocket === sock) {
+                activeStreamSocket = null
+                mainHandler.post { currentKbpsState.intValue = 0 }
+            }
             runCatching { sock.close() }
-            mainHandler.post { currentKbpsState.intValue = 0 }
         }, "RemoteHub-Stream-Reader").start()
     }
 }

@@ -66,8 +66,10 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalFocusManager
@@ -269,8 +271,25 @@ internal fun SunflowerRemoteView(
     var imeAutoZoomApplied by remember { mutableStateOf(false) }
     var bitrateTier by remember { mutableIntStateOf(prefs.getInt("rd_bitrate_tier", 2).coerceIn(0, 4)) }
     val density = LocalDensity.current
+    val rootView = LocalView.current.rootView
+    var imeHeightPx by remember { mutableIntStateOf(0) }
+    DisposableEffect(rootView) {
+        val rect = android.graphics.Rect()
+        val listener = android.view.ViewTreeObserver.OnGlobalLayoutListener {
+            rootView.getWindowVisibleDisplayFrame(rect)
+            val rootH = rootView.height
+            val diff = rootH - rect.bottom
+            val threshold = (rootH * 0.18f).toInt().coerceAtLeast(150)
+            val detected = if (rootH > 0 && diff > threshold) diff else 0
+            if (detected != imeHeightPx) imeHeightPx = detected
+        }
+        rootView.viewTreeObserver.addOnGlobalLayoutListener(listener)
+        onDispose {
+            rootView.viewTreeObserver.removeOnGlobalLayoutListener(listener)
+        }
+    }
     val imeBottomPx = WindowInsets.ime.getBottom(density)
-    val isSystemImeVisible = imeBottomPx > 80
+    val isSystemImeVisible = imeBottomPx > 80 || imeHeightPx > 80
 
     var showMenu by remember { mutableStateOf(false) }
     var showGestureGuide by remember { mutableStateOf(false) }
@@ -355,12 +374,17 @@ internal fun SunflowerRemoteView(
                     }
                 }
                 Lifecycle.Event.ON_RESUME -> {
-                    // 回到前台立即恢复拉流刷新，同时根治后台切回画面卡死不动！
+                    // 回到前台立即恢复拉流刷新，若 8100 监听线程曾因息屏/后台挂起则直接重建监听，根治切回 0fps 卡死！
                     isForeground = true
                     RemoteControlServer.ensureStarted()
-                    RemoteStreamServer.ensureStarted()
-                    RemoteStreamServer.kickReconnect()
+                    RemoteStreamServer.forceRestartServer()
                     RemoteControlServer.sendStreamCmd(true, curEffQuality, curEffFps, curEffJpegQ)
+                    scope.launch {
+                        delay(450L)
+                        if (isForeground && RemoteStreamServer.lastFrameAtMs == 0L && RemoteControlServer.connectedCount() > 0) {
+                            RemoteControlServer.sendStreamCmd(true, curEffQuality, curEffFps, curEffJpegQ)
+                        }
+                    }
                     statusTick += 1
                 }
                 else -> {}
@@ -400,15 +424,16 @@ internal fun SunflowerRemoteView(
                 localCurY = RemoteStreamServer.cursorNormYState.floatValue.coerceIn(0f, 1f)
                 localCurInitialized = true
             }
+            var lastKickAtMs = enteredAtMs
             while (isConnected && isForeground) {
-                delay(1_500L)
+                delay(1_200L)
                 val now = System.currentTimeMillis()
                 val lastMs = RemoteStreamServer.lastFrameAtMs
-                val neverGotFrame = (lastMs == 0L && (now - enteredAtMs) > 2_500L)
-                val stalledFrame = (lastMs > 0L && (now - lastMs) > 2_800L)
+                val neverGotFrame = (lastMs == 0L && (now - lastKickAtMs) > 2_800L)
+                val stalledFrame = (lastMs > 0L && (now - lastMs) > 3_200L && (now - lastKickAtMs) > 3_200L)
                 if (neverGotFrame || stalledFrame) {
-                    RemoteStreamServer.ensureStarted()
-                    RemoteStreamServer.kickReconnect()
+                    lastKickAtMs = now
+                    RemoteStreamServer.forceRestartServer()
                     RemoteControlServer.sendStreamCmd(true, effectiveQualityMode, effectiveTargetFps, effectiveJpegQ)
                 }
             }
@@ -452,10 +477,10 @@ internal fun SunflowerRemoteView(
         }
     }
 
-    // 向日葵级智能输入法放大居中：键盘弹出撑矮画布时，按高度压缩比自动放大到光标所在输入框，绝不缩成小条或跑偏！
+    // 向日葵级智能输入法放大居中：键盘弹出撑矮画布时，按高度压缩比瞬间补偿放大并锁定光标所在输入框，绝不把整屏缩成小方块！
     LaunchedEffect(isSystemImeVisible, lastCanvasW, lastCanvasH) {
         if (!isSystemImeVisible && lastCanvasH > 10f) {
-            if (lastCanvasH > fullCanvasH) fullCanvasH = lastCanvasH
+            fullCanvasH = lastCanvasH
         } else if (isSystemImeVisible && lastCanvasW > 10f && lastCanvasH > 10f) {
             if (!imeAutoZoomApplied) {
                 preImeScale = viewScale
@@ -463,10 +488,10 @@ internal fun SunflowerRemoteView(
                 preImePanY = viewPanY
                 imeAutoZoomApplied = true
             }
-            val refFullH = if (fullCanvasH > lastCanvasH) fullCanvasH else lastCanvasH * 2.5f
-            val heightRatio = (refFullH / lastCanvasH).coerceIn(1f, 4.5f)
-            val minReadableScale = (heightRatio * 1.75f).coerceIn(2.2f, 6.5f)
-            val targetScale = maxOf(preImeScale * heightRatio, minReadableScale).coerceIn(2.0f, 10.0f)
+            val refFullH = if (fullCanvasH > lastCanvasH + 60f) fullCanvasH else (lastCanvasH + imeHeightPx.coerceAtLeast(imeBottomPx).coerceAtLeast(300))
+            val heightRatio = (refFullH / lastCanvasH).coerceIn(1.2f, 5.0f)
+            val minReadableScale = (heightRatio * 1.95f).coerceIn(2.6f, 8.5f)
+            val targetScale = maxOf(preImeScale * heightRatio, minReadableScale).coerceIn(2.6f, 14.0f)
             viewScale = targetScale
             val (cxPan, cyPan) = centerCursorInViewport(
                 lastCanvasW, lastCanvasH,
@@ -563,6 +588,14 @@ internal fun SunflowerRemoteView(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
+                .onSizeChanged { sz ->
+                    val w = sz.width.toFloat()
+                    val h = sz.height.toFloat()
+                    if (w > 10f && h > 10f && (abs(w - lastCanvasW) > 2f || abs(h - lastCanvasH) > 2f)) {
+                        lastCanvasW = w
+                        lastCanvasH = h
+                    }
+                }
                 .pointerInput(Unit) {
                     var lastTapUpTime = 0L
                     var lastTapPos = Offset.Zero

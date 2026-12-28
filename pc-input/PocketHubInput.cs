@@ -2077,8 +2077,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 110;
-        private const string CURRENT_VERSION_NAME = "4.0.10";
+        private const int CURRENT_VERSION_CODE = 111;
+        private const string CURRENT_VERSION_NAME = "4.0.11";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -4179,6 +4179,7 @@ namespace PocketHubInput
 
         private static int lastScrollActivateTick = 0;
         private readonly AutoResetEvent streamCaptureWake = new AutoResetEvent(false);
+        private int forceKeyframeFlag = 0;
         private long streamFocusHwndVal = 0L;
         private readonly object streamBoundsLock = new object();
         private Rectangle activeStreamBounds = Rectangle.Empty;
@@ -5620,14 +5621,22 @@ namespace PocketHubInput
                         session.StreamFps = reqFps;
                         session.StreamJpegQ = reqJpegQ;
                         session.StreamActive = act;
-                        try { streamCaptureWake.Set(); } catch { }
                         if (act)
                         {
+                            Interlocked.Exchange(ref forceKeyframeFlag, 1);
+                            try { streamCaptureWake.Set(); } catch { }
                             EnsurePhoneStreamSender(session);
                         }
                         else
                         {
                             try { session.StreamSignal.Set(); } catch { }
+                            try
+                            {
+                                TcpClient oldSc = session.StreamClient;
+                                session.StreamClient = null;
+                                if (oldSc != null) oldSc.Close();
+                            }
+                            catch { }
                         }
                     }
                     else if (type == "win_list")
@@ -5752,8 +5761,16 @@ namespace PocketHubInput
             byte[] packetBuf = null;
             try
             {
-                while (appRunning && session.Alive && session.StreamActive)
+                while (true)
                 {
+                    lock (session.StreamFrameLock)
+                    {
+                        if (!appRunning || !session.Alive || !session.StreamActive)
+                        {
+                            session.StreamSenderRunning = false;
+                            return;
+                        }
+                    }
                     TcpClient sc = null;
                     try
                     {
@@ -5827,7 +5844,13 @@ namespace PocketHubInput
                             inFlight++;
                         }
                     }
-                    catch { Thread.Sleep(300); }
+                    catch
+                    {
+                        if (appRunning && session.Alive && session.StreamActive)
+                        {
+                            Thread.Sleep(150);
+                        }
+                    }
                     finally
                     {
                         if (session.StreamClient == sc) session.StreamClient = null;
@@ -5837,7 +5860,10 @@ namespace PocketHubInput
             }
             finally
             {
-                session.StreamSenderRunning = false;
+                lock (session.StreamFrameLock)
+                {
+                    session.StreamSenderRunning = false;
+                }
             }
         }
 
@@ -6163,7 +6189,9 @@ namespace PocketHubInput
 
                             long nowIdleMs = idleSw.ElapsedMilliseconds;
                             long frameHash = ComputeFastBitmapHash(slotBmps[slotIdx]);
-                            bool unchanged = (frameHash == lastFrameHash
+                            bool forceKf = (Interlocked.Exchange(ref forceKeyframeFlag, 0) != 0);
+                            bool unchanged = (!forceKf
+                                && frameHash == lastFrameHash
                                 && outW == lastSentW && outH == lastSentH
                                 && curX == lastSentCurX && curY == lastSentCurY && curShape == lastSentCurShape
                                 && (nowIdleMs - lastSentMs) < 900);
