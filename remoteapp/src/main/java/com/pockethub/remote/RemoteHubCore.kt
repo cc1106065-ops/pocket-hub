@@ -299,7 +299,7 @@ internal object RemoteControlServer {
 
     private fun runMouseFlushLoop60Hz() {
         while (running.get()) {
-            runCatching { Thread.sleep(16L) }
+            runCatching { Thread.sleep(8L) }
             if (!running.get()) break
             flushPendingMouseMove()
         }
@@ -534,7 +534,7 @@ internal object RemoteControlServer {
     fun sendStreamCmd(active: Boolean, mode: String, fps: Int = 30, jpegQuality: Int = 0) {
         if (clients.isEmpty()) return
         val f = fps.coerceIn(10, 60)
-        val qPart = if (jpegQuality in 25..95) ",\"jpeg_q\":$jpegQuality" else ""
+        val qPart = if (jpegQuality in 18..85) ",\"jpeg_q\":$jpegQuality" else ""
         broadcastLine("{\"type\":\"stream_cmd\",\"active\":$active,\"mode\":\"$mode\",\"fps\":$f$qPart}")
     }
 

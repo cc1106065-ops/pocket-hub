@@ -2028,8 +2028,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 107;
-        private const string CURRENT_VERSION_NAME = "4.0.7";
+        private const int CURRENT_VERSION_CODE = 108;
+        private const string CURRENT_VERSION_NAME = "4.0.8";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -2133,6 +2133,7 @@ namespace PocketHubInput
             public volatile bool StreamActive = false;
             public volatile string StreamMode = "fast";
             public volatile int StreamFps = 30;
+            public volatile int StreamJpegQ = 0;
             public volatile bool PadTouchActive = false;
             public volatile bool Alive = true;
 
@@ -4017,6 +4018,39 @@ namespace PocketHubInput
         }
 
         private static int lastScrollActivateTick = 0;
+        private readonly AutoResetEvent streamCaptureWake = new AutoResetEvent(false);
+
+        private static bool TryFastParseDoubleField(string line, string keyToken, out double val)
+        {
+            val = 0.0;
+            int idx = line.IndexOf(keyToken, StringComparison.Ordinal);
+            if (idx < 0) return false;
+            int p = idx + keyToken.Length;
+            int n = line.Length;
+            while (p < n && (line[p] == ' ' || line[p] == ':')) p++;
+            bool neg = false;
+            if (p < n && line[p] == '-') { neg = true; p++; }
+            if (p >= n || ((line[p] < '0' || line[p] > '9') && line[p] != '.')) return false;
+            double acc = 0.0;
+            while (p < n && line[p] >= '0' && line[p] <= '9')
+            {
+                acc = acc * 10.0 + (line[p] - '0');
+                p++;
+            }
+            if (p < n && line[p] == '.')
+            {
+                p++;
+                double div = 10.0;
+                while (p < n && line[p] >= '0' && line[p] <= '9')
+                {
+                    acc += (line[p] - '0') / div;
+                    div *= 10.0;
+                    p++;
+                }
+            }
+            val = neg ? -acc : acc;
+            return true;
+        }
 
         private static bool TryFastParseLongField(string line, string keyToken, out long val)
         {
@@ -4688,6 +4722,24 @@ namespace PocketHubInput
                                 }
                                 Win32Input.SendMouseWheel((int)dyFast);
                             }
+                            try { streamCaptureWake.Set(); } catch { }
+                            continue;
+                        }
+                    }
+                    else if (line.IndexOf("\"type\":\"mouse_move\"", StringComparison.Ordinal) >= 0 && line.IndexOf("\"abs\"", StringComparison.Ordinal) >= 0)
+                    {
+                        if (syncPaused) continue;
+                        double nxFast, nyFast;
+                        if (TryFastParseDoubleField(line, "\"nx\"", out nxFast) && TryFastParseDoubleField(line, "\"ny\"", out nyFast))
+                        {
+                            lock (win32InputLock)
+                            {
+                                Win32Input.SendMouseMoveAbs(nxFast, nyFast);
+                                if (autoFocusUnderCursor)
+                                {
+                                    lastTouchMoveTick = Environment.TickCount;
+                                }
+                            }
                             continue;
                         }
                     }
@@ -4707,6 +4759,22 @@ namespace PocketHubInput
                             }
                             continue;
                         }
+                    }
+                    else if (line.IndexOf("\"type\":\"mouse_btn\"", StringComparison.Ordinal) >= 0)
+                    {
+                        if (syncPaused) continue;
+                        string btnFast = "left";
+                        if (line.IndexOf("\"right\"", StringComparison.Ordinal) >= 0) btnFast = "right";
+                        else if (line.IndexOf("\"middle\"", StringComparison.Ordinal) >= 0) btnFast = "middle";
+                        string actFast = "click";
+                        if (line.IndexOf("\"down\"", StringComparison.Ordinal) >= 0) actFast = "down";
+                        else if (line.IndexOf("\"up\"", StringComparison.Ordinal) >= 0) actFast = "up";
+                        lock (win32InputLock)
+                        {
+                            Win32Input.SendMouseButton(btnFast, actFast);
+                        }
+                        try { streamCaptureWake.Set(); } catch { }
+                        continue;
                     }
 
                     // Ultra-low-latency fast path for rapid media play/pause & volume (skips JSON reflection & UI TextBox redraw!)
@@ -5247,9 +5315,21 @@ namespace PocketHubInput
                         }
                         if (reqFps < 10) reqFps = 10;
                         if (reqFps > 60) reqFps = 60;
+                        int reqJpegQ = 0;
+                        if (obj.ContainsKey("jpeg_q"))
+                        {
+                            try { reqJpegQ = Convert.ToInt32(obj["jpeg_q"]); } catch { reqJpegQ = 0; }
+                        }
+                        if (reqJpegQ != 0)
+                        {
+                            if (reqJpegQ < 18) reqJpegQ = 18;
+                            if (reqJpegQ > 85) reqJpegQ = 85;
+                        }
                         session.StreamMode = string.IsNullOrEmpty(md) ? "fast" : md;
                         session.StreamFps = reqFps;
+                        session.StreamJpegQ = reqJpegQ;
                         session.StreamActive = act;
+                        try { streamCaptureWake.Set(); } catch { }
                         if (act)
                         {
                             EnsurePhoneStreamSender(session);
@@ -5342,6 +5422,7 @@ namespace PocketHubInput
         private void PhoneStreamSenderWorker(PhoneSession session)
         {
             byte[] hdr = new byte[12];
+            byte[] packetBuf = null;
             try
             {
                 while (appRunning && session.Alive && session.StreamActive)
@@ -5404,13 +5485,18 @@ namespace PocketHubInput
                                 if (ack < 0) throw new IOException("Stream closed");
                                 inFlight--;
                             }
-                            WriteBeInt(hdr, 0, sLen);
-                            WriteBeUShort(hdr, 4, sW);
-                            WriteBeUShort(hdr, 6, sH);
-                            WriteBeUShort(hdr, 8, sEx);
-                            WriteBeUShort(hdr, 10, sEy);
-                            ns.Write(hdr, 0, 12);
-                            ns.Write(sendData, 0, sLen);
+                            int totalLen = 12 + sLen;
+                            if (packetBuf == null || packetBuf.Length < totalLen)
+                            {
+                                packetBuf = new byte[Math.Max(totalLen, 65536)];
+                            }
+                            WriteBeInt(packetBuf, 0, sLen);
+                            WriteBeUShort(packetBuf, 4, sW);
+                            WriteBeUShort(packetBuf, 6, sH);
+                            WriteBeUShort(packetBuf, 8, sEx);
+                            WriteBeUShort(packetBuf, 10, sEy);
+                            Buffer.BlockCopy(sendData, 0, packetBuf, 12, sLen);
+                            ns.Write(packetBuf, 0, totalLen);
                             inFlight++;
                         }
                     }
@@ -5468,14 +5554,16 @@ namespace PocketHubInput
             }
         }
 
-        private List<PhoneSession> GetActiveStreamingSessions(out string bestMode, out int bestFps, out bool anySameLan)
+        private List<PhoneSession> GetActiveStreamingSessions(out string bestMode, out int bestFps, out bool anySameLan, out int bestJpegQ)
         {
             List<PhoneSession> streaming = new List<PhoneSession>();
             bestMode = "720p";
             bestFps = 30;
             anySameLan = false;
+            bestJpegQ = 0;
             int bestRank = -1;
             int maxFps = 0;
+            int minExplicitQ = 0;
             List<string> localIps = new List<string>(GetLocalLanIps());
             List<PhoneSession> all = GetActiveSessionsSnapshot();
             for (int i = 0; i < all.Count; i++)
@@ -5499,8 +5587,14 @@ namespace PocketHubInput
                 int sf = s.StreamFps;
                 if (sf < 10) sf = 30;
                 if (sf > maxFps) maxFps = sf;
+                int jq = s.StreamJpegQ;
+                if (jq >= 18 && jq <= 85)
+                {
+                    if (minExplicitQ == 0 || jq < minExplicitQ) minExplicitQ = jq;
+                }
             }
             if (maxFps > 0) bestFps = maxFps;
+            bestJpegQ = minExplicitQ;
             return streaming;
         }
 
@@ -5591,7 +5685,8 @@ namespace PocketHubInput
                         string mode;
                         int reqFps;
                         bool sameLan;
-                        List<PhoneSession> targets = GetActiveStreamingSessions(out mode, out reqFps, out sameLan);
+                        int reqJpegQ;
+                        List<PhoneSession> targets = GetActiveStreamingSessions(out mode, out reqFps, out sameLan, out reqJpegQ);
                         if (targets.Count == 0) break;
 
                         for (int tIdx = 0; tIdx < targets.Count; tIdx++)
@@ -5639,6 +5734,10 @@ namespace PocketHubInput
                         {
                             maxW = 480;
                             quality = 46L;
+                        }
+                        if (reqJpegQ >= 18 && reqJpegQ <= 85)
+                        {
+                            quality = reqJpegQ;
                         }
 
                         Rectangle bounds = Screen.PrimaryScreen.Bounds;
@@ -5726,7 +5825,7 @@ namespace PocketHubInput
                                 Interlocked.Exchange(ref slotBusy[slotIdx], 0);
                                 int targetWait = Math.Max(16, 1000 / effectiveFps);
                                 int elIdle = (int)sw.ElapsedMilliseconds;
-                                if (elIdle < targetWait) Thread.Sleep(targetWait - elIdle);
+                                if (elIdle < targetWait) streamCaptureWake.WaitOne(targetWait - elIdle);
                                 continue;
                             }
                             if (frameHash != lastFrameHash)
@@ -5739,7 +5838,9 @@ namespace PocketHubInput
                             }
                             if (motionStreak >= 2)
                             {
-                                quality = Math.Max(38L, quality - 18L);
+                                quality = (reqJpegQ >= 18 && reqJpegQ <= 85)
+                                    ? Math.Max(18L, quality - 10L)
+                                    : Math.Max(30L, quality - 16L);
                             }
                             lastFrameHash = frameHash;
                             lastSentW = outW;
@@ -5778,7 +5879,8 @@ namespace PocketHubInput
                                     string unusedMode;
                                     int unusedFps;
                                     bool unusedLan;
-                                    List<PhoneSession> fanout = GetActiveStreamingSessions(out unusedMode, out unusedFps, out unusedLan);
+                                    int unusedQ;
+                                    List<PhoneSession> fanout = GetActiveStreamingSessions(out unusedMode, out unusedFps, out unusedLan, out unusedQ);
                                     for (int f = 0; f < fanout.Count; f++)
                                     {
                                         fanout[f].PushStreamFrame(copy, jLen, capW, capH, capEncX, capEncY, capSeq);
@@ -5798,7 +5900,7 @@ namespace PocketHubInput
 
                         int targetInterval = Math.Max(16, 1000 / effectiveFps);
                         int elapsed = (int)sw.ElapsedMilliseconds;
-                        if (elapsed < targetInterval) Thread.Sleep(targetInterval - elapsed);
+                        if (elapsed < targetInterval) streamCaptureWake.WaitOne(targetInterval - elapsed);
                     }
                 }
                 catch { Thread.Sleep(300); }

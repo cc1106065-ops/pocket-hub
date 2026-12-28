@@ -6,6 +6,7 @@ import android.content.pm.ActivityInfo
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -24,6 +25,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -63,6 +66,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -176,7 +180,7 @@ private fun followCursorInViewport(
     return nextPanX.coerceIn(-maxPanX, maxPanX) to nextPanY.coerceIn(-maxPanYBottom, maxPanYTop)
 }
 
-// 弹出输入法时自动把当前光标所在区域平滑居中到键盘上方的可见画布内（绝不被键盘遮挡或黑屏）
+// 弹出输入法时自动把当前光标所在区域放大并居中到键盘上方可见区（偏左避开右侧悬浮球，边缘也留足平移余量）
 private fun centerCursorInViewport(
     canvasW: Float,
     canvasH: Float,
@@ -188,12 +192,16 @@ private fun centerCursorInViewport(
 ): Pair<Float, Float> {
     if (canvasW <= 0f || canvasH <= 0f) return 0f to 0f
     val rect0 = computeVideoRect(canvasW, canvasH, vidW, vidH, scale, 0f, 0f)
-    val maxPanX = ((rect0.width - canvasW) * 0.5f).coerceAtLeast(0f)
-    val maxPanY = ((rect0.height - canvasH) * 0.5f).coerceAtLeast(0f)
+    val sideAllow = canvasW * 0.35f
+    val topAllow = canvasH * 0.35f
+    val bottomAllow = canvasH * 0.45f
+    val maxPanX = ((rect0.width - canvasW) * 0.5f).coerceAtLeast(0f) + sideAllow
+    val maxPanYTop = ((rect0.height - canvasH) * 0.5f).coerceAtLeast(0f) + topAllow
+    val maxPanYBottom = ((rect0.height - canvasH) * 0.5f).coerceAtLeast(0f) + bottomAllow
     val curPx0 = rect0.left + cursorNx.coerceIn(0f, 1f) * rect0.width
     val curPy0 = rect0.top + cursorNy.coerceIn(0f, 1f) * rect0.height
-    val desiredPanX = (canvasW * 0.5f - curPx0).coerceIn(-maxPanX, maxPanX)
-    val desiredPanY = (canvasH * 0.5f - curPy0).coerceIn(-maxPanY, maxPanY)
+    val desiredPanX = (canvasW * 0.42f - curPx0).coerceIn(-maxPanX, maxPanX)
+    val desiredPanY = (canvasH * 0.48f - curPy0).coerceIn(-maxPanYBottom, maxPanYTop)
     return desiredPanX to desiredPanY
 }
 
@@ -254,6 +262,15 @@ internal fun SunflowerRemoteView(
     var lastInputAtMs by remember { mutableLongStateOf(0L) }
     var lastCanvasW by remember { mutableFloatStateOf(0f) }
     var lastCanvasH by remember { mutableFloatStateOf(0f) }
+    var fullCanvasH by remember { mutableFloatStateOf(0f) }
+    var preImeScale by remember { mutableFloatStateOf(1f) }
+    var preImePanX by remember { mutableFloatStateOf(0f) }
+    var preImePanY by remember { mutableFloatStateOf(0f) }
+    var imeAutoZoomApplied by remember { mutableStateOf(false) }
+    var bitrateTier by remember { mutableIntStateOf(prefs.getInt("rd_bitrate_tier", 2).coerceIn(0, 4)) }
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val isSystemImeVisible = imeBottomPx > 80
 
     var showMenu by remember { mutableStateOf(false) }
     var showGestureGuide by remember { mutableStateOf(false) }
@@ -271,7 +288,14 @@ internal fun SunflowerRemoteView(
     val isLowDataActive = dataSaverMode || (autoWanDataSaver && routeMode == "WAN")
     val effectiveQualityMode = if (isLowDataActive && (qualityMode == "1080p" || qualityMode == "720p")) "480p" else qualityMode
     val effectiveTargetFps = if (isLowDataActive && targetFps > 15) 15 else targetFps
-    val effectiveJpegQ = if (isLowDataActive) 52 else 0
+    val tierJpegQ = when (bitrateTier) {
+        0 -> 22
+        1 -> 32
+        2 -> 45
+        3 -> 60
+        else -> 76
+    }
+    val effectiveJpegQ = if (isLowDataActive) minOf(tierJpegQ, 32) else tierJpegQ
 
     // 用 rememberUpdatedState 避免手势检测器在缩放/拖动/切模式时被重启打断！
     val curPointerMode by rememberUpdatedState(pointerMode)
@@ -396,10 +420,40 @@ internal fun SunflowerRemoteView(
         }
     }
 
-    // 弹出输入法或键盘撑起画布变矮时：自动把光标所在区域居中到键盘上方可见区，避免黑屏/看不到输入内容
-    LaunchedEffect(imeOpen, lastCanvasW, lastCanvasH) {
-        if (imeOpen && lastCanvasW > 10f && lastCanvasH > 10f) {
-            val targetScale = if (viewScale < 1.35f) 1.55f else viewScale
+    // 实时同步系统软键盘状态：用键盘自带收起箭头/返回键收起时，立即归位按钮状态，彻底杜绝点两次才能再调出输入法！
+    LaunchedEffect(isSystemImeVisible) {
+        if (isSystemImeVisible) {
+            if (!imeOpen) imeOpen = true
+        } else {
+            if (imeOpen) {
+                imeOpen = false
+                imeEditRef?.clearFocus()
+                focusManager.clearFocus()
+            }
+            if (imeAutoZoomApplied) {
+                imeAutoZoomApplied = false
+                viewScale = preImeScale.coerceIn(1f, 12f)
+                viewPanX = if (viewScale <= 1.005f) 0f else preImePanX
+                viewPanY = if (viewScale <= 1.005f) 0f else preImePanY
+            }
+        }
+    }
+
+    // 向日葵级智能输入法放大居中：键盘弹出撑矮画布时，按高度压缩比自动放大到光标所在输入框，绝不缩成小条或跑偏！
+    LaunchedEffect(isSystemImeVisible, lastCanvasW, lastCanvasH) {
+        if (!isSystemImeVisible && lastCanvasH > 10f) {
+            if (lastCanvasH > fullCanvasH) fullCanvasH = lastCanvasH
+        } else if (isSystemImeVisible && lastCanvasW > 10f && lastCanvasH > 10f) {
+            if (!imeAutoZoomApplied) {
+                preImeScale = viewScale
+                preImePanX = viewPanX
+                preImePanY = viewPanY
+                imeAutoZoomApplied = true
+            }
+            val refFullH = if (fullCanvasH > lastCanvasH) fullCanvasH else lastCanvasH * 2.5f
+            val heightRatio = (refFullH / lastCanvasH).coerceIn(1f, 4.5f)
+            val minReadableScale = (heightRatio * 1.75f).coerceIn(2.2f, 6.5f)
+            val targetScale = maxOf(preImeScale * heightRatio, minReadableScale).coerceIn(2.0f, 10.0f)
             viewScale = targetScale
             val (cxPan, cyPan) = centerCursorInViewport(
                 lastCanvasW, lastCanvasH,
@@ -454,9 +508,37 @@ internal fun SunflowerRemoteView(
                             if (delCount > 0 || insText.isNotEmpty()) {
                                 RemoteControlServer.sendDiff(delCount, insText)
                                 lastSyncedText = curStr
+                                if (insText.contains('\n') && lastCanvasH > 10f && curViewScale > 1.2f) {
+                                    // 换行时自动下移一行视口，始终能看到最新输入行
+                                    val nextNy = (localCurY + 0.026f).coerceIn(0f, 0.98f)
+                                    localCurY = nextNy
+                                    val (cxPan, cyPan) = centerCursorInViewport(
+                                        lastCanvasW, lastCanvasH,
+                                        RemoteStreamServer.streamWidthState.intValue,
+                                        RemoteStreamServer.streamHeightState.intValue,
+                                        curViewScale, localCurX, nextNy
+                                    )
+                                    viewPanX = cxPan
+                                    viewPanY = cyPan
+                                }
                             }
                         }
                     })
+                    setOnKeyListener { _, keyCode, event ->
+                        if (keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN && lastCanvasH > 10f && curViewScale > 1.2f) {
+                            val nextNy = (localCurY + 0.026f).coerceIn(0f, 0.98f)
+                            localCurY = nextNy
+                            val (cxPan, cyPan) = centerCursorInViewport(
+                                lastCanvasW, lastCanvasH,
+                                RemoteStreamServer.streamWidthState.intValue,
+                                RemoteStreamServer.streamHeightState.intValue,
+                                curViewScale, localCurX, nextNy
+                            )
+                            viewPanX = cxPan
+                            viewPanY = cyPan
+                        }
+                        false
+                    }
                     imeEditRef = this
                 }
             },
@@ -579,7 +661,7 @@ internal fun SunflowerRemoteView(
                                     } else if (twoFingerMode == 2) {
                                         // 真实 1:1 零死区缩放 + 零死区跟手平移（哪怕微动 1px 也立即 1:1 跟手，底部留足余量绝不卡死！）
                                         val scaleFactor = if (prevTwoDist > 1f) (dist / prevTwoDist).coerceIn(0.75f, 1.35f) else 1f
-                                        val nextScale = (curViewScale * scaleFactor).coerceIn(1f, 6.0f)
+                                        val nextScale = (curViewScale * scaleFactor).coerceIn(1f, 12.0f)
                                         if (nextScale <= 1.005f) {
                                             viewScale = 1f
                                             viewPanX = 0f
@@ -1125,12 +1207,12 @@ internal fun SunflowerRemoteView(
                 modifier = Modifier
                     .size(46.dp)
                     .clip(CircleShape)
-                    .background(if (imeOpen) p.cyan.copy(alpha = 0.9f) else Color(0xCC0F172A))
-                    .border(1.5.dp, if (imeOpen) Color.White else p.cyan, CircleShape)
+                    .background(if (isSystemImeVisible) p.cyan.copy(alpha = 0.9f) else Color(0xCC0F172A))
+                    .border(1.5.dp, if (isSystemImeVisible) Color.White else p.cyan, CircleShape)
                     .clickable {
                         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
                         val ed = imeEditRef
-                        if (imeOpen) {
+                        if (isSystemImeVisible) {
                             imeOpen = false
                             ed?.clearFocus()
                             if (ed != null) imm?.hideSoftInputFromWindow(ed.windowToken, 0)
@@ -1142,7 +1224,7 @@ internal fun SunflowerRemoteView(
                                 ed.requestFocus()
                                 ed.post {
                                     ed.requestFocus()
-                                    imm?.showSoftInput(ed, InputMethodManager.SHOW_IMPLICIT)
+                                    imm?.showSoftInput(ed, InputMethodManager.SHOW_FORCED)
                                 }
                             } else {
                                 keyboardController?.show()
@@ -1151,7 +1233,7 @@ internal fun SunflowerRemoteView(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                Text("⌨", fontSize = 18.sp, color = if (imeOpen) Color.Black else Color.White)
+                Text("⌨", fontSize = 18.sp, color = if (isSystemImeVisible) Color.Black else Color.White)
             }
 
             Box(
@@ -1214,6 +1296,29 @@ internal fun SunflowerRemoteView(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(if (autoWanDataSaver) "流量自动省流：开" else "流量自动省流：关", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (autoWanDataSaver) p.green else p.textMain)
+                        }
+                    }
+
+                    Text("画面码率（五档 · 实时生效 · 越低越省流低延迟）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.amber)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf(0 to "极省", 1 to "省流", 2 to "均衡", 3 to "高清", 4 to "原画").forEach { (tier, label) ->
+                            val sel = bitrateTier == tier
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (sel) p.amber.copy(alpha = 0.24f) else p.cardInner)
+                                    .border(1.dp, if (sel) p.amber else p.border, RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        bitrateTier = tier
+                                        prefs.edit().putInt("rd_bitrate_tier", tier).apply()
+                                        showBriefTip("已实时切换码率：$label")
+                                    }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.amber else p.textMain, maxLines = 1)
+                            }
                         }
                     }
 
