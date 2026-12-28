@@ -326,6 +326,7 @@ internal fun SunflowerRemoteView(
         }
     }
 
+    var isForeground by remember { mutableStateOf(true) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         // 向日葵控屏模式永久锁定横屏（支持左横/右横重力自动旋转）
@@ -339,18 +340,30 @@ internal fun SunflowerRemoteView(
         RemoteControlServer.sendStreamCmd(true, curEffQuality, curEffFps, curEffJpegQ)
         val enterRetryJob = scope.launch {
             delay(380L)
-            if (RemoteControlServer.connectedCount() > 0) {
+            if (isForeground && RemoteControlServer.connectedCount() > 0) {
                 RemoteControlServer.sendStreamCmd(true, curEffQuality, curEffFps, curEffJpegQ)
             }
         }
         val lcObserver = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                // 从后台切回时确保服务存活、踢掉半开旧流并重发拉流指令，彻底根治后台回来画面卡死不动！
-                RemoteControlServer.ensureStarted()
-                RemoteStreamServer.ensureStarted()
-                RemoteStreamServer.kickReconnect()
-                RemoteControlServer.sendStreamCmd(true, curEffQuality, curEffFps, curEffJpegQ)
-                statusTick += 1
+            when (event) {
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    // 息屏或切回桌面/后台：立即停流并断开 8100 视频流，后台 0 流量消耗！
+                    if (isForeground) {
+                        isForeground = false
+                        RemoteControlServer.sendStreamCmd(false, curEffQuality, curEffFps, curEffJpegQ)
+                        RemoteStreamServer.kickReconnect()
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    // 回到前台立即恢复拉流刷新，同时根治后台切回画面卡死不动！
+                    isForeground = true
+                    RemoteControlServer.ensureStarted()
+                    RemoteStreamServer.ensureStarted()
+                    RemoteStreamServer.kickReconnect()
+                    RemoteControlServer.sendStreamCmd(true, curEffQuality, curEffFps, curEffJpegQ)
+                    statusTick += 1
+                }
+                else -> {}
             }
         }
         lifecycleOwner.lifecycle.addObserver(lcObserver)
@@ -377,9 +390,9 @@ internal fun SunflowerRemoteView(
         pointerMode = prefs.getBoolean("rd_pointer_mode", true)
     }
 
-    // 连接状态、画质、帧率或省流模式切换时下发 stream_cmd；同时带 2.5 秒无帧/卡死自愈看门狗
-    LaunchedEffect(isConnected, effectiveQualityMode, effectiveTargetFps, effectiveJpegQ) {
-        if (isConnected) {
+    // 仅在前台且已连接时下发 stream_cmd 与自愈看门狗；息屏/后台绝不拉流耗流量！
+    LaunchedEffect(isConnected, isForeground, effectiveQualityMode, effectiveTargetFps, effectiveJpegQ) {
+        if (isConnected && isForeground) {
             val enteredAtMs = System.currentTimeMillis()
             RemoteControlServer.sendStreamCmd(true, effectiveQualityMode, effectiveTargetFps, effectiveJpegQ)
             if (!localCurInitialized) {
@@ -387,7 +400,7 @@ internal fun SunflowerRemoteView(
                 localCurY = RemoteStreamServer.cursorNormYState.floatValue.coerceIn(0f, 1f)
                 localCurInitialized = true
             }
-            while (isConnected) {
+            while (isConnected && isForeground) {
                 delay(1_500L)
                 val now = System.currentTimeMillis()
                 val lastMs = RemoteStreamServer.lastFrameAtMs
@@ -402,9 +415,9 @@ internal fun SunflowerRemoteView(
         }
     }
 
-    // 独立 2 秒测一次 RTT（轻量不干扰串流）
-    LaunchedEffect(isConnected) {
-        while (isConnected) {
+    // 独立 2 秒测一次 RTT（仅在前台运行，后台不耗电不耗流）
+    LaunchedEffect(isConnected, isForeground) {
+        while (isConnected && isForeground) {
             RemoteControlServer.sendRttPing()
             delay(2_000L)
         }

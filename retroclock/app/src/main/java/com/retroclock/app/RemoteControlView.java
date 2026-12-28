@@ -37,13 +37,19 @@ public final class RemoteControlView extends LinearLayout {
     }
 
     private static final String PREFS_NAME = "retro_remote_prefs";
-    private static final String APP_VER_NAME = "v4.0.2";
+    private static final String APP_VER_NAME = "v4.0.7";
 
     private static final String[] VIBE_NAMES = { "关闭", "轻柔", "中等", "强烈", "超强" };
     private static final long[] VIBE_MS = { 0L, 18L, 36L, 65L, 100L };
 
     private static final String[] SLIDE_VIBE_NAMES = { "关闭", "极轻", "轻柔", "中等", "强烈" };
     private static final long[] SLIDE_VIBE_MS = { 0L, 10L, 18L, 32L, 55L };
+    private static final String[] SCROLL_VIBE_NAMES = {
+            "关闭",
+            "微震 1 档 (4ms)", "微震 2 档 (7ms)", "微震 3 档 (10ms)", "微震 4 档 (14ms)", "微震 5 档 (18ms)",
+            "强震 1 档 (24ms)", "强震 2 档 (32ms)", "强震 3 档 (42ms)", "强震 4 档 (55ms)", "强震 5 档 (72ms)"
+    };
+    private static final long[] SCROLL_VIBE_MS = { 0L, 4L, 7L, 10L, 14L, 18L, 24L, 32L, 42L, 55L, 72L };
 
     private static final String[] BAT_FONT_NAMES = { "小 (11)", "中 (14)", "大 (16·默认)", "超大 (20)", "特大 (24)" };
     private static final float[] BAT_FONT_SIZES = { 11f, 14f, 16f, 20f, 24f };
@@ -94,6 +100,8 @@ public final class RemoteControlView extends LinearLayout {
     private String longPressCode;
     private int vibeLevel;      // default 2 = 中等 (36ms)
     private int slideVibeLevel; // default 2 = 轻柔 (18ms)
+    private int scrollVibeLevel; // 0=关, 1..5=微震, 6..10=强震
+    private long lastScrollVibeAtMs = 0L;
     private int batFontLevel;   // default 2 = 大 (16f)
     private boolean powerSaveEnabled = false;
     private int voiceZoneHeight = 96;
@@ -235,6 +243,8 @@ public final class RemoteControlView extends LinearLayout {
         if (vibeLevel < 0 || vibeLevel >= VIBE_MS.length) vibeLevel = 2;
         slideVibeLevel = prefs.getInt("slide_vibe_level", 2);
         if (slideVibeLevel < 0 || slideVibeLevel >= SLIDE_VIBE_MS.length) slideVibeLevel = 2;
+        scrollVibeLevel = prefs.getInt("scroll_vibe_level_10", 2);
+        if (scrollVibeLevel < 0 || scrollVibeLevel >= SCROLL_VIBE_MS.length) scrollVibeLevel = 2;
         batFontLevel = prefs.getInt("bat_font_level", 2);
         if (batFontLevel < 0 || batFontLevel >= BAT_FONT_SIZES.length) batFontLevel = 2;
         powerSaveEnabled = prefs.getBoolean("power_save_dim_v2", false);
@@ -431,6 +441,14 @@ public final class RemoteControlView extends LinearLayout {
         vibrateMs(SLIDE_VIBE_MS[slideVibeLevel]);
     }
 
+    private void vibrateScrollTick(boolean forcePreview) {
+        if (scrollVibeLevel <= 0 || scrollVibeLevel >= SCROLL_VIBE_MS.length) return;
+        long now = SystemClock.uptimeMillis();
+        if (!forcePreview && now - lastScrollVibeAtMs < 42L) return;
+        lastScrollVibeAtMs = now;
+        vibrateMs(SCROLL_VIBE_MS[scrollVibeLevel]);
+    }
+
     private void executeCommand(String code, boolean isLong) {
         String effCode = "SMART_COPY_ENTER".equals(code) ? "COPY" : code;
         vibrateAction(isLong);
@@ -516,6 +534,30 @@ public final class RemoteControlView extends LinearLayout {
                     prefs.edit().putInt("slide_vibe_level", slideVibeLevel).commit();
                     vibrateSlideTick();
                     Toast.makeText(ctx, "滑动震感已设为: " + SLIDE_VIBE_NAMES[slideVibeLevel], Toast.LENGTH_SHORT).show();
+                }
+                showGestureConfigMenu();
+            }
+        });
+        builder.setNegativeButton("返回设置", new DialogInterface.OnClickListener() {
+            @Override public void onClick(DialogInterface d, int w) { showGestureConfigMenu(); }
+        });
+        builder.setOnCancelListener(new DialogInterface.OnCancelListener() {
+            @Override public void onCancel(DialogInterface d) { showGestureConfigMenu(); }
+        });
+        builder.show();
+    }
+
+    private void showScrollVibrationPicker() {
+        AlertDialog.Builder builder = new AlertDialog.Builder(ctx);
+        builder.setTitle("触摸板上下滑动震感 (当前: " + SCROLL_VIBE_NAMES[scrollVibeLevel] + ")");
+        builder.setItems(SCROLL_VIBE_NAMES, new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                if (which >= 0 && which < SCROLL_VIBE_MS.length) {
+                    scrollVibeLevel = which;
+                    prefs.edit().putInt("scroll_vibe_level_10", scrollVibeLevel).commit();
+                    vibrateScrollTick(true);
+                    Toast.makeText(ctx, "上下滑动震感已设为: " + SCROLL_VIBE_NAMES[scrollVibeLevel], Toast.LENGTH_SHORT).show();
                 }
                 showGestureConfigMenu();
             }
@@ -1235,6 +1277,7 @@ public final class RemoteControlView extends LinearLayout {
                 "电量文字大小 (当前: " + BAT_FONT_NAMES[batFontLevel] + ")",
                 "确认/按键震感 (当前: " + VIBE_NAMES[vibeLevel] + ")",
                 "左侧滑动切换震感 (当前: " + SLIDE_VIBE_NAMES[slideVibeLevel] + ")",
+                "上下滑动滚轮震感·10档 (当前: " + SCROLL_VIBE_NAMES[scrollVibeLevel] + ")",
                 "修改【单击】 (当前: " + shortForCode(singleTapCode) + ")",
                 "修改【双击】 (当前: " + shortForCode(doubleTapCode) + ")",
                 "修改【长按】 (当前: " + shortForCode(longPressCode) + ")",
@@ -1282,6 +1325,8 @@ public final class RemoteControlView extends LinearLayout {
                 } else if (which == 11) {
                     showSlideVibrationPicker();
                 } else if (which == 12) {
+                    showScrollVibrationPicker();
+                } else if (which == 13) {
                     showCommandPicker("设置【单击】功能", new CommandSelected() {
                         @Override
                         public void onSelected(String code) {
@@ -1290,7 +1335,7 @@ public final class RemoteControlView extends LinearLayout {
                             controlPad.invalidate();
                         }
                     }, new Runnable() { @Override public void run() { showGestureConfigMenu(); } });
-                } else if (which == 13) {
+                } else if (which == 14) {
                     showCommandPicker("设置【双击】功能", new CommandSelected() {
                         @Override
                         public void onSelected(String code) {
@@ -1299,7 +1344,7 @@ public final class RemoteControlView extends LinearLayout {
                             controlPad.invalidate();
                         }
                     }, new Runnable() { @Override public void run() { showGestureConfigMenu(); } });
-                } else if (which == 14) {
+                } else if (which == 15) {
                     showCommandPicker("设置【长按】功能", new CommandSelected() {
                         @Override
                         public void onSelected(String code) {
@@ -1308,7 +1353,7 @@ public final class RemoteControlView extends LinearLayout {
                             controlPad.invalidate();
                         }
                     }, new Runnable() { @Override public void run() { showGestureConfigMenu(); } });
-                } else if (which == 15) {
+                } else if (which == 16) {
                     triggerOtaCheck();
                 }
             }
@@ -1737,6 +1782,20 @@ public final class RemoteControlView extends LinearLayout {
         private float lastX = 0f;
         private float lastY = 0f;
         private float scrollAccum = 0f;
+        private int scrollArrowDir = 0; // 1=上滑↑, -1=下滑↓, 0=不滑不动
+        private final Paint scrollArrowBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint scrollArrowBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint scrollArrowTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF scrollArrowRect = new RectF();
+        private final Runnable clearScrollArrow = new Runnable() {
+            @Override
+            public void run() {
+                if (scrollArrowDir != 0) {
+                    scrollArrowDir = 0;
+                    invalidate();
+                }
+            }
+        };
         private boolean moved = false;
         private boolean longTriggered = false;
         private boolean padTouchSent = false;
@@ -1856,6 +1915,27 @@ public final class RemoteControlView extends LinearLayout {
                 canvas.drawText(batteryHudLine2, rightX, batY1 + bsz + 5f, batPaint);
             }
 
+            // 2.5 Huawei-style Up/Down Scroll Direction Arrow (shows while sliding, disappears when idle)
+            if (scrollMode && scrollArrowDir != 0) {
+                float cx = w * 0.5f;
+                float cy = Math.max(96f, (h - voiceZoneHeight) * 0.50f);
+                float boxSz = 64f;
+                int accent = (scrollArrowDir > 0) ? 0xFF38BDF8 : 0xFFFBBF24;
+                scrollArrowBgPaint.setStyle(Paint.Style.FILL);
+                scrollArrowBgPaint.setColor(0xD80F172A);
+                scrollArrowBorderPaint.setStyle(Paint.Style.STROKE);
+                scrollArrowBorderPaint.setStrokeWidth(2.5f);
+                scrollArrowBorderPaint.setColor(accent);
+                scrollArrowTextPaint.setColor(accent);
+                scrollArrowTextPaint.setTextAlign(Paint.Align.CENTER);
+                scrollArrowTextPaint.setTextSize(34f);
+                scrollArrowTextPaint.setFakeBoldText(true);
+                scrollArrowRect.set(cx - boxSz * 0.5f, cy - boxSz * 0.5f, cx + boxSz * 0.5f, cy + boxSz * 0.5f);
+                canvas.drawRoundRect(scrollArrowRect, 18f, 18f, scrollArrowBgPaint);
+                canvas.drawRoundRect(scrollArrowRect, 18f, 18f, scrollArrowBorderPaint);
+                canvas.drawText(scrollArrowDir > 0 ? "↑" : "↓", cx, cy + 12f, scrollArrowTextPaint);
+            }
+
             // 3. Floating Action Feedback Popup (shows for 1.2s on EVERY tap/slide/key action)
             if (actionPopupText != null && actionPopupText.length() > 0) {
                 float cx = w * 0.5f;
@@ -1906,11 +1986,23 @@ public final class RemoteControlView extends LinearLayout {
                 }
                 if (moved) {
                     if (scrollMode) {
+                        if (dy < -1.5f) {
+                            if (scrollArrowDir != 1) { scrollArrowDir = 1; invalidate(); }
+                            handler.removeCallbacks(clearScrollArrow);
+                            handler.postDelayed(clearScrollArrow, 180L);
+                        } else if (dy > 1.5f) {
+                            if (scrollArrowDir != -1) { scrollArrowDir = -1; invalidate(); }
+                            handler.removeCallbacks(clearScrollArrow);
+                            handler.postDelayed(clearScrollArrow, 180L);
+                        }
                         scrollAccum += dy;
                         if (Math.abs(scrollAccum) >= 12f) {
                             int wheel = Math.round(scrollAccum * 6f);
                             scrollAccum = 0f;
-                            if (wheel != 0) hub.sendScroll(wheel, true);
+                            if (wheel != 0) {
+                                hub.sendScroll(wheel, true);
+                                vibrateScrollTick(false);
+                            }
                         }
                     } else {
                         int mx = Math.round(dx * 1.9f);
@@ -1921,6 +2013,11 @@ public final class RemoteControlView extends LinearLayout {
                 return true;
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 handler.removeCallbacks(longPressAction);
+                handler.removeCallbacks(clearScrollArrow);
+                if (scrollArrowDir != 0) {
+                    scrollArrowDir = 0;
+                    invalidate();
+                }
                 if (padTouchSent) {
                     padTouchSent = false;
                     hub.sendPadTouch(false);

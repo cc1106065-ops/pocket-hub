@@ -359,6 +359,59 @@ internal fun TouchpadSyncView(
 
     var pendingTapJob by remember { mutableStateOf<Job?>(null) }
     var isDragging by remember { mutableStateOf(false) }
+    var scrollDir by remember { mutableIntStateOf(0) } // 1=上滑↑, -1=下滑↓, 0=不滑不动
+    var lastScrollMoveAtMs by remember { mutableLongStateOf(0L) }
+    var lastScrollVibeAtMs by remember { mutableLongStateOf(0L) }
+    var scrollVibeLevel by remember { mutableIntStateOf(prefs.getInt("scroll_vibe_level_10", 2).coerceIn(0, 10)) }
+
+    fun scrollVibeLabel(lv: Int): String = when (lv) {
+        0 -> "关闭"
+        in 1..5 -> "微震 $lv 档"
+        in 6..10 -> "强震 ${lv - 5} 档"
+        else -> "微震 2 档"
+    }
+
+    fun triggerScrollVibe(lv: Int, forcePreview: Boolean = false) {
+        if (lv <= 0) return
+        val now = System.currentTimeMillis()
+        if (!forcePreview && now - lastScrollVibeAtMs < 42L) return
+        lastScrollVibeAtMs = now
+        val ms = when (lv) {
+            1 -> 5L; 2 -> 7L; 3 -> 9L; 4 -> 11L; 5 -> 13L
+            6 -> 16L; 7 -> 20L; 8 -> 25L; 9 -> 32L; else -> 40L
+        }
+        val amp = when (lv) {
+            1 -> 22; 2 -> 40; 3 -> 62; 4 -> 86; 5 -> 115
+            6 -> 145; 7 -> 175; 8 -> 205; 9 -> 232; else -> 255
+        }
+        runCatching {
+            val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            if (vib != null && vib.hasVibrator()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vib.vibrate(VibrationEffect.createOneShot(ms, amp))
+                } else {
+                    @Suppress("DEPRECATION")
+                    vib.vibrate(ms)
+                }
+            }
+        }
+    }
+
+    // 手指停住 180ms 不再滑动时自动隐藏方向箭头（不滑就不动）
+    LaunchedEffect(scrollDir, lastScrollMoveAtMs) {
+        if (scrollDir != 0) {
+            val snap = lastScrollMoveAtMs
+            delay(180L)
+            if (lastScrollMoveAtMs == snap) {
+                scrollDir = 0
+            }
+        }
+    }
 
     // 实时电池电量与预估续航
     var batteryState by remember { mutableStateOf(BatteryDisplayState()) }
@@ -957,7 +1010,7 @@ internal fun TouchpadSyncView(
                     )
                 }
             } else {
-                Modifier.pointerInput(scrollSpeed, naturalScroll, autoFocusOnScroll, syncEnabled) {
+                Modifier.pointerInput(scrollSpeed, naturalScroll, autoFocusOnScroll, syncEnabled, scrollVibeLevel) {
                     var accum = 0f
                     detectVerticalDragGestures(
                         onDragStart = {
@@ -967,6 +1020,7 @@ internal fun TouchpadSyncView(
                             pendingTapJob = null
                             lastDoubleTapAtMs = 0L
                             isDragging = true
+                            scrollDir = 0
                             accum = 0f
                             if (syncEnabled && autoFocusOnScroll) {
                                 RemoteControlServer.sendPadTouch(true)
@@ -975,21 +1029,31 @@ internal fun TouchpadSyncView(
                         onDragEnd = {
                             if (autoFocusOnScroll) RemoteControlServer.sendPadTouch(false)
                             isDragging = false
+                            scrollDir = 0
                             accum = 0f
                         },
                         onDragCancel = {
                             if (autoFocusOnScroll) RemoteControlServer.sendPadTouch(false)
                             isDragging = false
+                            scrollDir = 0
                             accum = 0f
                         },
                         onVerticalDrag = { change, dragAmount ->
                             change.consume()
                             if (!syncEnabled) return@detectVerticalDragGestures
+                            if (dragAmount < -1.2f) {
+                                scrollDir = 1
+                                lastScrollMoveAtMs = System.currentTimeMillis()
+                            } else if (dragAmount > 1.2f) {
+                                scrollDir = -1
+                                lastScrollMoveAtMs = System.currentTimeMillis()
+                            }
                             val sign = if (naturalScroll) 1f else -1f
                             accum += dragAmount * sign * scrollSpeed * 2.4f
                             val sendDelta = accum.roundToInt()
                             if (abs(sendDelta) >= 6) {
                                 RemoteControlServer.sendScroll(sendDelta, autoFocusOnScroll)
+                                triggerScrollVibe(scrollVibeLevel)
                                 accum -= sendDelta
                             }
                         }
@@ -1171,6 +1235,28 @@ internal fun TouchpadSyncView(
                         color = if (batteryState.charging) Color(0xFF86EFAC) else Color(0xFFF5B041),
                         textAlign = TextAlign.End
                     )
+                }
+
+                // 华为版同款上下滑动方向箭头（上滑↑ / 下滑↓ / 不滑就不动）
+                if (!cursorMode && scrollDir != 0) {
+                    val isUp = scrollDir > 0
+                    val arrowAccent = if (isUp) Color(0xFF38BDF8) else Color(0xFFFBBF24)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(72.dp)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(Color(0xD80F172A))
+                            .border(2.dp, arrowAccent, RoundedCornerShape(22.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (isUp) "↑" else "↓",
+                            fontSize = 36.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = arrowAccent
+                        )
+                    }
                 }
 
                 // 中央操作确认大勾气泡（触发任意手势或左键时瞬间弹出）
@@ -1619,6 +1705,71 @@ internal fun TouchpadSyncView(
                             valueRange = 0.4f..5.0f,
                             colors = SliderDefaults.colors(thumbColor = p.cyan, activeTrackColor = p.cyan)
                         )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("上下滑动震感（微震5档 + 强震5档）", fontSize = 12.sp, color = p.textMain)
+                            Text(scrollVibeLabel(scrollVibeLevel), fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (scrollVibeLevel == 0) p.textSub else p.cyan)
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            val offSel = scrollVibeLevel == 0
+                            Box(
+                                modifier = Modifier
+                                    .width(42.dp)
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (offSel) p.cyan.copy(alpha = 0.24f) else p.cardInner)
+                                    .border(1.dp, if (offSel) p.cyan else p.border, RoundedCornerShape(7.dp))
+                                    .clickable {
+                                        scrollVibeLevel = 0
+                                        prefs.edit().putInt("scroll_vibe_level_10", 0).apply()
+                                    }
+                                    .padding(vertical = 7.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("关", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (offSel) p.cyan else p.textSub)
+                            }
+                            (1..5).forEach { lv ->
+                                val sel = scrollVibeLevel == lv
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(if (sel) p.cyan.copy(alpha = 0.24f) else p.cardInner)
+                                        .border(1.dp, if (sel) p.cyan else p.border, RoundedCornerShape(7.dp))
+                                        .clickable {
+                                            scrollVibeLevel = lv
+                                            prefs.edit().putInt("scroll_vibe_level_10", lv).apply()
+                                            triggerScrollVibe(lv, forcePreview = true)
+                                        }
+                                        .padding(vertical = 7.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("微$lv", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.cyan else p.textMain, maxLines = 1)
+                                }
+                            }
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            (6..10).forEach { lv ->
+                                val sel = scrollVibeLevel == lv
+                                val strongIdx = lv - 5
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(if (sel) Color(0xFFFBBF24).copy(alpha = 0.24f) else p.cardInner)
+                                        .border(1.dp, if (sel) Color(0xFFFBBF24) else p.border, RoundedCornerShape(7.dp))
+                                        .clickable {
+                                            scrollVibeLevel = lv
+                                            prefs.edit().putInt("scroll_vibe_level_10", lv).apply()
+                                            triggerScrollVibe(lv, forcePreview = true)
+                                        }
+                                        .padding(vertical = 7.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("强$strongIdx", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) Color(0xFFFBBF24) else p.textMain, maxLines = 1)
+                                }
+                            }
+                        }
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("自然滚动（上滑下滚）", fontSize = 12.sp, color = p.textMain)
