@@ -310,6 +310,11 @@ namespace PocketHubInput
 
         public static void ActivateWindowUnderCursor(IntPtr selfHwnd)
         {
+            ActivateWindowUnderCursor(selfHwnd, false);
+        }
+
+        public static void ActivateWindowUnderCursor(IntPtr selfHwnd, bool forceRaise)
+        {
             try
             {
                 POINT pt = new POINT();
@@ -320,7 +325,7 @@ namespace PocketHubInput
                 if (top == IntPtr.Zero) top = child;
                 if (top == IntPtr.Zero || !IsWindow(top) || top == selfHwnd) return;
                 IntPtr fg = GetForegroundWindow();
-                if (top == fg) return;
+                if (top == fg && !forceRaise) return;
 
                 StringBuilder cls = new StringBuilder(64);
                 GetClassName(top, cls, cls.Capacity);
@@ -342,6 +347,14 @@ namespace PocketHubInput
                     if (IsIconic(top)) ShowWindow(top, SW_RESTORE);
                     BringWindowToTop(top);
                     SetForegroundWindow(top);
+                    // 若 Windows 前台锁或残留 Z-order 拦截了切前台，执行瞬时置顶再取消置顶，确保一次切到最前且不残留置顶
+                    if (GetForegroundWindow() != top || forceRaise)
+                    {
+                        SetWindowPos(top, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        SetWindowPos(top, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                        BringWindowToTop(top);
+                        SetForegroundWindow(top);
+                    }
                 }
                 finally
                 {
@@ -2077,8 +2090,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 112;
-        private const string CURRENT_VERSION_NAME = "4.0.12";
+        private const int CURRENT_VERSION_CODE = 113;
+        private const string CURRENT_VERSION_NAME = "4.0.13";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -2319,6 +2332,7 @@ namespace PocketHubInput
         private int lastSilentLockGuardTick = 0;
         private volatile int lastTypingTick = 0;
         private volatile int lastTouchMoveTick = 0;
+        private volatile int lastUserBrowseTick = 0;
         private IntPtr selfHwnd = IntPtr.Zero;
         private IntPtr lockedHwnd = IntPtr.Zero;
         private string lockedTitle = "";
@@ -2890,7 +2904,7 @@ namespace PocketHubInput
                     {
                         lock (win32InputLock)
                         {
-                            Win32Input.ActivateWindowUnderCursor(selfHwnd);
+                            ActivateWindowUnderCursorClean();
                         }
                     }
                     bool hasSel = Win32Input.HasActiveSelection();
@@ -3244,6 +3258,11 @@ namespace PocketHubInput
 
         private void UnpinViewWindow()
         {
+            UnpinViewWindowAndCheck();
+        }
+
+        private bool UnpinViewWindowAndCheck()
+        {
             IntPtr oldPin;
             lock (lockTargetSync)
             {
@@ -3253,7 +3272,16 @@ namespace PocketHubInput
             if (oldPin != IntPtr.Zero && Win32Input.IsWindow(oldPin))
             {
                 Win32Input.SetWindowTopMost(oldPin, false);
+                return true;
             }
+            return false;
+        }
+
+        private void ActivateWindowUnderCursorClean()
+        {
+            bool hadPin = UnpinViewWindowAndCheck();
+            lastUserBrowseTick = Environment.TickCount;
+            Win32Input.ActivateWindowUnderCursor(selfHwnd, hadPin);
         }
 
         private void PinViewWindowAboveLocked(IntPtr viewHwnd)
@@ -3383,6 +3411,8 @@ namespace PocketHubInput
                     else if (!checkedAtAnchor && unchecked(nowTick - settleStartTick) >= 130)
                     {
                         checkedAtAnchor = true;
+                        bool hadPin = UnpinViewWindowAndCheck();
+                        if (hadPin) Win32Input.ActivateWindowUnderCursor(selfHwnd, true);
                         Win32Input.TrySwitchHoverTab(selfHwnd, ref lastTabKey, ref lastTabSwitchTick);
                     }
                 }
@@ -3695,26 +3725,19 @@ namespace PocketHubInput
                             }
                             else
                             {
-                                // 点击非编辑区（例如浏览别的网页/看文档）：保留已锁定窗口不跑偏，并把当前正在看的窗口稳在最前不被遮挡！
-                                IntPtr curLocked;
-                                lock (lockTargetSync) { curLocked = lockedHwnd; }
-                                if (lockInputEnabled && bgInputNoSteal && curLocked != IntPtr.Zero && Win32Input.IsWindow(curLocked) && fg != curLocked)
-                                {
-                                    PinViewWindowAboveLocked(fg);
-                                }
-                                else
-                                {
-                                    UnpinViewWindow();
-                                }
+                                // 点击任意非编辑窗口时：立刻解除旧置顶（绝不把窗口锁死在 HWND_TOPMOST 挡住其他窗口），
+                                // 同时保留 lockedHwnd 不跑偏；仅在实际打字时由 EnsureLockedFocusBeforeTyping 临时保护前窗。
+                                UnpinViewWindow();
+                                lastUserBrowseTick = nowTick32;
                             }
                         }
                     }
                     wasDown = down;
 
-                    // 3. 极速静默后台快锁守护（每 0.35 秒校验一次）：录音/输入期间始终把光标与焦点牢牢锁回目标窗，
-                    // 同时先 PinViewWindowAboveLocked 把你正在看的窗口稳在最前，绝不让锁定窗跳到前面挡视线！
-                    bool recentTyping = (lastTypingTick != 0 && unchecked(nowTick32 - lastTypingTick) < 12000);
-                    if (lockInputEnabled && (rctrlHeldByPhone || voiceSessionWanted || recentTyping) && unchecked(nowTick32 - lastSilentLockGuardTick) >= 350)
+                    // 3. 静默后台快锁守护：仅在手机按住语音键期间且用户未在浏览/滚动/点击其他窗口时才执行，
+                    // 绝不在打字结束后 12 秒内抢夺前台或偷偷给窗口挂 HWND_TOPMOST 导致切窗失败！
+                    bool browsingOther = (lastUserBrowseTick != 0 && unchecked(nowTick32 - lastUserBrowseTick) < 2500);
+                    if (lockInputEnabled && rctrlHeldByPhone && !browsingOther && unchecked(nowTick32 - lastSilentLockGuardTick) >= 350)
                     {
                         lastSilentLockGuardTick = nowTick32;
                         IntPtr targetLock;
@@ -5007,10 +5030,10 @@ namespace PocketHubInput
                                 if (actFast || autoFocusUnderCursor)
                                 {
                                     int nowTick = Environment.TickCount;
-                                    if (unchecked(nowTick - lastScrollActivateTick) > 150)
+                                    if (unchecked(nowTick - lastScrollActivateTick) > 60)
                                     {
                                         lastScrollActivateTick = nowTick;
-                                        Win32Input.ActivateWindowUnderCursor(selfHwnd);
+                                        ActivateWindowUnderCursorClean();
                                     }
                                 }
                                 Win32Input.SendMouseWheel((int)dyFast);
@@ -5065,6 +5088,11 @@ namespace PocketHubInput
                         else if (line.IndexOf("\"up\"", StringComparison.Ordinal) >= 0) actFast = "up";
                         lock (win32InputLock)
                         {
+                            if (actFast == "down" || actFast == "click")
+                            {
+                                UnpinViewWindow();
+                                lastUserBrowseTick = Environment.TickCount;
+                            }
                             Win32Input.SendMouseButton(btnFast, actFast);
                         }
                         try { streamCaptureWake.Set(); } catch { }
@@ -5505,7 +5533,7 @@ namespace PocketHubInput
                         {
                             lock (win32InputLock)
                             {
-                                Win32Input.ActivateWindowUnderCursor(selfHwnd);
+                                ActivateWindowUnderCursorClean();
                             }
                         }
                     }
@@ -5516,9 +5544,9 @@ namespace PocketHubInput
                         bool activate = obj.ContainsKey("activate") && Convert.ToBoolean(obj["activate"]);
                         lock (win32InputLock)
                         {
-                            if (activate)
+                            if (activate || autoFocusUnderCursor)
                             {
-                                Win32Input.ActivateWindowUnderCursor(selfHwnd);
+                                ActivateWindowUnderCursorClean();
                             }
                             Win32Input.SendMouseWheel(dy);
                         }
@@ -5596,6 +5624,11 @@ namespace PocketHubInput
                         string action = obj.ContainsKey("action") ? Convert.ToString(obj["action"]) : "click";
                         lock (win32InputLock)
                         {
+                            if (action == "down" || action == "click")
+                            {
+                                UnpinViewWindow();
+                                lastUserBrowseTick = Environment.TickCount;
+                            }
                             Win32Input.SendMouseButton(btn, action);
                         }
                     }
