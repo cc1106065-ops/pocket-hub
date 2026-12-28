@@ -252,6 +252,13 @@ internal fun SunflowerRemoteView(
     var viewScale by remember { mutableFloatStateOf(1f) }
     var viewPanX by remember { mutableFloatStateOf(0f) }
     var viewPanY by remember { mutableFloatStateOf(0f) }
+    // 放大静止 5 秒自动局部省流裁剪（只传当前可见区域），触摸屏幕瞬间恢复全画面！
+    var lastTouchAtMs by remember { mutableLongStateOf(0L) }
+    var roiActive by remember { mutableStateOf(false) }
+    var roiL by remember { mutableFloatStateOf(0f) }
+    var roiT by remember { mutableFloatStateOf(0f) }
+    var roiR by remember { mutableFloatStateOf(1f) }
+    var roiB by remember { mutableFloatStateOf(1f) }
 
     // 手机端常驻主导光标（100% 由手机端锁定位置，绝不因网络延迟/电脑卡顿回弹跳回电脑旧光标！）
     var localCurX by remember { mutableFloatStateOf(0.5f) }
@@ -322,6 +329,7 @@ internal fun SunflowerRemoteView(
     val curViewPanX by rememberUpdatedState(viewPanX)
     val curViewPanY by rememberUpdatedState(viewPanY)
     val curShowWheelRing by rememberUpdatedState(showWheelRing)
+    val curRoiActive by rememberUpdatedState(roiActive)
     val curEffQuality by rememberUpdatedState(effectiveQualityMode)
     val curEffFps by rememberUpdatedState(effectiveTargetFps)
     val curEffJpegQ by rememberUpdatedState(effectiveJpegQ)
@@ -369,7 +377,12 @@ internal fun SunflowerRemoteView(
                     // 息屏或切回桌面/后台：立即停流并断开 8100 视频流，后台 0 流量消耗！
                     if (isForeground) {
                         isForeground = false
-                        RemoteControlServer.sendStreamCmd(false, curEffQuality, curEffFps, curEffJpegQ)
+                        if (roiActive) {
+                            roiActive = false
+                            RemoteControlServer.sendStreamRoi(false)
+                        }
+                        RemoteControlServer.sendStreamRoi(false)
+            RemoteControlServer.sendStreamCmd(false, curEffQuality, curEffFps, curEffJpegQ)
                         RemoteStreamServer.kickReconnect()
                     }
                 }
@@ -445,6 +458,33 @@ internal fun SunflowerRemoteView(
         while (isConnected && isForeground) {
             RemoteControlServer.sendRttPing()
             delay(2_000L)
+        }
+    }
+
+    // 局部放大静止 5 秒自动省流裁剪：仅传输当前放大可见区域，一碰屏幕立即恢复全画面！
+    LaunchedEffect(isConnected, isForeground, viewScale, viewPanX, viewPanY, lastTouchAtMs, lastCanvasW, lastCanvasH) {
+        if (!isConnected || !isForeground || viewScale <= 1.25f || lastCanvasW <= 10f || lastCanvasH <= 10f) {
+            if (roiActive) {
+                roiActive = false
+                RemoteControlServer.sendStreamRoi(false)
+            }
+            return@LaunchedEffect
+        }
+        delay(5_000L)
+        if (!isConnected || !isForeground || viewScale <= 1.25f) return@LaunchedEffect
+        val fullW = RemoteStreamServer.streamWidthState.intValue
+        val fullH = RemoteStreamServer.streamHeightState.intValue
+        val rect = computeVideoRect(lastCanvasW, lastCanvasH, fullW, fullH, viewScale, viewPanX, viewPanY)
+        if (rect.width <= 1f || rect.height <= 1f) return@LaunchedEffect
+        val pad = 0.015f
+        val nl = ((0f - rect.left) / rect.width - pad).coerceIn(0f, 0.94f)
+        val nt = ((0f - rect.top) / rect.height - pad).coerceIn(0f, 0.94f)
+        val nr = ((lastCanvasW - rect.left) / rect.width + pad).coerceIn(nl + 0.05f, 1f)
+        val nb = ((lastCanvasH - rect.top) / rect.height + pad).coerceIn(nt + 0.05f, 1f)
+        if ((nr - nl) < 0.95f || (nb - nt) < 0.95f) {
+            roiL = nl; roiT = nt; roiR = nr; roiB = nb
+            roiActive = true
+            RemoteControlServer.sendStreamRoi(true, nl, nt, nr, nb)
         }
     }
 
@@ -601,6 +641,11 @@ internal fun SunflowerRemoteView(
                     var lastTapPos = Offset.Zero
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        lastTouchAtMs = System.currentTimeMillis()
+                        if (curRoiActive) {
+                            roiActive = false
+                            RemoteControlServer.sendStreamRoi(false)
+                        }
                         // 点击或触摸滚轮以外的任意屏幕区域时，自动退出环形虚拟滚轮！
                         if (curShowWheelRing) {
                             showWheelRing = false
@@ -857,17 +902,33 @@ internal fun SunflowerRemoteView(
                         lastCanvasH = size.height
                     }
                     val img = RemoteStreamServer.latestImageState.value ?: return@Canvas
+                    val isRoiImg = RemoteStreamServer.latestIsRoiState.value
+                    val refW = if (isRoiImg) RemoteStreamServer.streamWidthState.intValue else img.width
+                    val refH = if (isRoiImg) RemoteStreamServer.streamHeightState.intValue else img.height
                     val rect = computeVideoRect(
                         size.width, size.height,
-                        img.width, img.height,
+                        refW, refH,
                         viewScale, viewPanX, viewPanY
                     )
-                    drawImage(
-                        image = img,
-                        dstOffset = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
-                        dstSize = IntSize(rect.width.roundToInt().coerceAtLeast(1), rect.height.roundToInt().coerceAtLeast(1)),
-                        filterQuality = FilterQuality.Medium
-                    )
+                    if (isRoiImg && roiR > roiL + 0.01f && roiB > roiT + 0.01f) {
+                        val subL = rect.left + roiL * rect.width
+                        val subT = rect.top + roiT * rect.height
+                        val subW = (roiR - roiL) * rect.width
+                        val subH = (roiB - roiT) * rect.height
+                        drawImage(
+                            image = img,
+                            dstOffset = IntOffset(subL.roundToInt(), subT.roundToInt()),
+                            dstSize = IntSize(subW.roundToInt().coerceAtLeast(1), subH.roundToInt().coerceAtLeast(1)),
+                            filterQuality = FilterQuality.Medium
+                        )
+                    } else {
+                        drawImage(
+                            image = img,
+                            dstOffset = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
+                            dstSize = IntSize(rect.width.roundToInt().coerceAtLeast(1), rect.height.roundToInt().coerceAtLeast(1)),
+                            filterQuality = FilterQuality.Medium
+                        )
+                    }
 
                     if (pointerMode) {
                         // 手机光标常驻锁定在本地坐标，同时实时同步电脑端光标形状（箭头 / I型输入 / 手指 / 等待转圈 / 十字 / 缩放等）

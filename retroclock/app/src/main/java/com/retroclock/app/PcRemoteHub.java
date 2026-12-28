@@ -107,9 +107,27 @@ public final class PcRemoteHub {
         broadcastLine("{\"type\":\"win_list\"}");
     }
 
+    private volatile boolean lastFrameIsRoi = false;
+
+    public boolean isLastFrameRoi() {
+        return lastFrameIsRoi;
+    }
+
     public void sendStreamWin(String hwnd) {
         String h = (hwnd == null || hwnd.length() == 0) ? "0" : hwnd;
         broadcastLine("{\"type\":\"stream_win\",\"hwnd\":\"" + h + "\"}");
+    }
+
+    public void sendStreamRoi(boolean active, float l, float t, float r, float b) {
+        if (!active) {
+            broadcastLine("{\"type\":\"stream_roi\",\"active\":false}");
+        } else {
+            String ls = String.format(java.util.Locale.US, "%.4f", Math.max(0f, Math.min(1f, l)));
+            String ts = String.format(java.util.Locale.US, "%.4f", Math.max(0f, Math.min(1f, t)));
+            String rs = String.format(java.util.Locale.US, "%.4f", Math.max(0f, Math.min(1f, r)));
+            String bs = String.format(java.util.Locale.US, "%.4f", Math.max(0f, Math.min(1f, b)));
+            broadcastLine("{\"type\":\"stream_roi\",\"active\":true,\"l\":" + ls + ",\"t\":" + ts + ",\"r\":" + rs + ",\"b\":" + bs + "}");
+        }
     }
 
     public interface FrameListener {
@@ -1168,7 +1186,7 @@ public final class PcRemoteHub {
 
     private void runMouseFlushLoop() {
         long lastFlushNs = 0L;
-        final long frameNs = 20000000L; // 50Hz (20ms/帧) 给单核老机主线程留足喘息空间
+        final long frameNs = 12000000L; // ~83Hz (12ms/帧) 提升向日葵光标与触摸板跟手灵敏度
         while (running.get()) {
             synchronized (moveLock) {
                 while (running.get() && !hasPendingAbs && pendingRelDx == 0 && pendingRelDy == 0) {
@@ -1709,6 +1727,7 @@ public final class PcRemoteHub {
             @Override
             public void run() {
                 try {
+                    try { Thread.currentThread().setPriority(Thread.NORM_PRIORITY - 1); } catch (Throwable ignored) {}
                     sock.setTcpNoDelay(true);
             try { sock.setTrafficClass(0x10); } catch (Throwable ignored) {}
                     sock.setReceiveBufferSize(131072);
@@ -1736,7 +1755,9 @@ public final class PcRemoteHub {
 
                     while (running.get() && !sock.isClosed()) {
                         int jpegLen = dis.readInt();
-                        int fw = dis.readUnsignedShort();
+                        int rawFw = dis.readUnsignedShort();
+                        boolean isRoi = (rawFw & 0x8000) != 0;
+                        int fw = rawFw & 0x7FFF;
                         int fh = dis.readUnsignedShort();
                         int encX = dis.readUnsignedShort();
                         int encY = dis.readUnsignedShort();
@@ -1749,10 +1770,10 @@ public final class PcRemoteHub {
                         dis.readFully(payload, 0, jpegLen);
                         bytesAccum += (jpegLen + 12);
                         lastStreamFrameAtMs = System.currentTimeMillis();
-                        os.write(1);
-                        os.flush();
 
                         if (!streamActive) {
+                            os.write(1);
+                            os.flush();
                             continue;
                         }
 
@@ -1766,6 +1787,9 @@ public final class PcRemoteHub {
                         } catch (OutOfMemoryError oom) {
                             System.gc();
                         }
+                        // 解码完成后再回 ACK，天然流控防单核 CPU 被积压帧拖死
+                        os.write(1);
+                        os.flush();
 
                         if (bmp != null) {
                             frameCount++;
@@ -1778,6 +1802,7 @@ public final class PcRemoteHub {
                                 bytesAccum = 0L;
                                 fpsWindowStart = now;
                             }
+                            lastFrameIsRoi = isRoi;
                             FrameListener fl = frameListener;
                             if (fl != null) {
                                 fl.onNewFrame(bmp, curX, curY, shape, streamFps);

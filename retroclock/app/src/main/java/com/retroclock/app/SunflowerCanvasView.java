@@ -114,11 +114,12 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
         this.targetFps = prefs.getInt("sf_target_fps", 24);
         this.directTouchMode = prefs.getBoolean("sf_direct_touch", false);
 
-        this.redPct = clamp80to120(prefs.getInt("sf_r_v2", 100));
-        this.greenPct = clamp80to120(prefs.getInt("sf_g_v2", 98));
-        this.bluePct = clamp80to120(prefs.getInt("sf_b_v2", 94));
-        this.whitePct = clamp80to120(prefs.getInt("sf_white_v2", 88));
-        this.grayPct = clamp80to120(prefs.getInt("sf_gray_v2", 108));
+        // 默认全部 100%（不启用软件 ColorMatrix 滤镜），单核老机直出零卡顿；需要调色时可在设置内调 80%~120%
+        this.redPct = clamp80to120(prefs.getInt("sf_r_v3", 100));
+        this.greenPct = clamp80to120(prefs.getInt("sf_g_v3", 100));
+        this.bluePct = clamp80to120(prefs.getInt("sf_b_v3", 100));
+        this.whitePct = clamp80to120(prefs.getInt("sf_white_v3", 100));
+        this.grayPct = clamp80to120(prefs.getInt("sf_gray_v3", 100));
 
         setOrientation(VERTICAL);
         setBackgroundColor(0xFF000000);
@@ -241,8 +242,9 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
         String zoomStr = screenCanvas.getZoomScale() > 1.05f
                 ? String.format(Locale.US, " · %.1fx", screenCanvas.getZoomScale())
                 : "";
+        String roiStr = screenCanvas.isRoiActive() ? " · 局部省流" : "";
         String resStr = lastFrameW > 0 ? (" · " + lastFrameW + "w") : "";
-        lblStatus.setText((conn ? "● " : "○ ") + route + " · " + rttStr + " · " + lastFps + "fps · " + speedStr + resStr + zoomStr);
+        lblStatus.setText((conn ? "● " : "○ ") + route + " · " + rttStr + " · " + lastFps + "fps · " + speedStr + resStr + zoomStr + roiStr);
         if (!conn) {
             lblStatus.setTextColor(0xFFEF4444);
         } else if (rtt >= 0L && rtt <= 40L) {
@@ -301,17 +303,21 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
 
     public void stopStreaming() {
         streamingWanted = false;
+        screenCanvas.cancelRoiSaver();
         uiHandler.removeCallbacks(enterSafetyResend);
         uiHandler.removeCallbacks(stallWatchdog);
         hub.sendStreamCmd(false, qualityMode, targetFps, BITRATE_Q[bitrateTier]);
         hub.kickStreamReconnect();
         hub.setFrameListener(null);
         hub.setWinListListener(null);
+        clearPendingFrame();
         screenCanvas.clearFrame();
     }
 
     public void pauseForBackground() {
         foregroundActive = false;
+        clearPendingFrame();
+        screenCanvas.cancelRoiSaver();
         uiHandler.removeCallbacks(enterSafetyResend);
         uiHandler.removeCallbacks(stallWatchdog);
         if (streamingWanted) {
@@ -494,11 +500,11 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
 
     private void saveAndApplyColor() {
         prefs.edit()
-                .putInt("sf_r_v2", redPct)
-                .putInt("sf_g_v2", greenPct)
-                .putInt("sf_b_v2", bluePct)
-                .putInt("sf_white_v2", whitePct)
-                .putInt("sf_gray_v2", grayPct)
+                .putInt("sf_r_v3", redPct)
+                .putInt("sf_g_v3", greenPct)
+                .putInt("sf_b_v3", bluePct)
+                .putInt("sf_white_v3", whitePct)
+                .putInt("sf_gray_v3", grayPct)
                 .commit();
         screenCanvas.applyColorTuning(redPct, greenPct, bluePct, whitePct, grayPct);
     }
@@ -753,27 +759,88 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
         b.show();
     }
 
+    private final Object pendingFrameLock = new Object();
+    private Bitmap pendingBmp = null;
+    private int pendingCurX = 5000;
+    private int pendingCurY = 5000;
+    private int pendingCurShape = 0;
+    private int pendingFps = 0;
+    private boolean pendingFrameIsRoi = false;
+    private boolean frameApplyScheduled = false;
+    private long lastStatusUpdateMs = 0L;
+
+    private final Runnable applyPendingFrameRunnable = new Runnable() {
+        @Override
+        public void run() {
+            Bitmap bmp;
+            int cx, cy, shape, fps;
+            boolean isRoi;
+            synchronized (pendingFrameLock) {
+                bmp = pendingBmp;
+                pendingBmp = null;
+                cx = pendingCurX;
+                cy = pendingCurY;
+                shape = pendingCurShape;
+                fps = pendingFps;
+                isRoi = pendingFrameIsRoi;
+                frameApplyScheduled = false;
+            }
+            if (bmp == null || bmp.isRecycled()) return;
+            if (!streamingWanted || !foregroundActive) {
+                bmp.recycle();
+                return;
+            }
+            lastFps = fps;
+            if (!isRoi) {
+                lastFrameW = bmp.getWidth();
+            }
+            screenCanvas.updateFrame(bmp, cx, cy, shape, isRoi);
+            long now = SystemClock.uptimeMillis();
+            if (now - lastStatusUpdateMs >= 450L) {
+                lastStatusUpdateMs = now;
+                updateStatusBar();
+            }
+        }
+    };
+
+    private void clearPendingFrame() {
+        synchronized (pendingFrameLock) {
+            if (pendingBmp != null && !pendingBmp.isRecycled()) {
+                pendingBmp.recycle();
+            }
+            pendingBmp = null;
+            frameApplyScheduled = false;
+        }
+        uiHandler.removeCallbacks(applyPendingFrameRunnable);
+    }
+
     @Override
     public void onNewFrame(final Bitmap bmp, final int curX, final int curY, final int curShape, final int fps) {
         if (!streamingWanted || !foregroundActive) {
             if (bmp != null && !bmp.isRecycled()) bmp.recycle();
             return;
         }
-        uiHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                if (!streamingWanted || !foregroundActive) {
-                    if (bmp != null && !bmp.isRecycled()) bmp.recycle();
-                    return;
-                }
-                lastFps = fps;
-                if (bmp != null && !bmp.isRecycled()) {
-                    lastFrameW = bmp.getWidth();
-                }
-                screenCanvas.updateFrame(bmp, curX, curY, curShape);
-                updateStatusBar();
+        boolean isRoi = hub.isLastFrameRoi();
+        boolean needPost = false;
+        synchronized (pendingFrameLock) {
+            // 若主线程尚未消费上一帧，立刻丢弃旧帧并回收内存，杜绝队列积压卡顿与 GC 卡死
+            if (pendingBmp != null && pendingBmp != bmp && !pendingBmp.isRecycled()) {
+                pendingBmp.recycle();
             }
-        });
+            pendingBmp = bmp;
+            pendingCurX = curX;
+            pendingCurY = curY;
+            pendingCurShape = curShape;
+            pendingFps = fps;
+            pendingFrameIsRoi = isRoi;
+            if (!frameApplyScheduled) {
+                frameApplyScheduled = true;
+                needPost = true;
+            }
+        }
+        if (needPost) {
+            uiHandler.post(applyPendingFrameRunnable);
+        }
     }
 
     private interface ZoomListener {
@@ -793,6 +860,31 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
         private final Handler handler = new Handler(Looper.getMainLooper());
 
         private Bitmap currentBmp = null;
+        private boolean currentBmpIsRoi = false;
+        private int fullBmpW = 1280;
+        private int fullBmpH = 720;
+        private boolean roiActive = false;
+        private float roiL = 0f, roiT = 0f, roiR = 1f, roiB = 1f;
+        private final RectF roiDstRect = new RectF();
+        private final Runnable roiIdleRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (zoomScale <= 1.25f || currentBmp == null || currentBmp.isRecycled() || !hub.isConnected()) return;
+                computeDstRect(fullBmpW, fullBmpH);
+                if (dstRect.width() <= 1f || dstRect.height() <= 1f) return;
+                float pad = 0.015f;
+                float nl = Math.max(0f, Math.min(0.94f, (0f - dstRect.left) / dstRect.width() - pad));
+                float nt = Math.max(0f, Math.min(0.94f, (0f - dstRect.top) / dstRect.height() - pad));
+                float nr = Math.max(nl + 0.05f, Math.min(1f, (getWidth() - dstRect.left) / dstRect.width() + pad));
+                float nb = Math.max(nt + 0.05f, Math.min(1f, (getHeight() - dstRect.top) / dstRect.height() + pad));
+                if ((nr - nl) < 0.95f || (nb - nt) < 0.95f) {
+                    roiL = nl; roiT = nt; roiR = nr; roiB = nb;
+                    roiActive = true;
+                    hub.sendStreamRoi(true, nl, nt, nr, nb);
+                    if (zoomListener != null) zoomListener.onZoomChanged(zoomScale);
+                }
+            }
+        };
         private int curX = 5000;
         private int curY = 5000;
         private float localCurX = 0.5f;
@@ -821,6 +913,8 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
         private long downTime = 0L;
         private boolean moved = false;
         private boolean draggingLeft = false;
+        private boolean touchActive = false;
+        private long lastMoveInvalidateMs = 0L;
 
         private final Runnable longPressDrag = new Runnable() {
             @Override
@@ -855,6 +949,26 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
             return zoomScale;
         }
 
+        boolean isRoiActive() {
+            return roiActive;
+        }
+
+        void cancelRoiSaver() {
+            handler.removeCallbacks(roiIdleRunnable);
+            if (roiActive) {
+                roiActive = false;
+                hub.sendStreamRoi(false, 0f, 0f, 1f, 1f);
+                if (zoomListener != null) zoomListener.onZoomChanged(zoomScale);
+            }
+        }
+
+        private void scheduleRoiSaverIfZoomed() {
+            handler.removeCallbacks(roiIdleRunnable);
+            if (zoomScale > 1.25f) {
+                handler.postDelayed(roiIdleRunnable, 5000L);
+            }
+        }
+
         void setDirectTouchMode(boolean direct) {
             this.directTouchMode = direct;
         }
@@ -883,6 +997,7 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
         }
 
         void resetZoom() {
+            cancelRoiSaver();
             zoomScale = 1.0f;
             panX = 0f;
             panY = 0f;
@@ -890,9 +1005,14 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
             invalidate();
         }
 
-        void updateFrame(Bitmap bmp, int cx, int cy, int shape) {
+        void updateFrame(Bitmap bmp, int cx, int cy, int shape, boolean isRoi) {
             Bitmap old = currentBmp;
             currentBmp = bmp;
+            currentBmpIsRoi = isRoi;
+            if (!isRoi && bmp != null && !bmp.isRecycled() && bmp.getWidth() > 0 && bmp.getHeight() > 0) {
+                fullBmpW = bmp.getWidth();
+                fullBmpH = bmp.getHeight();
+            }
             curX = cx;
             curY = cy;
             if (!localCurInit) {
@@ -962,7 +1082,11 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
             float rw = dstRect.width();
             float rh = dstRect.height();
             if (rw <= 1f || rh <= 1f) return;
-            float gain = 1.25f;
+            // 基础倍率 2.15x + 速度自适应加速，小屏单指轻滑即可流畅覆盖全屏，放大时依然精准跟手
+            float dist = (float) Math.sqrt(dx * dx + dy * dy);
+            float accel = dist > 12f ? 1.55f : (dist > 5f ? 1.22f : 1.0f);
+            float zoomBoost = zoomScale > 1.05f ? Math.min(1.6f, 1.0f + (zoomScale - 1.0f) * 0.18f) : 1.0f;
+            float gain = 2.15f * accel * zoomBoost;
             localCurX = Math.max(0f, Math.min(1f, localCurX + (dx * gain) / rw));
             localCurY = Math.max(0f, Math.min(1f, localCurY + (dy * gain) / rh));
             localCurInit = true;
@@ -980,9 +1104,15 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
                 else if (px > vw - mx) panX -= (px - (vw - mx));
                 if (py < my) panY += (my - py);
                 else if (py > vh - my) panY -= (py - (vh - my));
-                clampPan(currentBmp.getWidth(), currentBmp.getHeight());
+                int refW = currentBmpIsRoi ? fullBmpW : currentBmp.getWidth();
+                int refH = currentBmpIsRoi ? fullBmpH : currentBmp.getHeight();
+                clampPan(refW, refH);
             }
-            invalidate();
+            long now = SystemClock.uptimeMillis();
+            if (now - lastMoveInvalidateMs >= 22L) {
+                lastMoveInvalidateMs = now;
+                invalidate();
+            }
         }
 
         private static float spacing(MotionEvent e) {
@@ -1006,8 +1136,19 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
             int bw = currentBmp.getWidth();
             int bh = currentBmp.getHeight();
             srcRect.set(0, 0, bw, bh);
-            computeDstRect(bw, bh);
-            canvas.drawBitmap(currentBmp, srcRect, dstRect, bmpPaint);
+            int refW = currentBmpIsRoi ? fullBmpW : bw;
+            int refH = currentBmpIsRoi ? fullBmpH : bh;
+            computeDstRect(refW, refH);
+            if (currentBmpIsRoi && roiR > roiL + 0.01f && roiB > roiT + 0.01f) {
+                float sl = dstRect.left + roiL * dstRect.width();
+                float st = dstRect.top + roiT * dstRect.height();
+                float sr = dstRect.left + roiR * dstRect.width();
+                float sb = dstRect.top + roiB * dstRect.height();
+                roiDstRect.set(sl, st, sr, sb);
+                canvas.drawBitmap(currentBmp, srcRect, roiDstRect, bmpPaint);
+            } else {
+                canvas.drawBitmap(currentBmp, srcRect, dstRect, bmpPaint);
+            }
 
             float drawNx = localCurInit ? localCurX : (curX / 10000f);
             float drawNy = localCurInit ? localCurY : (curY / 10000f);
@@ -1037,6 +1178,9 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
             int action = event.getAction() & MotionEvent.ACTION_MASK;
 
             if (action == MotionEvent.ACTION_DOWN) {
+                touchActive = true;
+                bmpPaint.setFilterBitmap(false);
+                cancelRoiSaver();
                 downX = event.getX();
                 downY = event.getY();
                 lastX = downX;
@@ -1101,7 +1245,8 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
                     pinchLastMidX = midX;
                     pinchLastMidY = midY;
                     if (currentBmp != null && !currentBmp.isRecycled()) {
-                        clampPan(currentBmp.getWidth(), currentBmp.getHeight());
+                        clampPan(currentBmpIsRoi ? fullBmpW : currentBmp.getWidth(),
+                                currentBmpIsRoi ? fullBmpH : currentBmp.getHeight());
                     }
                     if (zoomListener != null) zoomListener.onZoomChanged(zoomScale);
                     invalidate();
@@ -1118,7 +1263,7 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
                 float dy = y - lastY;
                 lastX = x;
                 lastY = y;
-                if (!moved && (Math.abs(x - downX) > 6f || Math.abs(y - downY) > 6f)) {
+                if (!moved && (Math.abs(x - downX) > 3.5f || Math.abs(y - downY) > 3.5f)) {
                     moved = true;
                     handler.removeCallbacks(longPressDrag);
                 }
@@ -1137,6 +1282,8 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
                 }
                 return true;
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                touchActive = false;
+                bmpPaint.setFilterBitmap(true);
                 handler.removeCallbacks(longPressDrag);
                 pinching = false;
                 if (draggingLeft) {
@@ -1157,6 +1304,8 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
                 }
                 gestureHadMultiTouch = false;
                 twoFingerMoved = false;
+                scheduleRoiSaverIfZoomed();
+                invalidate();
                 return true;
             }
             return super.onTouchEvent(event);

@@ -285,6 +285,10 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
 
             @Override
             public void onToggleFullTouchpad(boolean toggleOrOpen, boolean forceState) {
+                if (!forceState && activeTab == TAB_SUNFLOWER) {
+                    // 向日葵横屏模式下严禁摇一摇误触退出回主远控/触摸板
+                    return;
+                }
                 if (tabletModeActive && !forceState) {
                     setTabletModeActive(false);
                     return;
@@ -508,7 +512,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
                 try {
                     if (active) {
                         pokeActiveBrightness();
-                        if (activeTab != TAB_TOUCHPAD) {
+                        if (activeTab != TAB_TOUCHPAD && activeTab != TAB_SUNFLOWER) {
                             switchTab(TAB_TOUCHPAD);
                         }
                         if (remoteView != null) remoteView.setLiveMicState(true, appName);
@@ -597,7 +601,10 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
         acquireKeepAwakeLock();
         applyWindowBrightness(currentBrightness);
         pokeActiveBrightness();
-        if (remoteView != null) remoteView.startSensors();
+        if (remoteView != null) {
+            if (activeTab == TAB_SUNFLOWER) remoteView.stopSensors();
+            else remoteView.startSensors();
+        }
         applyTabOrientationLock();
         if (activeTab == TAB_SUNFLOWER && sunflowerView != null) sunflowerView.resumeFromBackground();
         if (micStatusDot != null) micStatusDot.setMicActive(remoteHub != null && remoteHub.isMicStreaming());
@@ -753,6 +760,10 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
         if (mediaView != null) mediaView.setVisibility(activeTab == TAB_MEDIA ? View.VISIBLE : View.GONE);
         if (voiceMicDot != null) voiceMicDot.setVisibility(View.GONE);
 
+        if (remoteView != null) {
+            if (activeTab == TAB_SUNFLOWER) remoteView.stopSensors();
+            else remoteView.startSensors();
+        }
         applyTabOrientationLock();
         if (activeTab == TAB_SUNFLOWER && sunflowerView != null) {
             sunflowerView.startStreaming();

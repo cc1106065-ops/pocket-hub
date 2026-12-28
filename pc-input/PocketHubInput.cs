@@ -2077,8 +2077,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 111;
-        private const string CURRENT_VERSION_NAME = "4.0.11";
+        private const int CURRENT_VERSION_CODE = 112;
+        private const string CURRENT_VERSION_NAME = "4.0.12";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -4180,6 +4180,9 @@ namespace PocketHubInput
         private static int lastScrollActivateTick = 0;
         private readonly AutoResetEvent streamCaptureWake = new AutoResetEvent(false);
         private int forceKeyframeFlag = 0;
+        private readonly object streamRoiLock = new object();
+        private bool streamRoiActive = false;
+        private double streamRoiL = 0.0, streamRoiT = 0.0, streamRoiR = 1.0, streamRoiB = 1.0;
         private long streamFocusHwndVal = 0L;
         private readonly object streamBoundsLock = new object();
         private Rectangle activeStreamBounds = Rectangle.Empty;
@@ -5629,6 +5632,7 @@ namespace PocketHubInput
                         }
                         else
                         {
+                            lock (streamRoiLock) { streamRoiActive = false; }
                             try { session.StreamSignal.Set(); } catch { }
                             try
                             {
@@ -5669,10 +5673,44 @@ namespace PocketHubInput
                             long.TryParse(hwStr, out hwVal);
                         }
                         streamFocusHwndVal = hwVal;
+                        lock (streamRoiLock) { streamRoiActive = false; }
                         if (hwVal == 0L)
                         {
                             lock (streamBoundsLock) { activeStreamBounds = Rectangle.Empty; }
                         }
+                        Interlocked.Exchange(ref forceKeyframeFlag, 1);
+                        try { streamCaptureWake.Set(); } catch { }
+                    }
+                    else if (type == "stream_roi")
+                    {
+                        bool roiAct = obj.ContainsKey("active") && Convert.ToBoolean(obj["active"]);
+                        if (roiAct)
+                        {
+                            double rl = 0.0, rt = 0.0, rr = 1.0, rb = 1.0;
+                            try { if (obj.ContainsKey("l")) rl = Convert.ToDouble(obj["l"]); } catch { }
+                            try { if (obj.ContainsKey("t")) rt = Convert.ToDouble(obj["t"]); } catch { }
+                            try { if (obj.ContainsKey("r")) rr = Convert.ToDouble(obj["r"]); } catch { }
+                            try { if (obj.ContainsKey("b")) rb = Convert.ToDouble(obj["b"]); } catch { }
+                            if (rl < 0.0) rl = 0.0; if (rt < 0.0) rt = 0.0;
+                            if (rr > 1.0) rr = 1.0; if (rb > 1.0) rb = 1.0;
+                            if (rr - rl >= 0.05 && rb - rt >= 0.05 && (rr - rl < 0.98 || rb - rt < 0.98))
+                            {
+                                lock (streamRoiLock)
+                                {
+                                    streamRoiActive = true;
+                                    streamRoiL = rl; streamRoiT = rt; streamRoiR = rr; streamRoiB = rb;
+                                }
+                            }
+                            else
+                            {
+                                lock (streamRoiLock) { streamRoiActive = false; }
+                            }
+                        }
+                        else
+                        {
+                            lock (streamRoiLock) { streamRoiActive = false; }
+                        }
+                        Interlocked.Exchange(ref forceKeyframeFlag, 1);
                         try { streamCaptureWake.Set(); } catch { }
                     }
                     else if (type == "sys_cmd")
@@ -6115,10 +6153,38 @@ namespace PocketHubInput
                             }
                         }
                         lock (streamBoundsLock) { activeStreamBounds = (focusHw != 0L && streamFocusHwndVal != 0L) ? bounds : Rectangle.Empty; }
+                        bool isRoiCropped = false;
+                        if (targets.Count == 1)
+                        {
+                            bool rAct; double rl, rt, rr, rb;
+                            lock (streamRoiLock) { rAct = streamRoiActive; rl = streamRoiL; rt = streamRoiT; rr = streamRoiR; rb = streamRoiB; }
+                            if (rAct)
+                            {
+                                int rx = bounds.Left + (int)Math.Round(rl * bounds.Width);
+                                int ry = bounds.Top + (int)Math.Round(rt * bounds.Height);
+                                int rw = Math.Max(64, (int)Math.Round((rr - rl) * bounds.Width));
+                                int rh = Math.Max(64, (int)Math.Round((rb - rt) * bounds.Height));
+                                if (rx + rw > bounds.Right) rw = Math.Max(64, bounds.Right - rx);
+                                if (ry + rh > bounds.Bottom) rh = Math.Max(64, bounds.Bottom - ry);
+                                if (rw >= 64 && rh >= 64)
+                                {
+                                    bounds = new Rectangle(rx, ry, rw, rh);
+                                    isRoiCropped = true;
+                                }
+                            }
+                        }
                         int outW = bounds.Width > maxW ? maxW : bounds.Width;
                         int outH = (int)((long)bounds.Height * outW / Math.Max(1, bounds.Width));
-                        if (outW < 320) outW = 320;
-                        if (outH < 180) outH = 180;
+                        if (!isRoiCropped)
+                        {
+                            if (outW < 320) outW = 320;
+                            if (outH < 180) outH = 180;
+                        }
+                        else
+                        {
+                            if (outW < 64) outW = 64;
+                            if (outH < 64) outH = 64;
+                        }
                         outW = outW & ~1;
                         outH = outH & ~1;
 
@@ -6227,7 +6293,7 @@ namespace PocketHubInput
                             lastSentMs = nowIdleMs;
 
                             int capIdx = slotIdx;
-                            int capW = outW;
+                            int capW = isRoiCropped ? (outW | 0x8000) : outW;
                             int capH = outH;
                             long capQual = quality;
                             long capSeq = ++seqCounter;

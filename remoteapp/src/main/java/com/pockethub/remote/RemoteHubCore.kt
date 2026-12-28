@@ -540,6 +540,18 @@ internal object RemoteControlServer {
         broadcastLine("{\"type\":\"mouse_btn\",\"btn\":\"$btn\",\"action\":\"$action\"}")
     }
 
+    fun sendStreamRoi(active: Boolean, l: Float = 0f, t: Float = 0f, r: Float = 1f, b: Float = 1f) {
+        if (!active) {
+            broadcastLine("{\"type\":\"stream_roi\",\"active\":false}")
+        } else {
+            val ls = String.format(java.util.Locale.US, "%.4f", l.coerceIn(0f, 1f))
+            val ts = String.format(java.util.Locale.US, "%.4f", t.coerceIn(0f, 1f))
+            val rs = String.format(java.util.Locale.US, "%.4f", r.coerceIn(0f, 1f))
+            val bs = String.format(java.util.Locale.US, "%.4f", b.coerceIn(0f, 1f))
+            broadcastLine("{\"type\":\"stream_roi\",\"active\":true,\"l\":$ls,\"t\":$ts,\"r\":$rs,\"b\":$bs}")
+        }
+    }
+
     fun sendStreamCmd(active: Boolean, mode: String, fps: Int = 30, jpegQuality: Int = 0) {
         if (clients.isEmpty()) return
         val f = fps.coerceIn(10, 60)
@@ -729,6 +741,7 @@ internal object RemoteStreamServer {
 
     // 直接供 Canvas 绘制阶段读取的 Compose State（零重组、纯 60 FPS GPU 绘制）
     val latestImageState = mutableStateOf<ImageBitmap?>(null)
+    val latestIsRoiState = mutableStateOf(false)
     val hasFrameState = mutableStateOf(false)
     val cursorNormXState = mutableFloatStateOf(0.5f)
     val cursorNormYState = mutableFloatStateOf(0.5f)
@@ -818,6 +831,7 @@ internal object RemoteStreamServer {
         val len: Int,
         val w: Int,
         val h: Int,
+        val isRoi: Boolean,
         val curX: Int,
         val curY: Int
     )
@@ -875,11 +889,12 @@ internal object RemoteStreamServer {
                     lastFrameAtMs = System.currentTimeMillis()
                     mainHandler.post {
                         latestImageState.value = imgBmp
+                        latestIsRoiState.value = frame.isRoi
                         if (!hasFrameState.value) hasFrameState.value = true
                         cursorNormXState.floatValue = nx
                         cursorNormYState.floatValue = ny
                         cursorShapeState.intValue = curShape
-                        if (frame.w > 0 && frame.h > 0) {
+                        if (!frame.isRoi && frame.w > 0 && frame.h > 0) {
                             streamWidthState.intValue = frame.w
                             streamHeightState.intValue = frame.h
                         }
@@ -907,7 +922,9 @@ internal object RemoteStreamServer {
                 var bwWindowStart = System.currentTimeMillis()
                 while (running.get() && !sock.isClosed) {
                     val jpegLen = dis.readInt()
-                    val frameW = dis.readUnsignedShort()
+                    val rawFrameW = dis.readUnsignedShort()
+                    val isRoi = (rawFrameW and 0x8000) != 0
+                    val frameW = rawFrameW and 0x7FFF
                     val frameH = dis.readUnsignedShort()
                     val curX = dis.readUnsignedShort()
                     val curY = dis.readUnsignedShort()
@@ -930,7 +947,7 @@ internal object RemoteStreamServer {
                     }
 
                     synchronized(mailLock) {
-                        latestPending = PendingFrame(buf, jpegLen, frameW, frameH, curX, curY)
+                        latestPending = PendingFrame(buf, jpegLen, frameW, frameH, isRoi, curX, curY)
                         mailLock.notify()
                     }
                 }
