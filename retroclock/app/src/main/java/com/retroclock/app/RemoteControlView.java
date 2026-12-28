@@ -249,6 +249,8 @@ public final class RemoteControlView extends LinearLayout {
         micGainLevel = prefs.getInt("mic_gain_level", 2);
         if (micGainLevel < 0 || micGainLevel >= MIC_GAIN_VALS.length) micGainLevel = 2;
         hub.setMicGain(MIC_GAIN_VALS[micGainLevel]);
+        boolean savedAlwaysListen = prefs.getBoolean("always_listen_enabled", false);
+        hub.setAlwaysListenEnabled(savedAlwaysListen);
         manualBrightLevel = prefs.getInt("manual_bright_level", 4);
         if (manualBrightLevel < 0 || manualBrightLevel >= BRIGHT_VALS.length) manualBrightLevel = 4;
         screenInverted180 = prefs.getBoolean("screen_inverted_180", false);
@@ -1989,10 +1991,15 @@ public final class RemoteControlView extends LinearLayout {
         private final RectF stopBtnRect = new RectF();
         private final RectF micHeadRect = new RectF();
         private final RectF micArcRect = new RectF();
+        private final RectF alwaysListenRect = new RectF();
+        private final Paint alwaysBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint alwaysBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint alwaysTxtPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-        // Separate background hot-standby mic stream vs user Ctrl+Win dictation toggle
+        // Separate background hot-standby mic stream vs user F6 dictation toggle
         private boolean micStreamLive = false;
         private boolean voiceDictating = false;
+        private boolean alwaysListenOn = false;
         private String appLabel = "语音收音";
         private int audioLevel = 0;
 
@@ -2004,6 +2011,7 @@ public final class RemoteControlView extends LinearLayout {
 
         private boolean draggingResize = false;
         private boolean hitGainBadge = false;
+        private boolean hitAlwaysListen = false;
         private boolean startedOnThisDown = false;
         private long voiceDownMs = 0L;
         private float dragStartRawY = 0f;
@@ -2051,6 +2059,14 @@ public final class RemoteControlView extends LinearLayout {
             stopTxtPaint.setTextSize(12.5f);
             stopTxtPaint.setFakeBoldText(true);
             stopTxtPaint.setTextAlign(Paint.Align.CENTER);
+
+            alwaysBgPaint.setStyle(Paint.Style.FILL);
+            alwaysBorderPaint.setStyle(Paint.Style.STROKE);
+            alwaysBorderPaint.setStrokeWidth(1.6f);
+            alwaysTxtPaint.setTextSize(10.5f);
+            alwaysTxtPaint.setFakeBoldText(true);
+            alwaysTxtPaint.setTextAlign(Paint.Align.CENTER);
+            alwaysListenOn = prefs.getBoolean("always_listen_enabled", false);
         }
 
         boolean isMicActive() { return voiceDictating; }
@@ -2059,12 +2075,11 @@ public final class RemoteControlView extends LinearLayout {
             if (voiceDictating) {
                 voiceDictating = false;
                 hub.sendSpecialKey("VOICE_F6_STOP");
+                hub.onF6Stopped();
             } else {
                 voiceDictating = true;
                 hub.sendSpecialKey("VOICE_F6_START");
-                if (!hub.isMicStreaming()) {
-                    hub.sendMicStreamReq(true);
-                }
+                hub.ensureMicStreamForF6();
             }
             invalidate();
             return voiceDictating;
@@ -2078,7 +2093,6 @@ public final class RemoteControlView extends LinearLayout {
                 this.appLabel = "语音收音";
             }
             if (!active) {
-                this.voiceDictating = false;
                 this.audioLevel = 0;
                 for (int i = 0; i < WAVE_BARS; i++) waveIntHist[i] = 0;
             }
@@ -2175,23 +2189,34 @@ public final class RemoteControlView extends LinearLayout {
 
             float badgeW = 54f;
             float badgeH = 20f;
-            gainBadgeRect.set(w - badgeW - 9f, 9f, w - 9f, 9f + badgeH);
+            gainBadgeRect.set(w - badgeW - 8f, 7f, w - 8f, 7f + badgeH);
             canvas.drawRoundRect(gainBadgeRect, 8f, 8f, badgeBgPaint);
             canvas.drawText("敏 " + (micGainLevel + 1) + "档", gainBadgeRect.centerX(), gainBadgeRect.centerY() + 3.8f, badgeTxtPaint);
 
+            // 右下角约 1/6 小块独立开关：常驻接听（提前预录 2.5 秒），防误触、随时开关
+            float alW = Math.max(54f, Math.min(76f, w * 0.28f));
+            float alH = Math.max(22f, Math.min(28f, h * 0.34f));
+            alwaysListenRect.set(w - alW - 8f, h - alH - 6f, w - 8f, h - 6f);
+            alwaysBgPaint.setColor(alwaysListenOn ? 0xFF0D9488 : 0xCC1E293B);
+            alwaysBorderPaint.setColor(alwaysListenOn ? 0xFF34D399 : 0xFF475569);
+            alwaysTxtPaint.setColor(alwaysListenOn ? 0xFFFFFFFF : 0xFF94A3B8);
+            canvas.drawRoundRect(alwaysListenRect, 8f, 8f, alwaysBgPaint);
+            canvas.drawRoundRect(alwaysListenRect, 8f, 8f, alwaysBorderPaint);
+            canvas.drawText(alwaysListenOn ? "常听·开" : "常听·关", alwaysListenRect.centerX(), alwaysListenRect.centerY() + 3.8f, alwaysTxtPaint);
+
             if (!voiceDictating) {
-                float iconCx = 30f;
+                float iconCx = 28f;
                 float iconCy = h * 0.54f;
-                drawMicIcon(canvas, iconCx, iconCy, 1.0f, false);
+                drawMicIcon(canvas, iconCx, iconCy, 0.96f, alwaysListenOn);
 
                 titlePaint.setTextAlign(Paint.Align.LEFT);
                 titlePaint.setColor(0xFF34D399);
                 subPaint.setTextAlign(Paint.Align.LEFT);
-                subPaint.setColor(micStreamLive ? 0xFF60A5FA : 0xFF94A3B8);
-                float textX = 52f;
-                canvas.drawText("语音控制 · 点击说话", textX, h * 0.50f, titlePaint);
-                String sub = micStreamLive ? "F6 开关 · 麦常驻(已预录1秒)" : "快捷令 F6 · 点一下说/再点停";
-                canvas.drawText(sub, textX, h * 0.50f + 16f, subPaint);
+                subPaint.setColor(alwaysListenOn ? 0xFF38BDF8 : 0xFF94A3B8);
+                float textX = 48f;
+                canvas.drawText("语音控制 · 点一下按 F6", textX, h * 0.48f, titlePaint);
+                String sub = alwaysListenOn ? "常听预录2.5秒已开 · 一点即说" : "点一下按 F6 / 再点暂停";
+                canvas.drawText(sub, textX, h * 0.48f + 16f, subPaint);
                 return;
             }
 
@@ -2202,25 +2227,16 @@ public final class RemoteControlView extends LinearLayout {
 
             titlePaint.setTextAlign(Paint.Align.LEFT);
             titlePaint.setColor(0xFF34D399);
-            canvas.drawText("语音输入中 · 再点停", 36f, 23f, titlePaint);
+            canvas.drawText("F6 说话中 · 再点暂停", 36f, 23f, titlePaint);
 
-            float stopW = Math.min(54f, w * 0.25f);
-            float stopH = 28f;
-            float stopLeft = w - stopW - 9f;
             int waveTop = 32;
             int waveBottom = h - 8;
             int waveMaxH = Math.max(24, waveBottom - waveTop);
             int waveCenterY = waveTop + (waveMaxH >> 1);
 
-            float stopTop = Math.max(waveTop, waveCenterY - stopH * 0.5f);
-            if (stopTop + stopH > h - 8f) stopTop = h - 8f - stopH;
-            stopBtnRect.set(stopLeft, stopTop, stopLeft + stopW, stopTop + stopH);
-            canvas.drawRoundRect(stopBtnRect, 9f, 9f, stopBgPaint);
-            canvas.drawText("停止", stopBtnRect.centerX(), stopBtnRect.centerY() + 4.2f, stopTxtPaint);
-
-            // 12-bar pure-integer waveform visualizer (Dalvik 2.3.5 JIT safe, zero text overlap)
+            // 12-bar pure-integer waveform visualizer (Dalvik 2.3.5 JIT safe, zero overlap with bottom-right 1/6 toggle)
             int waveLeft = 12;
-            int waveRight = (int) (stopLeft - 8f);
+            int waveRight = (int) (Math.min(alwaysListenRect.left, gainBadgeRect.left) - 8f);
             int availW = waveRight - waveLeft;
             if (availW > 36) {
                 int gap = 3;
@@ -2241,11 +2257,18 @@ public final class RemoteControlView extends LinearLayout {
             if (act == MotionEvent.ACTION_DOWN) {
                 hitGainBadge = gainBadgeRect.contains(ev.getX(), ev.getY());
                 if (hitGainBadge) {
+                    hitAlwaysListen = false;
                     draggingResize = false;
                     startedOnThisDown = false;
                     return true;
                 }
-                if (!voiceZoneLocked && ev.getY() <= 28f && ev.getX() < gainBadgeRect.left - 4f) {
+                hitAlwaysListen = alwaysListenRect.contains(ev.getX(), ev.getY());
+                if (hitAlwaysListen) {
+                    draggingResize = false;
+                    startedOnThisDown = false;
+                    return true;
+                }
+                if (!voiceZoneLocked && ev.getY() <= 24f && ev.getX() < gainBadgeRect.left - 4f) {
                     draggingResize = true;
                     startedOnThisDown = false;
                     dragStartRawY = ev.getRawY();
@@ -2260,18 +2283,18 @@ public final class RemoteControlView extends LinearLayout {
                     return true;
                 }
                 long nowUp = SystemClock.uptimeMillis();
-                if (nowUp - lastVoiceToggleMs < 450L) {
-                    return true; // 450ms 防鬼触/防连点抖动
+                if (nowUp - lastVoiceToggleMs < 220L) {
+                    return true; // 220ms 轻防抖，绝不吞正常点击
                 }
                 lastVoiceToggleMs = nowUp;
                 voiceDownMs = nowUp;
-                // Pure F6 tap-twice toggle: 1st tap sends F6 (start), 2nd tap sends F6 (stop)
+                // 纯粹 F6 一点即开 / 再点即停（彻底移除二次触发热键的 sendMicStreamReq，一击必中！）
                 if (!voiceDictating) {
                     voiceDictating = true;
                     startedOnThisDown = true;
                     vibrateMs(VIBE_MS[vibeLevel]);
                     hub.sendSpecialKey("VOICE_F6_START");
-                    if (!hub.isMicStreaming()) hub.sendMicStreamReq(true);
+                    hub.ensureMicStreamForF6();
                     controlPad.showActionPopup("已按 F6 · 开始说话");
                     invalidate();
                 } else {
@@ -2279,7 +2302,8 @@ public final class RemoteControlView extends LinearLayout {
                     startedOnThisDown = false;
                     vibrateMs(VIBE_MS[vibeLevel]);
                     hub.sendSpecialKey("VOICE_F6_STOP");
-                    controlPad.showActionPopup("已按 F6 · 停止说话");
+                    hub.onF6Stopped();
+                    controlPad.showActionPopup("已按 F6 · 暂停说话");
                     invalidate();
                 }
                 return true;
@@ -2302,6 +2326,18 @@ public final class RemoteControlView extends LinearLayout {
                     if (act == MotionEvent.ACTION_UP) {
                         vibrateAction(false);
                         showMicGainPicker(false);
+                    }
+                    return true;
+                }
+                if (hitAlwaysListen) {
+                    hitAlwaysListen = false;
+                    if (act == MotionEvent.ACTION_UP) {
+                        alwaysListenOn = !alwaysListenOn;
+                        prefs.edit().putBoolean("always_listen_enabled", alwaysListenOn).commit();
+                        hub.setAlwaysListenEnabled(alwaysListenOn);
+                        vibrateAction(false);
+                        controlPad.showActionPopup(alwaysListenOn ? "常驻接听已开（提前预录2.5秒）" : "常驻接听已暂停");
+                        invalidate();
                     }
                     return true;
                 }

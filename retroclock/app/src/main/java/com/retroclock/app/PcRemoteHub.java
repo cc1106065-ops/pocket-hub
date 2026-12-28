@@ -179,11 +179,241 @@ public final class PcRemoteHub {
     public void setMicStreamListener(MicStreamListener listener) { this.micStreamListener = listener; }
     private volatile boolean micStreamActive = false;
     private volatile boolean micAllowed = true;
+    private volatile boolean alwaysListenEnabled = false;
+    private volatile boolean preRollRunning = false;
     private volatile AudioRecord activeMicAr = null;
+    private volatile AudioRecord preRollAr = null;
+    private final Object preRollLock = new Object();
+    // 2.5 秒本地环形预录缓冲（16kHz 16-bit mono = 80,000 bytes，纯整数低内存，Android 2.3.5 零压力）
+    private static final int PRE_ROLL_MS = 2500;
+    private byte[] preRollBuf = null;
+    private int preRollRate = 16000;
+    private int preRollWritePos = 0;
+    private int preRollFilled = 0;
+    private volatile long lastF6WarmupMs = 0L;
+
+    public boolean isAlwaysListenEnabled() {
+        return alwaysListenEnabled;
+    }
+
+    public void setAlwaysListenEnabled(boolean enabled) {
+        this.alwaysListenEnabled = enabled;
+        if (enabled && micAllowed) {
+            startPreRollLoopIfNeeded();
+            if (!clients.isEmpty() && activeMicClient == null) {
+                triggerReverseMicNow();
+            }
+        } else {
+            stopPreRollCapture();
+            if (!clients.isEmpty()) {
+                stopMicStreamQuietly();
+            }
+        }
+    }
+
+    private void appendPreRollPcm(int rate, byte[] data, int len) {
+        if (data == null || len <= 0) return;
+        int cap = (rate * 2 * PRE_ROLL_MS) / 1000;
+        if (cap < 16000) cap = 16000;
+        synchronized (preRollLock) {
+            if (preRollBuf == null || preRollBuf.length != cap || preRollRate != rate) {
+                preRollBuf = new byte[cap];
+                preRollRate = rate;
+                preRollWritePos = 0;
+                preRollFilled = 0;
+            }
+            int offset = 0;
+            int rem = len;
+            if (rem >= cap) {
+                offset = len - cap;
+                System.arraycopy(data, offset, preRollBuf, 0, cap);
+                preRollWritePos = 0;
+                preRollFilled = cap;
+                return;
+            }
+            int first = cap - preRollWritePos;
+            if (first > rem) first = rem;
+            System.arraycopy(data, offset, preRollBuf, preRollWritePos, first);
+            preRollWritePos = (preRollWritePos + first) % cap;
+            int second = rem - first;
+            if (second > 0) {
+                System.arraycopy(data, offset + first, preRollBuf, 0, second);
+                preRollWritePos = second % cap;
+            }
+            preRollFilled += rem;
+            if (preRollFilled > cap) preRollFilled = cap;
+        }
+    }
+
+    private byte[] drainPreRollPcm(int expectedRate) {
+        synchronized (preRollLock) {
+            if (preRollBuf == null || preRollFilled <= 0 || preRollRate != expectedRate) {
+                return null;
+            }
+            int cap = preRollBuf.length;
+            int n = preRollFilled;
+            byte[] out = new byte[n];
+            int start = (preRollWritePos - n + cap) % cap;
+            int first = cap - start;
+            if (first > n) first = n;
+            System.arraycopy(preRollBuf, start, out, 0, first);
+            if (n > first) {
+                System.arraycopy(preRollBuf, 0, out, first, n - first);
+            }
+            preRollFilled = 0;
+            preRollWritePos = 0;
+            return out;
+        }
+    }
+
+    private void stopPreRollCapture() {
+        preRollRunning = false;
+        AudioRecord pr = preRollAr;
+        preRollAr = null;
+        if (pr != null) {
+            try { pr.stop(); } catch (Throwable ignored) {}
+            try { pr.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void startPreRollLoopIfNeeded() {
+        if (!alwaysListenEnabled || !micAllowed || !running.get()) return;
+        if (activeMicClient != null || preRollRunning) return;
+        preRollRunning = true;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                AudioRecord ar = null;
+                try {
+                    int sampleRate = 16000;
+                    int minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                    if (minBuf <= 0) {
+                        sampleRate = 8000;
+                        minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                    }
+                    if (minBuf <= 0) minBuf = 2048;
+                    ar = new AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate,
+                            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(minBuf * 2, 4096));
+                    if (ar.getState() != AudioRecord.STATE_INITIALIZED) {
+                        try { ar.release(); } catch (Throwable ignored) {}
+                        ar = new AudioRecord(MediaRecorder.AudioSource.DEFAULT, sampleRate,
+                                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(minBuf * 2, 4096));
+                    }
+                    if (ar.getState() != AudioRecord.STATE_INITIALIZED) return;
+                    preRollAr = ar;
+                    ar.startRecording();
+                    int chunkSamples = (sampleRate == 16000) ? 320 : 160;
+                    short[] sBuf = new short[chunkSamples];
+                    byte[] bBuf = new byte[chunkSamples * 2];
+                    while (running.get() && micAllowed && alwaysListenEnabled && preRollRunning && activeMicClient == null) {
+                        int read = ar.read(sBuf, 0, sBuf.length);
+                        if (read <= 0) continue;
+                        int gainQ8 = Math.round(micGain * 256f);
+                        if (gainQ8 < 64) gainQ8 = 64;
+                        for (int i = 0; i < read; i++) {
+                            int v = (sBuf[i] * gainQ8) >> 8;
+                            if (v > 26000) v = 26000 + ((v - 26000) >> 2);
+                            else if (v < -26000) v = -26000 + ((v + 26000) >> 2);
+                            if (v > 32767) v = 32767;
+                            else if (v < -32768) v = -32768;
+                            bBuf[i * 2] = (byte) (v & 0xFF);
+                            bBuf[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
+                        }
+                        appendPreRollPcm(sampleRate, bBuf, read * 2);
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    preRollRunning = false;
+                    if (preRollAr == ar) preRollAr = null;
+                    if (ar != null) {
+                        try { ar.stop(); } catch (Throwable ignored) {}
+                        try { ar.release(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        }, "RetroRemote-PreRoll");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // 仅在点击 F6 开始说话时直连电脑 8102 推流（绝不发 mic_stream_req，彻底杜绝电脑二次按 F6 抵消！）
+    public void ensureMicStreamForF6() {
+        if (!micAllowed || clients.isEmpty()) return;
+        if (activeMicClient == null || !micStreamActive) {
+            triggerReverseMicNow();
+        }
+    }
+
+    public void stopMicStreamQuietly() {
+        micStreamActive = false;
+        AudioRecord ar = activeMicAr;
+        activeMicAr = null;
+        if (ar != null) {
+            try { ar.stop(); } catch (Throwable ignored) {}
+            try { ar.release(); } catch (Throwable ignored) {}
+        }
+        Socket ms = activeMicClient;
+        activeMicClient = null;
+        if (ms != null) {
+            try { ms.close(); } catch (Throwable ignored) {}
+        }
+        final MicStreamListener ml = micStreamListener;
+        if (ml != null) {
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    ml.onMicStreamState(false, "", "");
+                    ml.onMicLevel(0);
+                }
+            });
+        }
+    }
+
+    public void onF6Stopped() {
+        if (!alwaysListenEnabled) {
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try { Thread.sleep(220L); } catch (Throwable ignored) {}
+                    if (!alwaysListenEnabled) {
+                        stopMicStreamQuietly();
+                    }
+                }
+            }, "Retro-F6StopMic");
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+
+    // 在线自动预热一次 F6（按一次 F6 -> 550ms -> 再按一次 F6 关闭），唤醒电脑输入法语音模块进入快速就绪模式！
+    private void scheduleAutoF6Warmup() {
+        long now = System.currentTimeMillis();
+        if (now - lastF6WarmupMs < 8000L) return;
+        lastF6WarmupMs = now;
+        Thread wt = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Thread.sleep(900L);
+                    if (!running.get() || clients.isEmpty()) return;
+                    sendSpecialKey("VOICE_F6_START");
+                    Thread.sleep(550L);
+                    if (!running.get() || clients.isEmpty()) return;
+                    sendSpecialKey("VOICE_F6_STOP");
+                    if (alwaysListenEnabled && micAllowed && activeMicClient == null) {
+                        triggerReverseMicNow();
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }, "Retro-F6Warmup");
+        wt.setDaemon(true);
+        wt.start();
+    }
 
     public void setForegroundMicAllowed(boolean allowed) {
         micAllowed = allowed;
         if (!allowed) {
+            stopPreRollCapture();
             micStreamActive = false;
             AudioRecord ar = activeMicAr;
             activeMicAr = null;
@@ -206,6 +436,11 @@ public final class PcRemoteHub {
                         ml.onMicLevel(0);
                     }
                 });
+            }
+        } else if (alwaysListenEnabled) {
+            startPreRollLoopIfNeeded();
+            if (!clients.isEmpty() && activeMicClient == null) {
+                triggerReverseMicNow();
             }
         }
     }
@@ -477,6 +712,8 @@ public final class PcRemoteHub {
 
             // Auto-pull latest synced layout/config from PC (synced from main phone!)
             sendLineToSession(session, "{\"type\":\"profile_pull\",\"since\":0}");
+            // 检测到在线后自动预热一次 F6（按一次再关闭），确保电脑端语音输入法立刻进入快速模式
+            scheduleAutoF6Warmup();
 
             if (streamActive) {
                 sendStreamCmd(true, streamMode);
@@ -1017,11 +1254,21 @@ public final class PcRemoteHub {
         }
     }
 
+    private void triggerReverseMicNow() {
+        triggerReverseMicWithDelay(0L);
+    }
+
     private void triggerReverseMicIfNeeded() {
+        triggerReverseMicWithDelay(350L);
+    }
+
+    private void triggerReverseMicWithDelay(final long delayMs) {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                try { Thread.sleep(350L); } catch (Throwable ignored) {}
+                if (delayMs > 0L) {
+                    try { Thread.sleep(delayMs); } catch (Throwable ignored) {}
+                }
                 if (!micAllowed || activeMicClient != null || !running.get() || appContext == null) return;
                 String pcHost = "";
                 try {
@@ -1092,6 +1339,8 @@ public final class PcRemoteHub {
             return;
         }
         try { Thread.currentThread().setPriority(Thread.NORM_PRIORITY - 1); } catch (Throwable ignored) {}
+        // 先暂停本地预录占用，避免旧机双 AudioRecord 硬件冲突，再把已预录的 2.5 秒音频冲刷进实时流
+        stopPreRollCapture();
         micStreamActive = true;
         AudioRecord ar = null;
         try {
@@ -1126,6 +1375,10 @@ public final class PcRemoteHub {
             rateHdr[2] = (byte) ((sampleRate >> 16) & 0xFF);
             rateHdr[3] = (byte) ((sampleRate >> 24) & 0xFF);
             out.write(rateHdr);
+            byte[] preRollData = drainPreRollPcm(sampleRate);
+            if (preRollData != null && preRollData.length > 0) {
+                out.write(preRollData, 0, preRollData.length);
+            }
             out.flush();
 
             if (!micAllowed) return;
@@ -1193,6 +1446,9 @@ public final class PcRemoteHub {
                     @Override
                     public void run() { ml.onMicLevel(0); }
                 });
+            }
+            if (alwaysListenEnabled && micAllowed && running.get()) {
+                startPreRollLoopIfNeeded();
             }
         }
     }

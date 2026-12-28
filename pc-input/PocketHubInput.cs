@@ -2028,8 +2028,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 106;
-        private const string CURRENT_VERSION_NAME = "4.0.6";
+        private const int CURRENT_VERSION_CODE = 107;
+        private const string CURRENT_VERSION_NAME = "4.0.7";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -2058,7 +2058,7 @@ namespace PocketHubInput
         private ComboBox cmbPreRoll;
         private volatile int preRollSeconds = 1;
         private CheckBox chkBgNoSteal;
-        private volatile bool bgInputNoSteal = false;
+        private volatile bool bgInputNoSteal = true;
         private Button btnAdminElevate;
         private IntPtr pinnedViewHwnd = IntPtr.Zero;
         private static readonly string[] PREROLL_LABELS = new string[]
@@ -2266,6 +2266,8 @@ namespace PocketHubInput
         private volatile bool lockInputEnabled = true;
         private volatile bool autoFocusUnderCursor = true;
         private int lastHoverActivateTick = 0;
+        private int lastSilentLockGuardTick = 0;
+        private volatile int lastTypingTick = 0;
         private volatile int lastTouchMoveTick = 0;
         private IntPtr selfHwnd = IntPtr.Zero;
         private IntPtr lockedHwnd = IntPtr.Zero;
@@ -3169,13 +3171,13 @@ namespace PocketHubInput
                 {
                     if (key != null)
                     {
-                        object v = key.GetValue("BgInputNoStealV2");
+                        object v = key.GetValue("BgInputNoStealV3");
                         if (v != null) return Convert.ToInt32(v) != 0;
                     }
                 }
             }
             catch { }
-            return false;
+            return true;
         }
 
         private void SaveBgNoSteal(bool enabled)
@@ -3184,7 +3186,7 @@ namespace PocketHubInput
             {
                 using (RegistryKey key = Registry.CurrentUser.CreateSubKey(APP_REG_PATH))
                 {
-                    if (key != null) key.SetValue("BgInputNoStealV2", enabled ? 1 : 0, RegistryValueKind.DWord);
+                    if (key != null) key.SetValue("BgInputNoStealV3", enabled ? 1 : 0, RegistryValueKind.DWord);
                 }
             }
             catch { }
@@ -3639,12 +3641,46 @@ namespace PocketHubInput
                             }
                             else
                             {
-                                // Non-editable click (e.g. tab bar / blank area): keep voiceSessionWanted INTACT!
-                                UnpinViewWindow();
+                                // 点击非编辑区（例如浏览别的网页/看文档）：保留已锁定窗口不跑偏，并把当前正在看的窗口稳在最前不被遮挡！
+                                IntPtr curLocked;
+                                lock (lockTargetSync) { curLocked = lockedHwnd; }
+                                if (lockInputEnabled && bgInputNoSteal && curLocked != IntPtr.Zero && Win32Input.IsWindow(curLocked) && fg != curLocked)
+                                {
+                                    PinViewWindowAboveLocked(fg);
+                                }
+                                else
+                                {
+                                    UnpinViewWindow();
+                                }
                             }
                         }
                     }
                     wasDown = down;
+
+                    // 3. 极速静默后台快锁守护（每 0.35 秒校验一次）：录音/输入期间始终把光标与焦点牢牢锁回目标窗，
+                    // 同时先 PinViewWindowAboveLocked 把你正在看的窗口稳在最前，绝不让锁定窗跳到前面挡视线！
+                    bool recentTyping = (lastTypingTick != 0 && unchecked(nowTick32 - lastTypingTick) < 12000);
+                    if (lockInputEnabled && (rctrlHeldByPhone || voiceSessionWanted || recentTyping) && unchecked(nowTick32 - lastSilentLockGuardTick) >= 350)
+                    {
+                        lastSilentLockGuardTick = nowTick32;
+                        IntPtr targetLock;
+                        lock (lockTargetSync) { targetLock = lockedHwnd; }
+                        if (targetLock != IntPtr.Zero && Win32Input.IsWindow(targetLock))
+                        {
+                            IntPtr fgNow = Win32Input.GetForegroundWindow();
+                            if (fgNow != IntPtr.Zero && fgNow != selfHwnd && fgNow != targetLock && !Win32Input.IsIgnoredLockWindow(fgNow))
+                            {
+                                lock (win32InputLock)
+                                {
+                                    if (bgInputNoSteal)
+                                    {
+                                        PinViewWindowAboveLocked(fgNow);
+                                    }
+                                    Win32Input.FocusWindow(targetLock);
+                                }
+                            }
+                        }
+                    }
                 }
                 catch { }
                 Thread.Sleep(12);
@@ -4828,6 +4864,7 @@ namespace PocketHubInput
                         if (syncPaused) continue;
                         int del = obj.ContainsKey("del") ? Convert.ToInt32(obj["del"]) : 0;
                         string ins = obj.ContainsKey("ins") ? Convert.ToString(obj["ins"]) : "";
+                        lastTypingTick = Environment.TickCount;
                         lock (win32InputLock)
                         {
                             EnsureLockedFocusBeforeTyping();
@@ -4862,11 +4899,16 @@ namespace PocketHubInput
                                     {
                                         lock (win32InputLock)
                                         {
-                                            IntPtr fgCheck = Win32Input.GetForegroundWindow();
-                                            if (lockInputEnabled && fgCheck != IntPtr.Zero && fgCheck != selfHwnd && (Win32Input.WindowHasCaret(fgCheck) || Win32Input.IsFocusedEditableControl()))
+                                            IntPtr curLocked;
+                                            lock (lockTargetSync) { curLocked = lockedHwnd; }
+                                            if (lockInputEnabled && (curLocked == IntPtr.Zero || !Win32Input.IsWindow(curLocked)))
                                             {
-                                                UnpinViewWindow();
-                                                SetLockTarget(fgCheck);
+                                                IntPtr fgCheck = Win32Input.GetForegroundWindow();
+                                                if (fgCheck != IntPtr.Zero && fgCheck != selfHwnd && (Win32Input.WindowHasCaret(fgCheck) || Win32Input.IsFocusedEditableControl()))
+                                                {
+                                                    UnpinViewWindow();
+                                                    SetLockTarget(fgCheck);
+                                                }
                                             }
                                             EnsureLockedFocusBeforeTyping();
                                             Win32Input.TriggerVoiceImeHotkey("iflytek_f6", true);
@@ -4946,11 +4988,16 @@ namespace PocketHubInput
                                         int secSnap = preRollSeconds;
                                         lock (win32InputLock)
                                         {
-                                            IntPtr fgCheck = Win32Input.GetForegroundWindow();
-                                            if (lockInputEnabled && fgCheck != IntPtr.Zero && fgCheck != selfHwnd && (Win32Input.WindowHasCaret(fgCheck) || Win32Input.IsFocusedEditableControl()))
+                                            IntPtr curLocked;
+                                            lock (lockTargetSync) { curLocked = lockedHwnd; }
+                                            if (lockInputEnabled && (curLocked == IntPtr.Zero || !Win32Input.IsWindow(curLocked)))
                                             {
-                                                UnpinViewWindow();
-                                                SetLockTarget(fgCheck);
+                                                IntPtr fgCheck = Win32Input.GetForegroundWindow();
+                                                if (fgCheck != IntPtr.Zero && fgCheck != selfHwnd && (Win32Input.WindowHasCaret(fgCheck) || Win32Input.IsFocusedEditableControl()))
+                                                {
+                                                    UnpinViewWindow();
+                                                    SetLockTarget(fgCheck);
+                                                }
                                             }
                                             EnsureLockedFocusBeforeTyping();
                                             Thread.Sleep(25);
