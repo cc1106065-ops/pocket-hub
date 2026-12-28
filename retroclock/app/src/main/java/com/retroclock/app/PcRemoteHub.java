@@ -54,6 +54,52 @@ public final class PcRemoteHub {
         void onProfileSynced(String decodedJson);
     }
 
+    public interface WinListListener {
+        void onWinList(String activeHwnd, java.util.List<String> hwnds, java.util.List<String> titles);
+    }
+
+    private volatile WinListListener winListListener;
+    private volatile int streamFpsReq = 15;
+    private volatile int streamJpegQReq = 32;
+    private volatile int streamKbps = 0;
+    private volatile long lastStreamFrameAtMs = 0L;
+    private volatile Socket activeStreamSocket = null;
+    private volatile String activeRouteMode = "LAN"; // "LAN" or "WAN"
+    private volatile String wanPcAddr = "";
+
+    public void setWinListListener(WinListListener l) { this.winListListener = l; }
+    public int getStreamKbps() { return streamKbps; }
+    public long getLastStreamFrameAtMs() { return lastStreamFrameAtMs; }
+    public String getActiveRouteMode() { return activeRouteMode; }
+    public String getWanPcAddr() { return wanPcAddr; }
+    public void setWanPcAddr(String addr) {
+        String clean = addr == null ? "" : addr.trim();
+        this.wanPcAddr = clean;
+        try {
+            if (appContext != null) {
+                appContext.getSharedPreferences("retro_sunflower_prefs", android.content.Context.MODE_PRIVATE)
+                        .edit().putString("wan_pc_addr", clean).commit();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    public void kickStreamReconnect() {
+        Socket s = activeStreamSocket;
+        activeStreamSocket = null;
+        if (s != null) {
+            try { s.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    public void sendWinListRequest() {
+        broadcastLine("{\"type\":\"win_list\"}");
+    }
+
+    public void sendStreamWin(String hwnd) {
+        String h = (hwnd == null || hwnd.length() == 0) ? "0" : hwnd;
+        broadcastLine("{\"type\":\"stream_win\",\"hwnd\":\"" + h + "\"}");
+    }
+
     public interface FrameListener {
         void onNewFrame(Bitmap bmp, int curX, int curY, int curShape, int fps);
     }
@@ -560,6 +606,20 @@ public final class PcRemoteHub {
         beaconThread.setDaemon(true);
         beaconThread.start();
 
+        try {
+            if (appContext != null) {
+                wanPcAddr = appContext.getSharedPreferences("retro_sunflower_prefs", android.content.Context.MODE_PRIVATE)
+                        .getString("wan_pc_addr", "");
+            }
+        } catch (Throwable ignored) {}
+
+        Thread netWatchThread = new Thread(new Runnable() {
+            @Override
+            public void run() { runNetAndWanWatchdog(); }
+        }, "RetroRemote-NetWan");
+        netWatchThread.setDaemon(true);
+        netWatchThread.start();
+
         Thread revThread = new Thread(new Runnable() {
             @Override
             public void run() { runReverseConnectLoop(); }
@@ -771,6 +831,30 @@ public final class PcRemoteHub {
                                         mainHandler.post(new Runnable() {
                                             @Override
                                             public void run() { tl.onPcStats(cpu, ram); }
+                                        });
+                                    }
+                                } catch (Throwable ignored) {}
+                            } else if (line.indexOf("\"win_list_resp\"") >= 0) {
+                                try {
+                                    JSONObject obj = new JSONObject(line);
+                                    final String actHwnd = obj.optString("active_hwnd", "0");
+                                    final java.util.ArrayList<String> hwnds = new java.util.ArrayList<String>();
+                                    final java.util.ArrayList<String> titles = new java.util.ArrayList<String>();
+                                    org.json.JSONArray arr = obj.optJSONArray("windows");
+                                    if (arr != null) {
+                                        for (int wi = 0; wi < arr.length(); wi++) {
+                                            JSONObject item = arr.optJSONObject(wi);
+                                            if (item != null) {
+                                                hwnds.add(item.optString("hwnd", "0"));
+                                                titles.add(item.optString("title", "窗口"));
+                                            }
+                                        }
+                                    }
+                                    final WinListListener wl = winListListener;
+                                    if (wl != null) {
+                                        mainHandler.post(new Runnable() {
+                                            @Override
+                                            public void run() { wl.onWinList(actHwnd, hwnds, titles); }
                                         });
                                     }
                                 } catch (Throwable ignored) {}
@@ -1481,11 +1565,96 @@ public final class PcRemoteHub {
     }
 
     public void sendStreamCmd(boolean active, String mode) {
+        sendStreamCmd(active, mode, this.streamFpsReq, this.streamJpegQReq);
+    }
+
+    public void sendStreamCmd(boolean active, String mode, int fps, int jpegQ) {
         this.streamActive = active;
         if (mode != null && mode.length() > 0) {
             this.streamMode = mode;
         }
-        broadcastLine("{\"type\":\"stream_cmd\",\"active\":" + active + ",\"mode\":\"" + this.streamMode + "\"}");
+        int f = fps < 10 ? 10 : (fps > 60 ? 60 : fps);
+        this.streamFpsReq = f;
+        this.streamJpegQReq = jpegQ;
+        String qPart = (jpegQ >= 18 && jpegQ <= 85) ? (",\"jpeg_q\":" + jpegQ) : "";
+        broadcastLine("{\"type\":\"stream_cmd\",\"active\":" + active + ",\"mode\":\"" + this.streamMode + "\",\"fps\":" + f + qPart + "}");
+    }
+
+    private String getCurrentLocalIpv4() {
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> nics = java.net.NetworkInterface.getNetworkInterfaces();
+            while (nics != null && nics.hasMoreElements()) {
+                java.net.NetworkInterface nic = nics.nextElement();
+                if (!nic.isUp() || nic.isLoopback()) continue;
+                java.util.Enumeration<java.net.InetAddress> addrs = nic.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    java.net.InetAddress a = addrs.nextElement();
+                    if (a instanceof java.net.Inet4Address && !a.isLoopbackAddress()) {
+                        return a.getHostAddress();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    // 实时监控 Wi-Fi / 热点切换：离家连上手机热点或网络变化时立即踢掉旧半开连接、自动切跨网线路并刷新向日葵画面！
+    private void runNetAndWanWatchdog() {
+        String lastIp = getCurrentLocalIpv4();
+        long disconnectedSinceMs = 0L;
+        while (running.get()) {
+            try {
+                Thread.sleep(2000L);
+                if (!running.get()) break;
+                String curIp = getCurrentLocalIpv4();
+                if (curIp.length() > 0 && lastIp.length() > 0 && !curIp.equals(lastIp)) {
+                    lastIp = curIp;
+                    kickStreamReconnect();
+                    if (streamActive && isConnected()) {
+                        sendStreamCmd(true, streamMode, streamFpsReq, streamJpegQReq);
+                    }
+                } else if (curIp.length() > 0) {
+                    lastIp = curIp;
+                }
+
+                if (isConnected()) {
+                    disconnectedSinceMs = 0L;
+                    String rIp = null;
+                    for (ClientSession cs : clients) {
+                        if (cs != null && cs.remoteIp != null) { rIp = cs.remoteIp; break; }
+                    }
+                    boolean samePrefix = false;
+                    if (rIp != null && curIp.length() > 0) {
+                        int d1 = rIp.lastIndexOf('.');
+                        int d2 = curIp.lastIndexOf('.');
+                        if (d1 > 0 && d2 > 0) {
+                            samePrefix = rIp.substring(0, d1).equals(curIp.substring(0, d2));
+                        }
+                    }
+                    activeRouteMode = samePrefix ? "LAN" : "WAN";
+                } else {
+                    if (disconnectedSinceMs == 0L) disconnectedSinceMs = System.currentTimeMillis();
+                    String wan = wanPcAddr;
+                    if (wan != null && wan.length() > 3 && (System.currentTimeMillis() - disconnectedSinceMs) >= 2500L) {
+                        String host = wan;
+                        int port = 8099;
+                        int colon = wan.lastIndexOf(':');
+                        if (colon > 0 && colon < wan.length() - 1) {
+                            host = wan.substring(0, colon).trim();
+                            try { port = Integer.parseInt(wan.substring(colon + 1).trim()); } catch (Throwable ignored) {}
+                        }
+                        if (host.length() > 0) {
+                            try {
+                                Socket s = new Socket();
+                                s.connect(new InetSocketAddress(host, port), 2500);
+                                activeRouteMode = "WAN";
+                                handleNewControlClient(s);
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
     }
 
     private void runStreamServer() {
@@ -1526,8 +1695,10 @@ public final class PcRemoteHub {
                     opts.inPurgeable = true;
                     opts.inInputShareable = true;
 
+                    activeStreamSocket = sock;
                     byte[] payload = new byte[65536];
                     int frameCount = 0;
+                    long bytesAccum = 0L;
                     long fpsWindowStart = System.currentTimeMillis();
 
                     while (running.get() && !sock.isClosed()) {
@@ -1543,6 +1714,8 @@ public final class PcRemoteHub {
                             payload = new byte[jpegLen + 8192];
                         }
                         dis.readFully(payload, 0, jpegLen);
+                        bytesAccum += (jpegLen + 12);
+                        lastStreamFrameAtMs = System.currentTimeMillis();
                         os.write(1);
                         os.flush();
 
@@ -1565,8 +1738,11 @@ public final class PcRemoteHub {
                             frameCount++;
                             long now = System.currentTimeMillis();
                             if (now - fpsWindowStart >= 1000L) {
-                                streamFps = (int) (frameCount * 1000L / Math.max(1L, now - fpsWindowStart));
+                                long dt = Math.max(1L, now - fpsWindowStart);
+                                streamFps = (int) (frameCount * 1000L / dt);
+                                streamKbps = (int) ((bytesAccum * 1000L / dt) / 1024L);
                                 frameCount = 0;
+                                bytesAccum = 0L;
                                 fpsWindowStart = now;
                             }
                             FrameListener fl = frameListener;
@@ -1580,6 +1756,8 @@ public final class PcRemoteHub {
                 } catch (Throwable ignored) {
                 } finally {
                     streamFps = 0;
+                    streamKbps = 0;
+                    if (activeStreamSocket == sock) activeStreamSocket = null;
                     try { sock.close(); } catch (Throwable ignored) {}
                 }
             }

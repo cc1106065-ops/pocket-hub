@@ -43,6 +43,7 @@ import java.io.File;
  */
 public final class MainActivity extends Activity implements PcRemoteHub.StatusListener {
     private static final int TAB_TOUCHPAD = 1;
+    private static final int TAB_SUNFLOWER = 2;
     private static final int TAB_MEDIA = 4;
 
     private static final long MENU_AUTO_HIDE_MS = 10000L;
@@ -56,6 +57,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
     private PowerManager.WakeLock screenWakeLock;
 
     private RemoteControlView remoteView;
+    private SunflowerCanvasView sunflowerView;
     private MediaRemoteView mediaView;
     private FrameLayout contentFrame;
     private RotatableRootFrameLayout rootContainer;
@@ -74,6 +76,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
     private boolean menuExpanded = false;
 
     private Button btnTabTouchpad;
+    private Button btnTabSunflower;
     private Button btnTabMedia;
     private Button btnMenuPadMode;
     private Button btnMenuSettings;
@@ -345,6 +348,21 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
 
         contentFrame.addView(remoteView);
 
+        // 4.5 Sunflower Remote Screen & Window Monitor view
+        sunflowerView = new SunflowerCanvasView(this, remoteHub, new SunflowerCanvasView.OrientationCallback() {
+            @Override
+            public void onToggleOrientation() {
+                int cur = getRequestedOrientation();
+                if (cur == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) {
+                    setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+                } else {
+                    setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+                }
+            }
+        });
+        sunflowerView.setVisibility(View.GONE);
+        contentFrame.addView(sunflowerView);
+
         // 5. Media Remote Control view
         mediaView = new MediaRemoteView(this, remoteHub);
         contentFrame.addView(mediaView);
@@ -365,6 +383,13 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
             public void onClick(View v) { switchTab(TAB_TOUCHPAD); setMenuExpanded(false); }
         });
         row1.addView(btnTabTouchpad, tabLp());
+
+        btnTabSunflower = makeTabBtn("向日葵");
+        btnTabSunflower.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { switchTab(TAB_SUNFLOWER); setMenuExpanded(false); }
+        });
+        row1.addView(btnTabSunflower, tabLp());
 
         btnTabMedia = makeTabBtn("影音");
         btnTabMedia.setOnClickListener(new View.OnClickListener() {
@@ -585,6 +610,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
         applyWindowBrightness(currentBrightness);
         pokeActiveBrightness();
         if (remoteView != null) remoteView.startSensors();
+        if (activeTab == TAB_SUNFLOWER && sunflowerView != null) sunflowerView.resumeFromBackground();
         if (micStatusDot != null) micStatusDot.setMicActive(remoteHub != null && remoteHub.isMicStreaming());
         uiHandler.removeCallbacks(livePowerTickRunnable);
         uiHandler.post(livePowerTickRunnable);
@@ -596,6 +622,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
         uiHandler.removeCallbacks(idleDimRunnable);
         uiHandler.removeCallbacks(livePowerTickRunnable);
         if (remoteView != null) remoteView.stopSensors();
+        if (sunflowerView != null) sunflowerView.pauseForBackground();
         if (micStatusDot != null) micStatusDot.setMicActive(false);
         releaseKeepAwakeLock();
         super.onPause();
@@ -692,6 +719,10 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
             setFullTouchpadActive(false);
             return;
         }
+        if (activeTab == TAB_SUNFLOWER) {
+            switchTab(TAB_TOUCHPAD);
+            return;
+        }
         if (activeTab == TAB_MEDIA) {
             if (mediaView != null) mediaView.stopAllRepeats();
             switchTab(TAB_TOUCHPAD);
@@ -703,17 +734,30 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
     }
 
     private void switchTab(int tab) {
-        activeTab = (tab == TAB_MEDIA) ? TAB_MEDIA : TAB_TOUCHPAD;
+        int prevTab = activeTab;
+        if (tab == TAB_MEDIA) activeTab = TAB_MEDIA;
+        else if (tab == TAB_SUNFLOWER) activeTab = TAB_SUNFLOWER;
+        else activeTab = TAB_TOUCHPAD;
+
+        if (prevTab == TAB_SUNFLOWER && activeTab != TAB_SUNFLOWER && sunflowerView != null) {
+            sunflowerView.stopStreaming();
+        }
         if (activeTab == TAB_MEDIA) {
             mediaEnteredAtMs = SystemClock.uptimeMillis();
         } else if (mediaView != null) {
             mediaView.stopAllRepeats();
         }
         if (remoteView != null) remoteView.setVisibility(activeTab == TAB_TOUCHPAD ? View.VISIBLE : View.GONE);
+        if (sunflowerView != null) sunflowerView.setVisibility(activeTab == TAB_SUNFLOWER ? View.VISIBLE : View.GONE);
         if (mediaView != null) mediaView.setVisibility(activeTab == TAB_MEDIA ? View.VISIBLE : View.GONE);
         if (voiceMicDot != null) voiceMicDot.setVisibility(View.GONE);
 
+        if (activeTab == TAB_SUNFLOWER && sunflowerView != null) {
+            sunflowerView.startStreaming();
+        }
+
         if (btnTabTouchpad != null) btnTabTouchpad.setBackgroundColor(activeTab == TAB_TOUCHPAD ? 0xFF0284C7 : 0xFF1E293B);
+        if (btnTabSunflower != null) btnTabSunflower.setBackgroundColor(activeTab == TAB_SUNFLOWER ? 0xFFD97706 : 0xFF1E293B);
         if (btnTabMedia != null) btnTabMedia.setBackgroundColor(activeTab == TAB_MEDIA ? 0xFF0284C7 : 0xFF1E293B);
 
         pokeActiveBrightness();

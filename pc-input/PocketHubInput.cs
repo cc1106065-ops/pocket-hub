@@ -1137,6 +1137,55 @@ namespace PocketHubInput
             }
         }
 
+        public static List<KeyValuePair<long, string>> GetVisibleWindowList(IntPtr selfHwnd)
+        {
+            List<KeyValuePair<long, string>> list = new List<KeyValuePair<long, string>>();
+            try
+            {
+                EnumWindows(delegate(IntPtr h, IntPtr l)
+                {
+                    try
+                    {
+                        if (h == IntPtr.Zero || h == selfHwnd) return true;
+                        if (!IsWindowVisible(h)) return true;
+                        StringBuilder sb = new StringBuilder(256);
+                        GetWindowText(h, sb, sb.Capacity);
+                        string title = sb.ToString().Trim();
+                        if (string.IsNullOrEmpty(title)) return true;
+                        if (title == "Program Manager" || title == "Default IME" || title == "MSCTFIME UI") return true;
+                        RECT r;
+                        if (!GetWindowRect(h, out r)) return true;
+                        int w = r.right - r.left;
+                        int hgt = r.bottom - r.top;
+                        if (w < 120 || hgt < 80) return true;
+                        if (r.right <= 0 || r.bottom <= 0) return true;
+                        list.Add(new KeyValuePair<long, string>(h.ToInt64(), title));
+                    }
+                    catch { }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return list;
+        }
+
+        public static bool TryGetWindowRectClamped(IntPtr hWnd, Rectangle screenBounds, out Rectangle winRect)
+        {
+            winRect = Rectangle.Empty;
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd) || !IsWindowVisible(hWnd)) return false;
+            RECT r;
+            if (!GetWindowRect(hWnd, out r)) return false;
+            int left = Math.Max(screenBounds.Left, r.left);
+            int top = Math.Max(screenBounds.Top, r.top);
+            int right = Math.Min(screenBounds.Right, r.right);
+            int bottom = Math.Min(screenBounds.Bottom, r.bottom);
+            int w = right - left;
+            int h = bottom - top;
+            if (w < 120 || h < 80) return false;
+            winRect = new Rectangle(left, top, w, h);
+            return true;
+        }
+
         public static void SendMouseMoveAbs(double nx, double ny)
         {
             if (nx < 0.0) nx = 0.0; if (nx > 1.0) nx = 1.0;
@@ -2028,8 +2077,8 @@ namespace PocketHubInput
 
     internal class MainForm : Form
     {
-        private const int CURRENT_VERSION_CODE = 109;
-        private const string CURRENT_VERSION_NAME = "4.0.9";
+        private const int CURRENT_VERSION_CODE = 110;
+        private const string CURRENT_VERSION_NAME = "4.0.10";
         private const int DEFAULT_TCP_PORT = 8099;
         private const int STREAM_TCP_PORT = 8100;
         private const int MIC_TCP_PORT = 8101;
@@ -3346,6 +3395,10 @@ namespace PocketHubInput
             if (workersStarted) return;
             workersStarted = true;
 
+            Thread vpnWatchThread = new Thread(VpnRouteWatchdogWorker);
+            vpnWatchThread.IsBackground = true;
+            vpnWatchThread.Start();
+
             Thread udpThread = new Thread(UdpDiscoveryWorker);
             udpThread.IsBackground = true;
             udpThread.Start();
@@ -3688,6 +3741,115 @@ namespace PocketHubInput
             }
         }
 
+        private static bool IsVpnOrVirtualAdapter(NetworkInterface nic)
+        {
+            if (nic == null) return true;
+            if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) return true;
+            string text = ((nic.Name ?? "") + " " + (nic.Description ?? "")).ToLowerInvariant();
+            string[] bad = new string[] {
+                "clash", "mihomo", "meta", "sing-box", "singbox", "wintun", "tun", "tap-", "tap ",
+                "openvpn", "wireguard", "v2ray", "nekoray", "flclash", "hiddify", "shadowsocks",
+                "surge", "letsvpn", "quickq", "astrill", "nord", "expressvpn", "proton", "mullvad",
+                "vpn", "vmware", "virtualbox", "hyper-v", "wsl", "tailscale", "zerotier", "radmin",
+                "hamachi", "loopback", "pseudo"
+            };
+            for (int i = 0; i < bad.Length; i++)
+            {
+                if (text.Contains(bad[i])) return true;
+            }
+            return false;
+        }
+
+        private static bool IsFakeIpRange(byte[] b)
+        {
+            return b != null && b.Length == 4 && b[0] == 198 && (b[1] == 18 || b[1] == 19);
+        }
+
+        private static bool IsSameSubnetV4(byte[] ipA, byte[] ipB, byte[] mask)
+        {
+            if (ipA == null || ipB == null || mask == null || ipA.Length != 4 || ipB.Length != 4 || mask.Length != 4) return false;
+            for (int i = 0; i < 4; i++)
+            {
+                if ((ipA[i] & mask[i]) != (ipB[i] & mask[i])) return false;
+            }
+            return true;
+        }
+
+        // 直连物理网卡绕过 VPN（优先同网段物理网卡直连 + DontRoute，外网直连绑定带物理网关的主网卡，绝不把投屏/控制流量打进 VPN）
+        private static TcpClient CreateDirectBypassVpnTcpClient(string targetIp)
+        {
+            try
+            {
+                IPAddress dstAddr;
+                if (IPAddress.TryParse(targetIp, out dstAddr) && dstAddr.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    byte[] dstBytes = dstAddr.GetAddressBytes();
+                    IPAddress sameLanPhyIp = null;
+                    IPAddress sameEasyTierIp = null;
+                    IPAddress primaryPhyWanIp = null;
+                    NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                    for (int i = 0; i < nics.Length; i++)
+                    {
+                        NetworkInterface nic = nics[i];
+                        if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                        string desc = ((nic.Name ?? "") + " " + (nic.Description ?? "")).ToLowerInvariant();
+                        bool isEasyTier = desc.Contains("easytier");
+                        bool isVpn = !isEasyTier && IsVpnOrVirtualAdapter(nic);
+                        if (isVpn) continue;
+                        IPInterfaceProperties props = nic.GetIPProperties();
+                        bool hasV4Gateway = false;
+                        try
+                        {
+                            for (int g = 0; g < props.GatewayAddresses.Count; g++)
+                            {
+                                IPAddress ga = props.GatewayAddresses[g].Address;
+                                if (ga != null && ga.AddressFamily == AddressFamily.InterNetwork && !ga.Equals(IPAddress.Any))
+                                {
+                                    hasV4Gateway = true;
+                                    break;
+                                }
+                            }
+                        }
+                        catch { }
+                        for (int j = 0; j < props.UnicastAddresses.Count; j++)
+                        {
+                            UnicastIPAddressInformation ua = props.UnicastAddresses[j];
+                            if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                            byte[] locBytes = ua.Address.GetAddressBytes();
+                            if (IsFakeIpRange(locBytes)) continue;
+                            byte[] maskBytes = ua.IPv4Mask != null ? ua.IPv4Mask.GetAddressBytes() : new byte[] { 255, 255, 255, 0 };
+                            if (IsSameSubnetV4(locBytes, dstBytes, maskBytes))
+                            {
+                                if (isEasyTier) sameEasyTierIp = ua.Address;
+                                else sameLanPhyIp = ua.Address;
+                            }
+                            else if (!isEasyTier && hasV4Gateway && primaryPhyWanIp == null)
+                            {
+                                primaryPhyWanIp = ua.Address;
+                            }
+                        }
+                    }
+                    if (sameLanPhyIp != null)
+                    {
+                        TcpClient c = new TcpClient(new IPEndPoint(sameLanPhyIp, 0));
+                        try { c.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.DontRoute, true); } catch { }
+                        return c;
+                    }
+                    if (sameEasyTierIp != null)
+                    {
+                        return new TcpClient(new IPEndPoint(sameEasyTierIp, 0));
+                    }
+                    if (primaryPhyWanIp != null)
+                    {
+                        return new TcpClient(new IPEndPoint(primaryPhyWanIp, 0));
+                    }
+                }
+            }
+            catch { }
+            return new TcpClient();
+        }
+
         private static HashSet<string> GetLocalLanIps()
         {
             HashSet<string> locals = new HashSet<string>();
@@ -3696,13 +3858,17 @@ namespace PocketHubInput
                 NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
                 for (int i = 0; i < nics.Length; i++)
                 {
-                    if (nics[i].OperationalStatus != OperationalStatus.Up) continue;
-                    IPInterfaceProperties props = nics[i].GetIPProperties();
+                    NetworkInterface nic = nics[i];
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (IsVpnOrVirtualAdapter(nic)) continue;
+                    IPInterfaceProperties props = nic.GetIPProperties();
                     for (int j = 0; j < props.UnicastAddresses.Count; j++)
                     {
                         UnicastIPAddressInformation ua = props.UnicastAddresses[j];
                         if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
                         {
+                            byte[] b = ua.Address.GetAddressBytes();
+                            if (IsFakeIpRange(b)) continue;
                             locals.Add(ua.Address.ToString());
                         }
                     }
@@ -3826,8 +3992,7 @@ namespace PocketHubInput
                 {
                     NetworkInterface nic = nics[i];
                     if (nic.OperationalStatus != OperationalStatus.Up) continue;
-                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-                        nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    if (IsVpnOrVirtualAdapter(nic)) continue;
                     IPInterfaceProperties props = nic.GetIPProperties();
                     for (int j = 0; j < props.UnicastAddresses.Count; j++)
                     {
@@ -3859,12 +4024,7 @@ namespace PocketHubInput
                 {
                     NetworkInterface nic = nics[i];
                     if (nic.OperationalStatus != OperationalStatus.Up) continue;
-                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-                        nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
-                    string desc = (nic.Description ?? "").ToLowerInvariant();
-                    if (desc.Contains("clash") || desc.Contains("wintun") || desc.Contains("tap-") ||
-                        desc.Contains("vmware") || desc.Contains("virtualbox") || desc.Contains("hyper-v") ||
-                        desc.Contains("wsl") || desc.Contains("tailscale") || desc.Contains("zerotier")) continue;
+                    if (IsVpnOrVirtualAdapter(nic)) continue;
                     IPInterfaceProperties props = nic.GetIPProperties();
                     for (int j = 0; j < props.UnicastAddresses.Count; j++)
                     {
@@ -3908,7 +4068,7 @@ namespace PocketHubInput
                     {
                         try
                         {
-                            TcpClient fc = new TcpClient();
+                            TcpClient fc = CreateDirectBypassVpnTcpClient(fip);
                             IAsyncResult far = fc.BeginConnect(fip, DEFAULT_TCP_PORT, null, null);
                             if (far.AsyncWaitHandle.WaitOne(180))
                             {
@@ -3959,7 +4119,7 @@ namespace PocketHubInput
                             if (already) continue;
                             try
                             {
-                                TcpClient c = new TcpClient();
+                                TcpClient c = CreateDirectBypassVpnTcpClient(candidate);
                                 IAsyncResult ar = c.BeginConnect(candidate, DEFAULT_TCP_PORT, null, null);
                                 probes.Add(c);
                                 handles.Add(ar);
@@ -4019,6 +4179,135 @@ namespace PocketHubInput
 
         private static int lastScrollActivateTick = 0;
         private readonly AutoResetEvent streamCaptureWake = new AutoResetEvent(false);
+        private long streamFocusHwndVal = 0L;
+        private readonly object streamBoundsLock = new object();
+        private Rectangle activeStreamBounds = Rectangle.Empty;
+
+        private void MapStreamAbsToScreen(ref double nx, ref double ny)
+        {
+            if (streamFocusHwndVal == 0L) return;
+            Rectangle wb;
+            lock (streamBoundsLock) { wb = activeStreamBounds; }
+            if (wb.Width <= 0 || wb.Height <= 0) return;
+            Rectangle sb = Screen.PrimaryScreen.Bounds;
+            if (sb.Width <= 0 || sb.Height <= 0) return;
+            if (nx < 0.0) nx = 0.0; else if (nx > 1.0) nx = 1.0;
+            if (ny < 0.0) ny = 0.0; else if (ny > 1.0) ny = 1.0;
+            double absX = wb.Left + nx * wb.Width;
+            double absY = wb.Top + ny * wb.Height;
+            nx = (absX - sb.Left) / (double)sb.Width;
+            ny = (absY - sb.Top) / (double)sb.Height;
+        }
+
+        private static bool IsLocalIpOnVpnAdapter(IPAddress localAddr, out bool anyVpnUp)
+        {
+            anyVpnUp = false;
+            try
+            {
+                if (localAddr != null && localAddr.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    if (IsFakeIpRange(localAddr.GetAddressBytes()))
+                    {
+                        anyVpnUp = true;
+                        return true;
+                    }
+                }
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    NetworkInterface nic = nics[i];
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    string desc = ((nic.Name ?? "") + " " + (nic.Description ?? "")).ToLowerInvariant();
+                    if (desc.Contains("easytier")) continue;
+                    if (!IsVpnOrVirtualAdapter(nic)) continue;
+                    // Real VPN/TUN adapter (exclude VMware/VirtualBox/WSL/Hyper-V/Loopback from VPN state flag)
+                    bool isRealVpn = desc.Contains("clash") || desc.Contains("mihomo") || desc.Contains("sing-box") ||
+                                     desc.Contains("wintun") || desc.Contains("tun") || desc.Contains("tap") ||
+                                     desc.Contains("vpn") || desc.Contains("wireguard") || desc.Contains("v2ray") ||
+                                     desc.Contains("nekoray") || desc.Contains("flclash") || desc.Contains("hiddify") ||
+                                     desc.Contains("shadowsocks") || desc.Contains("letsvpn") || desc.Contains("quickq") ||
+                                     desc.Contains("astrill") || desc.Contains("nord") || desc.Contains("proton") ||
+                                     desc.Contains("mullvad") || desc.Contains("surge");
+                    if (isRealVpn) anyVpnUp = true;
+                    if (localAddr != null)
+                    {
+                        IPInterfaceProperties props = nic.GetIPProperties();
+                        for (int j = 0; j < props.UnicastAddresses.Count; j++)
+                        {
+                            if (localAddr.Equals(props.UnicastAddresses[j].Address)) return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        // 每 1 秒巡检一次 VPN 线路状态：无论随时打开/关闭 VPN，一旦发现任何连接落到 VPN 虚拟网卡上，立即断开并强制重绑物理网卡！
+        private void VpnRouteWatchdogWorker()
+        {
+            bool prevVpnUp = false;
+            while (appRunning)
+            {
+                try
+                {
+                    bool anyVpnUp;
+                    IsLocalIpOnVpnAdapter(null, out anyVpnUp);
+                    bool vpnToggled = (anyVpnUp != prevVpnUp);
+                    prevVpnUp = anyVpnUp;
+
+                    List<PhoneSession> all = GetActiveSessionsSnapshot();
+                    for (int i = 0; i < all.Count; i++)
+                    {
+                        PhoneSession s = all[i];
+                        if (!s.Alive) continue;
+                        TcpClient sc = s.StreamClient;
+                        if (sc != null)
+                        {
+                            try
+                            {
+                                IPEndPoint lep = sc.Client != null ? (sc.Client.LocalEndPoint as IPEndPoint) : null;
+                                if (lep != null)
+                                {
+                                    bool dummy;
+                                    bool onVpn = IsLocalIpOnVpnAdapter(lep.Address, out dummy);
+                                    if (onVpn || (vpnToggled && anyVpnUp && !IsLocalIpPhysicalNic(lep.Address)))
+                                    {
+                                        try { sc.Close(); } catch { }
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                catch { }
+                Thread.Sleep(1000);
+            }
+        }
+
+        private static bool IsLocalIpPhysicalNic(IPAddress localAddr)
+        {
+            if (localAddr == null) return false;
+            try
+            {
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    NetworkInterface nic = nics[i];
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    string desc = ((nic.Name ?? "") + " " + (nic.Description ?? "")).ToLowerInvariant();
+                    if (!desc.Contains("easytier") && IsVpnOrVirtualAdapter(nic)) continue;
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    for (int j = 0; j < props.UnicastAddresses.Count; j++)
+                    {
+                        if (localAddr.Equals(props.UnicastAddresses[j].Address)) return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
 
         private static bool TryFastParseDoubleField(string line, string keyToken, out double val)
         {
@@ -4626,7 +4915,7 @@ namespace PocketHubInput
             TcpClient client = null;
             try
             {
-                client = new TcpClient();
+                client = CreateDirectBypassVpnTcpClient(ip);
                 client.NoDelay = true;
                 IAsyncResult ar = client.BeginConnect(ip, port, null, null);
                 if (!ar.AsyncWaitHandle.WaitOne(2200, false))
@@ -4732,6 +5021,7 @@ namespace PocketHubInput
                         double nxFast, nyFast;
                         if (TryFastParseDoubleField(line, "\"nx\"", out nxFast) && TryFastParseDoubleField(line, "\"ny\"", out nyFast))
                         {
+                            MapStreamAbsToScreen(ref nxFast, ref nyFast);
                             lock (win32InputLock)
                             {
                                 Win32Input.SendMouseMoveAbs(nxFast, nyFast);
@@ -5280,6 +5570,7 @@ namespace PocketHubInput
                             {
                                 double nx = obj.ContainsKey("nx") ? Convert.ToDouble(obj["nx"]) : 0.5;
                                 double ny = obj.ContainsKey("ny") ? Convert.ToDouble(obj["ny"]) : 0.5;
+                                MapStreamAbsToScreen(ref nx, ref ny);
                                 Win32Input.SendMouseMoveAbs(nx, ny);
                             }
                             else
@@ -5338,6 +5629,42 @@ namespace PocketHubInput
                         {
                             try { session.StreamSignal.Set(); } catch { }
                         }
+                    }
+                    else if (type == "win_list")
+                    {
+                        List<KeyValuePair<long, string>> wins = Win32Input.GetVisibleWindowList(selfHwnd);
+                        StringBuilder sbw = new StringBuilder();
+                        sbw.Append("{\"type\":\"win_list_resp\",\"active_hwnd\":\"");
+                        sbw.Append(streamFocusHwndVal.ToString());
+                        sbw.Append("\",\"windows\":[");
+                        for (int wi = 0; wi < wins.Count && wi < 30; wi++)
+                        {
+                            if (wi > 0) sbw.Append(',');
+                            string safeTitle = (wins[wi].Value ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", " ");
+                            if (safeTitle.Length > 48) safeTitle = safeTitle.Substring(0, 48);
+                            sbw.Append("{\"hwnd\":\"");
+                            sbw.Append(wins[wi].Key.ToString());
+                            sbw.Append("\",\"title\":\"");
+                            sbw.Append(safeTitle);
+                            sbw.Append("\"}");
+                        }
+                        sbw.Append("]}");
+                        session.TrySendLine(sbw.ToString());
+                    }
+                    else if (type == "stream_win")
+                    {
+                        string hwStr = obj.ContainsKey("hwnd") ? Convert.ToString(obj["hwnd"]) : "0";
+                        long hwVal = 0L;
+                        if (!string.IsNullOrEmpty(hwStr))
+                        {
+                            long.TryParse(hwStr, out hwVal);
+                        }
+                        streamFocusHwndVal = hwVal;
+                        if (hwVal == 0L)
+                        {
+                            lock (streamBoundsLock) { activeStreamBounds = Rectangle.Empty; }
+                        }
+                        try { streamCaptureWake.Set(); } catch { }
                     }
                     else if (type == "sys_cmd")
                     {
@@ -5430,7 +5757,7 @@ namespace PocketHubInput
                     TcpClient sc = null;
                     try
                     {
-                        sc = new TcpClient();
+                        sc = CreateDirectBypassVpnTcpClient(session.Ip);
                         sc.NoDelay = true;
                         sc.SendBufferSize = 131072;
                         sc.ReceiveBufferSize = 4096;
@@ -5741,7 +6068,27 @@ namespace PocketHubInput
                             quality = reqJpegQ;
                         }
 
-                        Rectangle bounds = Screen.PrimaryScreen.Bounds;
+                        Rectangle screenBounds = Screen.PrimaryScreen.Bounds;
+                        Rectangle bounds = screenBounds;
+                        long focusHw = streamFocusHwndVal;
+                        if (focusHw != 0L)
+                        {
+                            Rectangle winRc;
+                            if (Win32Input.TryGetWindowRectClamped(new IntPtr(focusHw), screenBounds, out winRc))
+                            {
+                                bounds = winRc;
+                                // 将全局光标归一化坐标映射到当前监控窗口内部
+                                int absPx = screenBounds.Left + (int)((long)curX * screenBounds.Width / 10000L);
+                                int absPy = screenBounds.Top + (int)((long)curY * screenBounds.Height / 10000L);
+                                curX = Math.Max(0, Math.Min(10000, (int)((long)(absPx - bounds.Left) * 10000L / Math.Max(1, bounds.Width))));
+                                curY = Math.Max(0, Math.Min(10000, (int)((long)(absPy - bounds.Top) * 10000L / Math.Max(1, bounds.Height))));
+                            }
+                            else
+                            {
+                                streamFocusHwndVal = 0L;
+                            }
+                        }
+                        lock (streamBoundsLock) { activeStreamBounds = (focusHw != 0L && streamFocusHwndVal != 0L) ? bounds : Rectangle.Empty; }
                         int outW = bounds.Width > maxW ? maxW : bounds.Width;
                         int outH = (int)((long)bounds.Height * outW / Math.Max(1, bounds.Width));
                         if (outW < 320) outW = 320;
@@ -6537,7 +6884,7 @@ namespace PocketHubInput
                     TcpClient tc = null;
                     try
                     {
-                        tc = new TcpClient();
+                        tc = CreateDirectBypassVpnTcpClient(phoneIp);
                         tc.NoDelay = true;
                         tc.ReceiveBufferSize = 16384;
                         tc.ReceiveTimeout = 4000;
