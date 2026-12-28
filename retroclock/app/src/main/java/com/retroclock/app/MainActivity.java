@@ -166,22 +166,9 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
         }
     };
 
-    @SuppressWarnings("deprecation")
     private void acquireKeepAwakeLock() {
-        try {
-            if (screenWakeLock == null) {
-                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-                if (pm != null) {
-                    screenWakeLock = pm.newWakeLock(
-                            PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
-                            "RetroClock:AlwaysAwake");
-                    screenWakeLock.setReferenceCounted(false);
-                }
-            }
-            if (screenWakeLock != null && !screenWakeLock.isHeld()) {
-                screenWakeLock.acquire();
-            }
-        } catch (Throwable ignored) {}
+        // 严禁在锁屏/息屏后用 ACQUIRE_CAUSES_WAKEUP 自动亮屏或自启；前台亮屏仅靠 FLAG_KEEP_SCREEN_ON
+        releaseKeepAwakeLock();
     }
 
     private void releaseKeepAwakeLock() {
@@ -195,10 +182,9 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        getWindow().addFlags(
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-                        | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
-                        | WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD);
+        // 严禁锁屏覆盖/自动解锁亮屏，仅在前台查看时保持常亮
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
 
         remoteHub = new PcRemoteHub(this);
         remoteHub.addStatusListener(this);
@@ -612,6 +598,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
         applyWindowBrightness(currentBrightness);
         pokeActiveBrightness();
         if (remoteView != null) remoteView.startSensors();
+        applyTabOrientationLock();
         if (activeTab == TAB_SUNFLOWER && sunflowerView != null) sunflowerView.resumeFromBackground();
         if (micStatusDot != null) micStatusDot.setMicActive(remoteHub != null && remoteHub.isMicStreaming());
         uiHandler.removeCallbacks(livePowerTickRunnable);
@@ -735,6 +722,18 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
         super.onBackPressed();
     }
 
+    private void applyTabOrientationLock() {
+        try {
+            if (activeTab == TAB_SUNFLOWER && !fullTouchpadActive && !tabletModeActive) {
+                // 向日葵界面永远锁定横屏（支持左右横屏重力自动旋转）
+                setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            } else {
+                // 除向日葵外的全部界面默认锁定竖屏
+                setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private void switchTab(int tab) {
         int prevTab = activeTab;
         if (tab == TAB_MEDIA) activeTab = TAB_MEDIA;
@@ -754,6 +753,7 @@ public final class MainActivity extends Activity implements PcRemoteHub.StatusLi
         if (mediaView != null) mediaView.setVisibility(activeTab == TAB_MEDIA ? View.VISIBLE : View.GONE);
         if (voiceMicDot != null) voiceMicDot.setVisibility(View.GONE);
 
+        applyTabOrientationLock();
         if (activeTab == TAB_SUNFLOWER && sunflowerView != null) {
             sunflowerView.startStreaming();
         }

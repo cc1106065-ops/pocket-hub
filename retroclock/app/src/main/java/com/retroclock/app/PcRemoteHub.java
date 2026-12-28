@@ -86,8 +86,20 @@ public final class PcRemoteHub {
     public void kickStreamReconnect() {
         Socket s = activeStreamSocket;
         activeStreamSocket = null;
+        lastStreamFrameAtMs = 0L;
+        streamFps = 0;
+        streamKbps = 0;
         if (s != null) {
             try { s.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    public void forceRestartStreamServer() {
+        kickStreamReconnect();
+        ServerSocket ss = streamServer;
+        streamServer = null;
+        if (ss != null) {
+            try { ss.close(); } catch (Throwable ignored) {}
         }
     }
 
@@ -1712,7 +1724,11 @@ public final class PcRemoteHub {
                     opts.inPurgeable = true;
                     opts.inInputShareable = true;
 
+                    Socket prevSock = activeStreamSocket;
                     activeStreamSocket = sock;
+                    if (prevSock != null && prevSock != sock) {
+                        try { prevSock.close(); } catch (Throwable ignored) {}
+                    }
                     byte[] payload = new byte[65536];
                     int frameCount = 0;
                     long bytesAccum = 0L;

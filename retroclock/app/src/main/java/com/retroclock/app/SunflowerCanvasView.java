@@ -90,7 +90,7 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
                 boolean stalled = (last > 0L && (now - last) > 3200L);
                 if (never || stalled) {
                     enteredStreamAtMs = now;
-                    hub.kickStreamReconnect();
+                    hub.forceRestartStreamServer();
                     pushEffectiveStreamCmd(true);
                 }
             }
@@ -268,25 +268,40 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
         hub.sendStreamCmd(active, effMode, effFps, effQ);
     }
 
+    private final Runnable enterSafetyResend = new Runnable() {
+        @Override
+        public void run() {
+            if (streamingWanted && foregroundActive && hub.isConnected() && hub.getLastStreamFrameAtMs() == 0L) {
+                pushEffectiveStreamCmd(true);
+                if (!"0".equals(monitoredHwnd)) {
+                    hub.sendStreamWin(monitoredHwnd);
+                }
+            }
+        }
+    };
+
     public void startStreaming() {
         streamingWanted = true;
         foregroundActive = true;
         enteredStreamAtMs = System.currentTimeMillis();
         hub.setFrameListener(this);
         hub.setWinListListener(this);
-        hub.kickStreamReconnect();
+        hub.forceRestartStreamServer();
         pushEffectiveStreamCmd(true);
         if (!"0".equals(monitoredHwnd)) {
             hub.sendStreamWin(monitoredHwnd);
         }
         updateWindowBtnStyle();
         updateStatusBar();
+        uiHandler.removeCallbacks(enterSafetyResend);
+        uiHandler.postDelayed(enterSafetyResend, 450L);
         uiHandler.removeCallbacks(stallWatchdog);
         uiHandler.postDelayed(stallWatchdog, 1000L);
     }
 
     public void stopStreaming() {
         streamingWanted = false;
+        uiHandler.removeCallbacks(enterSafetyResend);
         uiHandler.removeCallbacks(stallWatchdog);
         hub.sendStreamCmd(false, qualityMode, targetFps, BITRATE_Q[bitrateTier]);
         hub.kickStreamReconnect();
@@ -297,6 +312,7 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
 
     public void pauseForBackground() {
         foregroundActive = false;
+        uiHandler.removeCallbacks(enterSafetyResend);
         uiHandler.removeCallbacks(stallWatchdog);
         if (streamingWanted) {
             hub.sendStreamCmd(false, qualityMode, targetFps, BITRATE_Q[bitrateTier]);
@@ -310,13 +326,15 @@ public final class SunflowerCanvasView extends LinearLayout implements PcRemoteH
             enteredStreamAtMs = System.currentTimeMillis();
             hub.setFrameListener(this);
             hub.setWinListListener(this);
-            hub.kickStreamReconnect();
+            hub.forceRestartStreamServer();
             pushEffectiveStreamCmd(true);
             if (!"0".equals(monitoredHwnd)) {
                 hub.sendStreamWin(monitoredHwnd);
             }
             updateWindowBtnStyle();
             updateStatusBar();
+            uiHandler.removeCallbacks(enterSafetyResend);
+            uiHandler.postDelayed(enterSafetyResend, 450L);
             uiHandler.removeCallbacks(stallWatchdog);
             uiHandler.postDelayed(stallWatchdog, 1000L);
         }
