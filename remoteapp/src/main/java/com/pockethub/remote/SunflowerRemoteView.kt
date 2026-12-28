@@ -69,8 +69,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import java.util.Locale
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -145,8 +148,12 @@ private fun followCursorInViewport(
 ): Pair<Float, Float> {
     if (scale <= 1.01f || canvasW <= 0f || canvasH <= 0f) return 0f to 0f
     val rect = computeVideoRect(canvasW, canvasH, vidW, vidH, scale, panX, panY)
-    val maxPanX = ((rect.width - canvasW) * 0.5f).coerceAtLeast(0f)
-    val maxPanY = ((rect.height - canvasH) * 0.5f).coerceAtLeast(0f)
+    val sideAllow = 32f
+    val topAllow = 28f
+    val bottomAllow = 120f
+    val maxPanX = ((rect.width - canvasW) * 0.5f).coerceAtLeast(0f) + sideAllow
+    val maxPanYTop = ((rect.height - canvasH) * 0.5f).coerceAtLeast(0f) + topAllow
+    val maxPanYBottom = ((rect.height - canvasH) * 0.5f).coerceAtLeast(0f) + bottomAllow
     val px = rect.left + cursorNx.coerceIn(0f, 1f) * rect.width
     val py = rect.top + cursorNy.coerceIn(0f, 1f) * rect.height
     val marginX = minOf(canvasW * 0.14f, 52f)
@@ -166,7 +173,7 @@ private fun followCursorInViewport(
         nextPanY -= (py - (canvasH - marginY))
     }
 
-    return nextPanX.coerceIn(-maxPanX, maxPanX) to nextPanY.coerceIn(-maxPanY, maxPanY)
+    return nextPanX.coerceIn(-maxPanX, maxPanX) to nextPanY.coerceIn(-maxPanYBottom, maxPanYTop)
 }
 
 // 弹出输入法时自动把当前光标所在区域平滑居中到键盘上方的可见画布内（绝不被键盘遮挡或黑屏）
@@ -211,7 +218,7 @@ internal fun SunflowerRemoteView(
     var qualityMode by remember {
         mutableStateOf(
             when (val saved = prefs.getString("rd_quality_mode", "720p") ?: "720p") {
-                "1080p", "720p", "360p", "240p" -> saved
+                "1080p", "720p", "480p", "360p", "240p" -> saved
                 else -> "720p"
             }
         )
@@ -219,11 +226,13 @@ internal fun SunflowerRemoteView(
     var targetFps by remember {
         mutableIntStateOf(
             when (val saved = prefs.getInt("rd_target_fps", 30)) {
-                15, 30, 50, 60 -> saved
+                12, 15, 24, 30, 50, 60 -> saved
                 else -> 30
             }
         )
     }
+    var dataSaverMode by remember { mutableStateOf(prefs.getBoolean("rd_data_saver", false)) }
+    var autoWanDataSaver by remember { mutableStateOf(prefs.getBoolean("rd_auto_wan_saver", true)) }
     var cursorScale by remember { mutableFloatStateOf(prefs.getFloat("rd_cursor_scale", 0.55f).coerceIn(0.35f, 1.4f)) }
     var pointerMode by remember { mutableStateOf(prefs.getBoolean("rd_pointer_mode", true)) }
     var isLandscape by remember { mutableStateOf(prefs.getBoolean("rd_landscape", false)) }
@@ -249,17 +258,30 @@ internal fun SunflowerRemoteView(
     var showMenu by remember { mutableStateOf(false) }
     var showGestureGuide by remember { mutableStateOf(false) }
     var showLatencyDiag by remember { mutableStateOf(false) }
+    var showWanConfig by remember { mutableStateOf(false) }
+    var wanAddrInput by remember { mutableStateOf(prefs.getString("wan_pc_addr", "") ?: "") }
     var confirmPowerAction by remember { mutableStateOf<String?>(null) }
     var actionToast by remember { mutableStateOf("") }
 
     var diagSamples by remember { mutableStateOf<List<Long>>(emptyList()) }
     var diagRunning by remember { mutableStateOf(false) }
 
+    val routeMode = RemoteControlServer.activeRouteModeState.value
+    val activeRemoteHost = RemoteControlServer.activeRemoteHostState.value
+    val isLowDataActive = dataSaverMode || (autoWanDataSaver && routeMode == "WAN")
+    val effectiveQualityMode = if (isLowDataActive && (qualityMode == "1080p" || qualityMode == "720p")) "480p" else qualityMode
+    val effectiveTargetFps = if (isLowDataActive && targetFps > 15) 15 else targetFps
+    val effectiveJpegQ = if (isLowDataActive) 52 else 0
+
     // 用 rememberUpdatedState 避免手势检测器在缩放/拖动/切模式时被重启打断！
     val curPointerMode by rememberUpdatedState(pointerMode)
     val curViewScale by rememberUpdatedState(viewScale)
     val curViewPanX by rememberUpdatedState(viewPanX)
     val curViewPanY by rememberUpdatedState(viewPanY)
+    val curShowWheelRing by rememberUpdatedState(showWheelRing)
+    val curEffQuality by rememberUpdatedState(effectiveQualityMode)
+    val curEffFps by rememberUpdatedState(effectiveTargetFps)
+    val curEffJpegQ by rememberUpdatedState(effectiveJpegQ)
 
 
     fun showBriefTip(msg: String) {
@@ -285,20 +307,35 @@ internal fun SunflowerRemoteView(
         // 向日葵控屏模式永久锁定横屏（支持左横/右横重力自动旋转）
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         val sListener: () -> Unit = { statusTick += 1 }
+        RemoteControlServer.ensureStarted()
+        RemoteStreamServer.ensureStarted()
         RemoteControlServer.addStatusListener(sListener)
-        RemoteControlServer.sendStreamCmd(true, qualityMode, targetFps)
+        // 每次从滑板切回或重新进入控屏时，先主动踢掉旧半开流连接再拉起新流，并补发一次 380ms 延时保底，彻底根治切滑板再切回画面卡死！
+        RemoteStreamServer.kickReconnect()
+        RemoteControlServer.sendStreamCmd(true, curEffQuality, curEffFps, curEffJpegQ)
+        val enterRetryJob = scope.launch {
+            delay(380L)
+            if (RemoteControlServer.connectedCount() > 0) {
+                RemoteControlServer.sendStreamCmd(true, curEffQuality, curEffFps, curEffJpegQ)
+            }
+        }
         val lcObserver = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                // 从后台切回时立刻踢掉半开旧流并重发拉流指令，彻底根治后台回来画面卡死不动！
+                // 从后台切回时确保服务存活、踢掉半开旧流并重发拉流指令，彻底根治后台回来画面卡死不动！
+                RemoteControlServer.ensureStarted()
+                RemoteStreamServer.ensureStarted()
                 RemoteStreamServer.kickReconnect()
-                RemoteControlServer.sendStreamCmd(true, qualityMode, targetFps)
+                RemoteControlServer.sendStreamCmd(true, curEffQuality, curEffFps, curEffJpegQ)
                 statusTick += 1
             }
         }
         lifecycleOwner.lifecycle.addObserver(lcObserver)
         onDispose {
+            enterRetryJob.cancel()
             lifecycleOwner.lifecycle.removeObserver(lcObserver)
-            RemoteControlServer.sendStreamCmd(false, qualityMode, targetFps)
+            RemoteControlServer.sendStreamCmd(false, curEffQuality, curEffFps, curEffJpegQ)
+            // 离开控屏切去滑板时主动关闭 8100 视频流 Socket，让电脑端发送线程立刻干净退出，绝不残留半开阻塞！
+            RemoteStreamServer.kickReconnect()
             RemoteControlServer.removeStatusListener(sListener)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
@@ -311,26 +348,31 @@ internal fun SunflowerRemoteView(
     LaunchedEffect(cloudSyncTick) {
         if (cloudSyncTick <= 0) return@LaunchedEffect
         val savedQ = prefs.getString("rd_quality_mode", "720p") ?: "720p"
-        if (savedQ in listOf("1080p", "720p", "360p", "240p")) qualityMode = savedQ
+        if (savedQ in listOf("1080p", "720p", "480p", "360p", "240p")) qualityMode = savedQ
         cursorScale = prefs.getFloat("rd_cursor_scale", 0.55f).coerceIn(0.35f, 1.4f)
         pointerMode = prefs.getBoolean("rd_pointer_mode", true)
     }
 
-    // 连接状态、画质或帧率切换时下发 stream_cmd；同时带 3 秒卡死自愈看门狗
-    LaunchedEffect(isConnected, qualityMode, targetFps) {
+    // 连接状态、画质、帧率或省流模式切换时下发 stream_cmd；同时带 2.5 秒无帧/卡死自愈看门狗
+    LaunchedEffect(isConnected, effectiveQualityMode, effectiveTargetFps, effectiveJpegQ) {
         if (isConnected) {
-            RemoteControlServer.sendStreamCmd(true, qualityMode, targetFps)
+            val enteredAtMs = System.currentTimeMillis()
+            RemoteControlServer.sendStreamCmd(true, effectiveQualityMode, effectiveTargetFps, effectiveJpegQ)
             if (!localCurInitialized) {
                 localCurX = RemoteStreamServer.cursorNormXState.floatValue.coerceIn(0f, 1f)
                 localCurY = RemoteStreamServer.cursorNormYState.floatValue.coerceIn(0f, 1f)
                 localCurInitialized = true
             }
             while (isConnected) {
-                delay(1_800L)
+                delay(1_500L)
+                val now = System.currentTimeMillis()
                 val lastMs = RemoteStreamServer.lastFrameAtMs
-                if (lastMs > 0L && (System.currentTimeMillis() - lastMs) > 3_200L) {
+                val neverGotFrame = (lastMs == 0L && (now - enteredAtMs) > 2_500L)
+                val stalledFrame = (lastMs > 0L && (now - lastMs) > 2_800L)
+                if (neverGotFrame || stalledFrame) {
+                    RemoteStreamServer.ensureStarted()
                     RemoteStreamServer.kickReconnect()
-                    RemoteControlServer.sendStreamCmd(true, qualityMode, targetFps)
+                    RemoteControlServer.sendStreamCmd(true, effectiveQualityMode, effectiveTargetFps, effectiveJpegQ)
                 }
             }
         }
@@ -376,9 +418,10 @@ internal fun SunflowerRemoteView(
         rttMs in 31..80 -> Color(0xFFF59E0B)
         else -> Color(0xFFEF4444)
     }
-    val modeLabel = when (qualityMode) {
+    val modeLabel = when (effectiveQualityMode) {
         "1080p" -> "1080P"
         "720p" -> "720P"
+        "480p" -> "480P"
         "360p" -> "360P"
         "240p" -> "240P"
         else -> "720P"
@@ -430,6 +473,10 @@ internal fun SunflowerRemoteView(
                     var lastTapPos = Offset.Zero
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        // 点击或触摸滚轮以外的任意屏幕区域时，自动退出环形虚拟滚轮！
+                        if (curShowWheelRing) {
+                            showWheelRing = false
+                        }
                         val downTime = System.currentTimeMillis()
                         val startPos = firstDown.position
                         var prevPos = startPos
@@ -440,6 +487,10 @@ internal fun SunflowerRemoteView(
                         var touchDraggingLeft = false
                         var prevTwoDist = 0f
                         var prevTwoMid = Offset.Zero
+                        var twoFingerStartDist = 0f
+                        var twoFingerStartMid = Offset.Zero
+                        // 0=待判定, 1=1x双指上下滚轮, 2=真实1:1缩放+跟手平移
+                        var twoFingerMode = 0
                         var scrollAccum = 0f
 
                         // 长按 300ms：按住鼠标左键进入拖动模式（直接滑动挪动窗口/框选，松手自动释放左键）
@@ -492,27 +543,44 @@ internal fun SunflowerRemoteView(
                                 val dist = hypot(p1.x - p0.x, p1.y - p0.y)
                                 val mid = Offset((p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f)
 
-                                if (prevTwoDist > 10f) {
+                                if (prevTwoDist <= 0f) {
+                                    prevTwoDist = dist
+                                    prevTwoMid = mid
+                                    twoFingerStartDist = dist
+                                    twoFingerStartMid = mid
+                                    twoFingerMode = if (curViewScale > 1.01f) 2 else 0
+                                } else {
                                     val dDist = dist - prevTwoDist
                                     val dMidX = mid.x - prevTwoMid.x
                                     val dMidY = mid.y - prevTwoMid.y
-                                    val isPureScrollAt1x = curViewScale <= 1.02f && abs(dDist) < 5f &&
-                                        abs(dMidY) > abs(dMidX) * 1.4f && abs(dMidY) > 2.2f
-                                    if (isPureScrollAt1x) {
-                                        // 1x 未放大状态下双指纯粹上下滑动 = 电脑滚轮滚动
+                                    val totalDDist = dist - twoFingerStartDist
+                                    val totalDMidX = mid.x - twoFingerStartMid.x
+                                    val totalDMidY = mid.y - twoFingerStartMid.y
+                                    if (hypot(totalDMidX, totalDMidY) > 14f || abs(totalDDist) > 12f) {
                                         twoFingerMoved = true
+                                    }
+
+                                    if (twoFingerMode == 0) {
+                                        if (abs(totalDDist) >= 6f || abs(totalDMidX) >= 10f) {
+                                            twoFingerMode = 2
+                                        } else if (abs(totalDMidY) >= 16f && abs(totalDMidY) > abs(totalDMidX) * 1.6f && abs(totalDDist) < 12f) {
+                                            twoFingerMode = 1
+                                        }
+                                    }
+
+                                    if (twoFingerMode == 1) {
+                                        // 1x 未放大状态下双指纯粹上下滑动 = 电脑滚轮滚动
                                         scrollAccum += dMidY * 3.2f
                                         val delta = scrollAccum.roundToInt()
                                         if (abs(delta) >= 12) {
                                             RemoteControlServer.sendScroll(delta)
                                             scrollAccum -= delta
                                         }
-                                    } else if (abs(dDist) > 4.5f || abs(dMidX) > 3.5f || abs(dMidY) > 3.5f) {
-                                        // 双指同帧兼容「同时缩放 + 同时平移」：以双指中点为锚点 60fps 丝滑跟手，绝不互斥卡顿！
-                                        twoFingerMoved = true
-                                        val scaleFactor = (dist / prevTwoDist).coerceIn(0.84f, 1.20f)
-                                        val nextScale = (curViewScale * scaleFactor).coerceIn(1f, 4.0f)
-                                        if (nextScale <= 1.02f) {
+                                    } else if (twoFingerMode == 2) {
+                                        // 真实 1:1 零死区缩放 + 零死区跟手平移（哪怕微动 1px 也立即 1:1 跟手，底部留足余量绝不卡死！）
+                                        val scaleFactor = if (prevTwoDist > 1f) (dist / prevTwoDist).coerceIn(0.75f, 1.35f) else 1f
+                                        val nextScale = (curViewScale * scaleFactor).coerceIn(1f, 6.0f)
+                                        if (nextScale <= 1.005f) {
                                             viewScale = 1f
                                             viewPanX = 0f
                                             viewPanY = 0f
@@ -528,16 +596,24 @@ internal fun SunflowerRemoteView(
                                                 RemoteStreamServer.streamHeightState.intValue,
                                                 nextScale, 0f, 0f
                                             )
-                                            val maxPanX = ((rectNext.width - size.width.toFloat()) * 0.5f).coerceAtLeast(0f)
-                                            val maxPanY = ((rectNext.height - size.height.toFloat()) * 0.5f).coerceAtLeast(0f)
+                                            val sideAllow = 32f
+                                            val topAllow = 28f
+                                            val bottomAllow = 120f
+                                            val maxPanX = ((rectNext.width - size.width.toFloat()) * 0.5f).coerceAtLeast(0f) + sideAllow
+                                            val maxPanYTop = ((rectNext.height - size.height.toFloat()) * 0.5f).coerceAtLeast(0f) + topAllow
+                                            val maxPanYBottom = ((rectNext.height - size.height.toFloat()) * 0.5f).coerceAtLeast(0f) + bottomAllow
                                             viewScale = nextScale
                                             viewPanX = rawPanX.coerceIn(-maxPanX, maxPanX)
-                                            viewPanY = rawPanY.coerceIn(-maxPanY, maxPanY)
+                                            viewPanY = rawPanY.coerceIn(-maxPanYBottom, maxPanYTop)
                                         }
                                     }
+                                    prevTwoDist = dist
+                                    prevTwoMid = mid
                                 }
-                                prevTwoDist = dist
-                                prevTwoMid = mid
+                                active.forEach { it.consume() }
+                            } else if (multiTouchUsed) {
+                                prevTwoDist = 0f
+                                twoFingerMode = 0
                                 active.forEach { it.consume() }
                             } else if (!multiTouchUsed) {
                                 val cur = active[0]
@@ -812,21 +888,67 @@ internal fun SunflowerRemoteView(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = if (isConnected) "正在接收 60 帧电脑画面..." else "等待电脑 PocketHubInput v1.9.3 自动直连",
-                        fontSize = 15.sp,
+                        text = if (isConnected) "正在接收电脑画面（$modeLabel · ${effectiveTargetFps}fps）..." else "等待连接电脑（本地Wi-Fi优先 · 自动切流量/外网）",
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
                     )
                     Text(
-                        text = "本机局域网 IP：$lanIp · 端口 8099/8100",
-                        fontSize = 12.sp,
+                        text = if (isConnected) {
+                            val rTag = if (routeMode == "LAN") "本地Wi-Fi直连" else "外网/流量线路"
+                            "已连 $activeRemoteHost · $rTag"
+                        } else {
+                            val wanHint = prefs.getString("wan_pc_addr", "")?.trim().orEmpty()
+                            if (wanHint.isNotEmpty()) "本机 IP：$lanIp · 外网线路：$wanHint"
+                            else "本机 IP：$lanIp · 未设外网线路（出门用流量请点下方配置）"
+                        },
+                        fontSize = 11.sp,
                         color = Color(0xFF94A3B8)
                     )
+                    if (!isConnected) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(p.cyan.copy(alpha = 0.18f))
+                                    .border(1.dp, p.cyan, RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        wanAddrInput = prefs.getString("wan_pc_addr", "") ?: ""
+                                        showWanConfig = true
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text("🌐 配置流量/外网线路", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(p.green.copy(alpha = 0.18f))
+                                    .border(1.dp, p.green, RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        RemoteControlServer.forceReconnectNow()
+                                        showBriefTip("正在重连电脑...")
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text("🔄 立即重连", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = p.green)
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // 左上角常驻极简指示灯：仅显示红/黄/绿灯 + 毫秒数（超小不挡画面，点击可看诊断）
+        // 左上角常驻极简指示灯：红/黄/绿灯 + 线路 + 毫秒数 + 帧率 + 实时网速（超小不挡画面，点击看诊断）
+        val liveKbps = RemoteStreamServer.currentKbpsState.intValue
+        val bwLabel = if (liveKbps >= 1024) String.format(Locale.US, "%.1fMB/s", liveKbps / 1024f) else "${liveKbps}KB/s"
+        val routeTag = when {
+            !isConnected -> "离线"
+            routeMode == "LAN" && isLowDataActive -> "Wi-Fi省流"
+            routeMode == "LAN" -> "Wi-Fi"
+            isLowDataActive -> "流量省流"
+            else -> "流量"
+        }
         Row(
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -841,7 +963,7 @@ internal fun SunflowerRemoteView(
         ) {
             Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(rttColor))
             Text(
-                text = if (!isConnected) "--" else "${if (rttMs >= 0) rttMs else 0}ms · ${RemoteStreamServer.currentFpsState.intValue}fps",
+                text = if (!isConnected) "-- · 离线" else "$routeTag · ${if (rttMs >= 0) rttMs else 0}ms · ${RemoteStreamServer.currentFpsState.intValue}fps · $bwLabel",
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
                 color = Color.White
@@ -880,9 +1002,9 @@ internal fun SunflowerRemoteView(
         if (showWheelRing) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 82.dp)
-                    .size(164.dp)
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 14.dp, bottom = 64.dp)
+                    .size(152.dp)
                     .pointerInput(Unit) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = true)
@@ -976,8 +1098,8 @@ internal fun SunflowerRemoteView(
         Row(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(14.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(end = 10.dp, bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
@@ -1059,9 +1181,45 @@ internal fun SunflowerRemoteView(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("画面分辨率（四档）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        listOf("1080p" to "1080P", "720p" to "720P", "360p" to "360P", "240p" to "240P").forEach { (k, label) ->
+                    Text("省流低码率与跨网线路（实时 ${if (RemoteStreamServer.currentKbpsState.intValue >= 1024) String.format(Locale.US, "%.1fMB/s", RemoteStreamServer.currentKbpsState.intValue / 1024f) else "${RemoteStreamServer.currentKbpsState.intValue}KB/s"}）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.amber)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (dataSaverMode) p.amber.copy(alpha = 0.22f) else p.cardInner)
+                                .border(1.dp, if (dataSaverMode) p.amber else p.border, RoundedCornerShape(8.dp))
+                                .clickable {
+                                    dataSaverMode = !dataSaverMode
+                                    prefs.edit().putBoolean("rd_data_saver", dataSaverMode).apply()
+                                    showBriefTip(if (dataSaverMode) "已开启省流低码率（清晰省流）" else "已关闭手动省流")
+                                }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(if (dataSaverMode) "省流模式：开" else "省流模式：关", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (dataSaverMode) p.amber else p.textMain)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (autoWanDataSaver) p.green.copy(alpha = 0.22f) else p.cardInner)
+                                .border(1.dp, if (autoWanDataSaver) p.green else p.border, RoundedCornerShape(8.dp))
+                                .clickable {
+                                    autoWanDataSaver = !autoWanDataSaver
+                                    prefs.edit().putBoolean("rd_auto_wan_saver", autoWanDataSaver).apply()
+                                    showBriefTip(if (autoWanDataSaver) "走流量时将自动降码率省流" else "已关闭流量自动省流")
+                                }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(if (autoWanDataSaver) "流量自动省流：开" else "流量自动省流：关", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (autoWanDataSaver) p.green else p.textMain)
+                        }
+                    }
+
+                    Text("画面分辨率（五档 · 480P 清晰又省流）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.cyan)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf("1080p" to "1080P", "720p" to "720P", "480p" to "480P", "360p" to "360P", "240p" to "240P").forEach { (k, label) ->
                             val sel = qualityMode == k
                             Box(
                                 modifier = Modifier
@@ -1072,20 +1230,19 @@ internal fun SunflowerRemoteView(
                                     .clickable {
                                         qualityMode = k
                                         prefs.edit().putString("rd_quality_mode", k).apply()
-                                        RemoteControlServer.sendStreamCmd(true, k, targetFps)
                                         showBriefTip("已切换清晰度：$label")
                                     }
                                     .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (sel) p.cyan else p.textMain)
+                                Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.cyan else p.textMain, maxLines = 1)
                             }
                         }
                     }
 
-                    Text("画面帧率（四档 · 同 Wi-Fi 直连）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.green)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        listOf(15 to "15帧", 30 to "30帧", 50 to "50帧", 60 to "60帧").forEach { (fpsVal, label) ->
+                    Text("画面帧率（五档 · 低帧大幅省流量）", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = p.green)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf(12 to "12帧", 15 to "15帧", 24 to "24帧", 30 to "30帧", 60 to "60帧").forEach { (fpsVal, label) ->
                             val sel = targetFps == fpsVal
                             Box(
                                 modifier = Modifier
@@ -1096,13 +1253,12 @@ internal fun SunflowerRemoteView(
                                     .clickable {
                                         targetFps = fpsVal
                                         prefs.edit().putInt("rd_target_fps", fpsVal).apply()
-                                        RemoteControlServer.sendStreamCmd(true, qualityMode, fpsVal)
                                         showBriefTip("已切换帧率：$label")
                                     }
                                     .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (sel) p.green else p.textMain)
+                                Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) p.green else p.textMain, maxLines = 1)
                             }
                         }
                     }
@@ -1209,6 +1365,20 @@ internal fun SunflowerRemoteView(
                         }
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        SfMenuBtn("跨网/流量线路", p.amber, p, Modifier.weight(1f)) {
+                            showMenu = false
+                            wanAddrInput = prefs.getString("wan_pc_addr", "") ?: ""
+                            showWanConfig = true
+                        }
+                        SfMenuBtn("强制重连画面", p.cyan, p, Modifier.weight(1f)) {
+                            showMenu = false
+                            RemoteStreamServer.ensureStarted()
+                            RemoteStreamServer.kickReconnect()
+                            RemoteControlServer.sendStreamCmd(true, effectiveQualityMode, effectiveTargetFps, effectiveJpegQ)
+                            showBriefTip("已刷新视频流")
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         SfMenuBtn("切到滑板直输", p.green, p, Modifier.weight(1f)) {
                             showMenu = false
                             onSwitchToTouchpad()
@@ -1312,6 +1482,70 @@ internal fun SunflowerRemoteView(
             confirmButton = {
                 TextButton(onClick = { showLatencyDiag = false }) {
                     Text("关闭", color = p.cyan)
+                }
+            }
+        )
+    }
+
+    if (showWanConfig) {
+        val routeDesc = when (routeMode) {
+            "LAN" -> "✅ 当前：本地 Wi-Fi 低延迟直连（$activeRemoteHost）"
+            "WAN" -> "🌐 当前：外网/流量/异地组网线路（$activeRemoteHost）"
+            else -> "⚪ 当前未连接（检测到本地Wi-Fi会自动优先走低延迟直连，否则自动切流量/外网线路）"
+        }
+        AlertDialog(
+            onDismissRequest = { showWanConfig = false },
+            containerColor = p.card,
+            title = { Text("跨网 / 流量远程线路", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.textMain) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(routeDesc, fontSize = 12.sp, color = p.cyan)
+                    Text(
+                        "填写电脑的外网/穿透/异地组网地址（如 EasyTier / Tailscale / ZeroTier 虚拟 IP 或 frp 公网域名:端口，默认端口 8098，支持逗号分隔多个备用地址）：",
+                        fontSize = 11.sp,
+                        color = p.textSub
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(p.cardInner)
+                            .border(1.dp, p.cyan.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 10.dp)
+                    ) {
+                        if (wanAddrInput.isEmpty()) {
+                            Text("例如：10.144.0.2:8098 或 pc.example.com:8098", fontSize = 12.sp, color = p.textSub)
+                        }
+                        BasicTextField(
+                            value = wanAddrInput,
+                            onValueChange = { wanAddrInput = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = p.textMain, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                            cursorBrush = SolidColor(p.cyan),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Text(
+                        "提示：本版已解除 Wi-Fi 锁死。出门用 4G/5G 流量或手机热点时，只要填好电脑的穿透/组网地址（且电脑开着 PocketHubInput），即可随时随地自动连上并默认开启省流模式。",
+                        fontSize = 11.sp,
+                        color = p.textSub
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cleaned = wanAddrInput.trim()
+                    prefs.edit().putString("wan_pc_addr", cleaned).apply()
+                    showWanConfig = false
+                    RemoteControlServer.forceReconnectNow()
+                    showBriefTip(if (cleaned.isNotEmpty()) "已保存外网线路，正在自动重连..." else "已清空外网线路，正在重连...")
+                }) {
+                    Text("保存并立即重连", color = p.cyan, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showWanConfig = false }) {
+                    Text("取消", color = p.textSub)
                 }
             }
         )

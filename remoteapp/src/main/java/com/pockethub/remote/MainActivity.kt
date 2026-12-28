@@ -313,6 +313,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     override fun onResume() {
         super.onResume()
         BackgroundShakeService.isMainForeground = true
+        // 每次返回前台确保远控与视频流服务存活（避免切后台/切网后服务线程退出导致必须清后台）
+        RemoteControlServer.ensureStarted()
+        RemoteStreamServer.ensureStarted()
         // 每次返回前台立即唤醒精确 3 秒功率/剩余时间刷新，绝不卡死
         LiveBatteryPower.notifyResume()
         // 若刚由后台重甩拉回前台，仅抑制 850ms 残余余震，保证原界面不被误切

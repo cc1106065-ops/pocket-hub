@@ -53,23 +53,17 @@ import java.util.zip.ZipFile
 
 
 internal object VpnBypassNet {
-    private val callbackRegistered = AtomicBoolean(false)
-    @Volatile
-    private var bypassPaused: Boolean = false
-
+    // v4.0.7：彻底取消进程级 bindProcessToNetwork(wifiNet) 锁死！
+    // 仅对「局域网直连探测 Socket」做单 Socket 绑定，保证出门用 4G/5G 流量、手机热点、外部 Wi-Fi 或异地组网(EasyTier/Tailscale/frp)随时随地畅连！
     fun setProcessBypassPaused(ctx: Context?, paused: Boolean) {
-        bypassPaused = paused
         if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         runCatching {
-            val app = ctx.applicationContext
-            val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            if (paused) {
-                cm.bindProcessToNetwork(null)
-            } else {
-                findDirectWifiNetwork(app)?.let { cm.bindProcessToNetwork(it) }
-            }
+            val cm = ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            cm.bindProcessToNetwork(null)
         }
     }
+
+    fun isLocalWifiActive(ctx: Context?): Boolean = findDirectWifiNetwork(ctx) != null
 
     @Suppress("DEPRECATION")
     fun findDirectWifiNetwork(ctx: Context?): Network? {
@@ -94,38 +88,21 @@ internal object VpnBypassNet {
     }
 
     fun ensureProcessBypassesVpn(ctx: Context?) {
+        // 清理残留的进程级网络绑定，让默认路由 / 蜂窝流量 / 热点 / 异地组网 VPN 始终可用
         if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         runCatching {
-            val app = ctx.applicationContext
-            val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            findDirectWifiNetwork(app)?.let { wifiNet ->
-                cm.bindProcessToNetwork(wifiNet)
-            }
-            if (callbackRegistered.compareAndSet(false, true)) {
-                val req = NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                    .build()
-                cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: Network) {
-                        if (!bypassPaused) runCatching { cm.bindProcessToNetwork(network) }
-                    }
-                    override fun onLost(network: Network) {
-                        if (!bypassPaused) runCatching {
-                            val alt = findDirectWifiNetwork(app)
-                            cm.bindProcessToNetwork(alt)
-                        }
-                    }
-                })
-            }
+            val cm = ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            cm.bindProcessToNetwork(null)
         }
     }
 
-    fun bindSocketDirect(ctx: Context?, sock: Socket) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
-        runCatching {
-            findDirectWifiNetwork(ctx)?.bindSocket(sock)
-        }
+    fun bindSocketDirect(ctx: Context?, sock: Socket): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        return runCatching {
+            val net = findDirectWifiNetwork(ctx) ?: return@runCatching false
+            net.bindSocket(sock)
+            true
+        }.getOrDefault(false)
     }
 
     fun bindDatagramDirect(ctx: Context?, ds: DatagramSocket) {
@@ -205,7 +182,12 @@ internal object RemoteControlServer {
         private set
     @Volatile var lastPongRecvMs: Long = 0L
         private set
+    @Volatile private var unackedPingSinceMs: Long = 0L
     val lastRttMsState = mutableLongStateOf(-1L)
+    // 当前连接线路："OFFLINE" / "LAN"（本地Wi-Fi低延迟直连） / "WAN"（流量/热点/外网线路）
+    val activeRouteModeState = mutableStateOf("OFFLINE")
+    val activeRemoteHostState = mutableStateOf("")
+    private val reconnectWakeLock = Object()
     @Volatile private var appCtx: Context? = null
     @Volatile private var wifiLock: WifiManager.WifiLock? = null
 
@@ -261,6 +243,32 @@ internal object RemoteControlServer {
     fun removeStatusListener(cb: () -> Unit) { statusListeners.remove(cb) }
     private fun notifyStatus() {
         mainHandler.post { statusListeners.forEach { runCatching { it() } } }
+    }
+
+    fun ensureStarted() {
+        val ss = serverSocket
+        if (!running.get() || ss == null || ss.isClosed) {
+            running.set(false)
+            runCatching { ss?.close() }
+            serverSocket = null
+            start()
+        }
+    }
+
+    fun forceReconnectNow() {
+        ensureStarted()
+        clients.toList().forEach { removeClient(it) }
+        RemoteStreamServer.kickReconnect()
+        synchronized(reconnectWakeLock) { reconnectWakeLock.notifyAll() }
+    }
+
+    private fun isPrivateLanIp(ip: String): Boolean {
+        if (ip.startsWith("192.168.") || ip.startsWith("10.")) return true
+        if (ip.startsWith("172.")) {
+            val second = ip.split(".").getOrNull(1)?.toIntOrNull() ?: return false
+            return second in 16..31
+        }
+        return false
     }
 
     fun start() {
@@ -326,12 +334,13 @@ internal object RemoteControlServer {
         }
     }
 
-    private fun handleNewClient(sock: Socket) {
+    private fun handleNewClient(sock: Socket, explicitRouteMode: String? = null) {
         runCatching {
             sock.tcpNoDelay = true
             runCatching { sock.trafficClass = 0x10 }
             sock.soTimeout = 15_000
             val ip = sock.inetAddress?.hostAddress ?: "PC"
+            val inferredRoute = explicitRouteMode ?: if (isPrivateLanIp(ip) && VpnBypassNet.isLocalWifiActive(appCtx)) "LAN" else "WAN"
             // Close any stale duplicate session from same PC IP so dead sockets never stall sendExecutor
             clients.filter { it.remoteIp == ip }.forEach { old ->
                 if (clients.remove(old)) {
@@ -341,6 +350,11 @@ internal object RemoteControlServer {
             val writer = BufferedWriter(OutputStreamWriter(sock.getOutputStream(), Charsets.UTF_8))
             val session = ClientSession(sock, ip, writer)
             clients.add(session)
+            unackedPingSinceMs = 0L
+            ctrlMainHandler.post {
+                activeRouteModeState.value = inferredRoute
+                activeRemoteHostState.value = ip
+            }
             notifyStatus()
 
             sendRawToSession(session, JSONObject().apply {
@@ -365,6 +379,7 @@ internal object RemoteControlServer {
                                     val rtt = (nowMs - ts).coerceAtLeast(1L)
                                     lastRttMs = rtt
                                     lastPongRecvMs = nowMs
+                                    unackedPingSinceMs = 0L
                                     ctrlMainHandler.post { lastRttMsState.longValue = rtt }
                                 }
                             }
@@ -404,7 +419,18 @@ internal object RemoteControlServer {
     private fun removeClient(session: ClientSession) {
         if (clients.remove(session)) {
             runCatching { session.socket.close() }
-            if (clients.isEmpty()) { lastRttMs = -1L; lastPingSentMs = 0L; lastPongRecvMs = 0L; ctrlMainHandler.post { lastRttMsState.longValue = -1L; pcHasSelectionState.value = false } }
+            if (clients.isEmpty()) {
+                lastRttMs = -1L
+                lastPingSentMs = 0L
+                lastPongRecvMs = 0L
+                unackedPingSinceMs = 0L
+                ctrlMainHandler.post {
+                    lastRttMsState.longValue = -1L
+                    pcHasSelectionState.value = false
+                    activeRouteModeState.value = "OFFLINE"
+                    activeRemoteHostState.value = ""
+                }
+            }
             notifyStatus()
         }
     }
@@ -505,10 +531,11 @@ internal object RemoteControlServer {
         broadcastLine("{\"type\":\"mouse_btn\",\"btn\":\"$btn\",\"action\":\"$action\"}")
     }
 
-    fun sendStreamCmd(active: Boolean, mode: String, fps: Int = 30) {
+    fun sendStreamCmd(active: Boolean, mode: String, fps: Int = 30, jpegQuality: Int = 0) {
         if (clients.isEmpty()) return
         val f = fps.coerceIn(10, 60)
-        broadcastLine("{\"type\":\"stream_cmd\",\"active\":$active,\"mode\":\"$mode\",\"fps\":$f}")
+        val qPart = if (jpegQuality in 25..95) ",\"jpeg_q\":$jpegQuality" else ""
+        broadcastLine("{\"type\":\"stream_cmd\",\"active\":$active,\"mode\":\"$mode\",\"fps\":$f$qPart}")
     }
 
     fun sendSysCmd(cmd: String) {
@@ -542,31 +569,48 @@ internal object RemoteControlServer {
             if (!running.get()) break
             if (clients.isNotEmpty()) {
                 val now = System.currentTimeMillis()
-                if (lastPingSentMs > lastPongRecvMs && (now - lastPingSentMs) >= 1_000L) {
-                    val stalled = (now - lastPingSentMs).coerceAtMost(9999L)
-                    lastRttMs = stalled
-                    ctrlMainHandler.post { lastRttMsState.longValue = stalled }
+                if (unackedPingSinceMs > 0L) {
+                    val stalled = (now - unackedPingSinceMs).coerceAtMost(9999L)
+                    if (stalled >= 1_000L) {
+                        lastRttMs = stalled
+                        ctrlMainHandler.post { lastRttMsState.longValue = stalled }
+                    }
+                    // 超过 6.5 秒无心跳回包：判定为切网/休眠后的僵尸半开连接，自动断开并触发极速重连，再也不用清后台！
+                    if (stalled >= 6_500L) {
+                        clients.toList().forEach { removeClient(it) }
+                        RemoteStreamServer.kickReconnect()
+                        synchronized(reconnectWakeLock) { reconnectWakeLock.notifyAll() }
+                        continue
+                    }
+                } else {
+                    unackedPingSinceMs = now
                 }
                 lastPingSentMs = now
                 broadcastLine("{\"type\":\"rtt_ping\",\"ts\":$now}")
+            } else {
+                unackedPingSinceMs = 0L
             }
         }
     }
 
-    // 智能双路自动切换：同路由网段优先走低延迟局域网直连，跨路由/未检测到同网段时自动走默认流量/公网穿透线路
+    // 智能双路自动切换：
+    // 1) 检测到本地 Wi-Fi 时先用单 Socket 极速探测局域网低延迟直连（绝不锁死进程网络）
+    // 2) 出门用流量 / 开热点 / 外部 Wi-Fi 探测不到本地电脑时，自动切走系统默认流量/外网/异地组网线路
     private fun tryReverseConnect(host: String, port: Int, forceWifiLan: Boolean): Boolean {
         if (host.isEmpty() || host == "127.0.0.1") return false
         val sock = Socket()
         var handedOff = false
         runCatching {
             if (forceWifiLan) {
-                VpnBypassNet.ensureProcessBypassesVpn(appCtx)
-                VpnBypassNet.bindSocketDirect(appCtx, sock)
+                if (!VpnBypassNet.bindSocketDirect(appCtx, sock)) {
+                    runCatching { sock.close() }
+                    return false
+                }
             }
-            sock.connect(InetSocketAddress(host, port), if (forceWifiLan) 1_500 else 2_500)
+            sock.connect(InetSocketAddress(host, port), if (forceWifiLan) 900 else 2_500)
             if (clients.isEmpty()) {
                 handedOff = true
-                handleNewClient(sock)
+                handleNewClient(sock, if (forceWifiLan) "LAN" else "WAN")
             }
         }
         if (!handedOff) {
@@ -577,24 +621,39 @@ internal object RemoteControlServer {
 
     private fun runReverseConnectLoop() {
         while (running.get()) {
-            runCatching { Thread.sleep(2_800L) }
+            synchronized(reconnectWakeLock) {
+                runCatching { reconnectWakeLock.wait(2_200L) }
+            }
             if (!running.get()) break
             if (clients.isNotEmpty()) continue
             val prefs = appCtx?.getSharedPreferences("remote_hub_prefs", Context.MODE_PRIVATE) ?: continue
             val savedPcIp = prefs.getString("last_pc_ip", "")?.trim() ?: ""
             val pcIp = if (savedPcIp.isNotEmpty()) savedPcIp else "192.168.5.14"
             val rport = prefs.getInt("last_pc_rport", 8098)
-            // 1. 优先尝试固定局域网电脑直连（192.168.5.14 / 上次局域网 IP），直连不上再自动切数据流量
-            if (tryReverseConnect(pcIp, rport, true)) continue
-            if (pcIp != "192.168.5.14" && tryReverseConnect("192.168.5.14", rport, true)) continue
-            // 2. 不在同路由网段时，自动切走流量/系统默认路由（支持移动数据/公网穿透/异地组网）
-            val wanAddr = prefs.getString("wan_pc_addr", "")?.trim() ?: ""
-            if (wanAddr.isNotEmpty()) {
-                val parts = wanAddr.split(":")
-                val wh = parts[0].trim()
-                val wp = if (parts.size >= 2) (parts[1].trim().toIntOrNull() ?: rport) else rport
-                if (tryReverseConnect(wh, wp, false)) continue
+
+            // 1. 仅当存在本地 Wi-Fi 时，先 900ms 极速尝试局域网低延迟直连
+            if (VpnBypassNet.isLocalWifiActive(appCtx)) {
+                if (tryReverseConnect(pcIp, rport, true)) continue
+                if (pcIp != "192.168.5.14" && tryReverseConnect("192.168.5.14", rport, true)) continue
             }
+
+            // 2. 非本地 Wi-Fi（4G/5G 流量、手机热点、外部 Wi-Fi）或局域网直连不上 -> 自动走外网/流量/异地组网线路
+            val wanRaw = prefs.getString("wan_pc_addr", "")?.trim() ?: ""
+            if (wanRaw.isNotEmpty()) {
+                val entries = wanRaw.split(",", "\n", " ").map { it.trim() }.filter { it.isNotEmpty() }
+                var connectedWan = false
+                for (entry in entries) {
+                    val parts = entry.split(":")
+                    val wh = parts[0].trim()
+                    val wp = if (parts.size >= 2) (parts[1].trim().toIntOrNull() ?: rport) else rport
+                    if (tryReverseConnect(wh, wp, false)) {
+                        connectedWan = true
+                        break
+                    }
+                }
+                if (connectedWan) continue
+            }
+            // 3. 兜底尝试经由系统默认路由 / EasyTier / WireGuard / 热点网段直连目标 IP
             tryReverseConnect(pcIp, rport, false)
         }
     }
@@ -665,14 +724,30 @@ internal object RemoteStreamServer {
     val cursorNormYState = mutableFloatStateOf(0.5f)
     val cursorShapeState = mutableIntStateOf(0)
     val currentFpsState = mutableIntStateOf(0)
+    val currentKbpsState = mutableIntStateOf(0)
     val streamWidthState = mutableIntStateOf(16)
     val streamHeightState = mutableIntStateOf(9)
+
+    fun ensureStarted() {
+        val ss = serverSocket
+        if (!running.get() || ss == null || ss.isClosed) {
+            running.set(false)
+            runCatching { ss?.close() }
+            serverSocket = null
+            start()
+        }
+    }
 
     fun kickReconnect() {
         val old = activeStreamSocket
         activeStreamSocket = null
+        lastFrameAtMs = 0L
         if (old != null) {
             runCatching { old.close() }
+        }
+        mainHandler.post {
+            currentFpsState.intValue = 0
+            currentKbpsState.intValue = 0
         }
     }
 
@@ -780,6 +855,8 @@ internal object RemoteStreamServer {
                 sock.soTimeout = 4_000
                 val dis = DataInputStream(sock.getInputStream())
                 val os = sock.getOutputStream()
+                var bytesInWindow = 0L
+                var bwWindowStart = System.currentTimeMillis()
                 while (running.get() && !sock.isClosed) {
                     val jpegLen = dis.readInt()
                     val frameW = dis.readUnsignedShort()
@@ -789,6 +866,15 @@ internal object RemoteStreamServer {
                     if (jpegLen <= 0 || jpegLen > 8 * 1024 * 1024) break
                     val buf = ByteArray(jpegLen)
                     dis.readFully(buf, 0, jpegLen)
+                    bytesInWindow += (jpegLen + 12)
+                    val bwNow = System.currentTimeMillis()
+                    val bwElapsed = bwNow - bwWindowStart
+                    if (bwElapsed >= 1_000L) {
+                        val kbps = ((bytesInWindow * 1000L) / (bwElapsed * 1024L)).toInt().coerceAtLeast(0)
+                        bytesInWindow = 0L
+                        bwWindowStart = bwNow
+                        mainHandler.post { currentKbpsState.intValue = kbps }
+                    }
 
                     runCatching {
                         os.write(1)
@@ -804,6 +890,7 @@ internal object RemoteStreamServer {
             streamAlive.set(false)
             synchronized(mailLock) { mailLock.notifyAll() }
             runCatching { sock.close() }
+            mainHandler.post { currentKbpsState.intValue = 0 }
         }, "RemoteHub-Stream-Reader").start()
     }
 }
