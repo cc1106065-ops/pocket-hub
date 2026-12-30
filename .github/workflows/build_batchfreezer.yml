@@ -7,6 +7,9 @@ on:
       - '.github/workflows/build_batchfreezer.yml'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -27,12 +30,40 @@ jobs:
         with:
           gradle-version: '8.5'
 
-      - name: Build Debug APK
+      - name: Build Signed Release APK
         working-directory: batchfreezer
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleRelease --no-daemon
+
+      - name: Prepare Release Assets & Version JSON
+        run: |
+          VER_CODE=$(grep -oE 'versionCode[[:space:]]+[0-9]+' batchfreezer/app/build.gradle | awk '{print $2}' | head -n1)
+          VER_NAME=$(grep -oE 'versionName[[:space:]]+"[^"]+"' batchfreezer/app/build.gradle | cut -d'"' -f2 | head -n1)
+          mkdir -p dist
+          cp batchfreezer/app/build/outputs/apk/release/app-release.apk dist/BatchFreezer-release.apk
+          cat > dist/batchfreezer_version.json <<EOF
+          {
+            "versionCode": ${VER_CODE},
+            "versionName": "${VER_NAME}",
+            "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/BatchFreezer-release.apk",
+            "changelog": "批量冰屋 v${VER_NAME}（支持固定签名覆盖升级、内置 OTA 自动检查更新与 Root 一键静默安装）"
+          }
+          EOF
+          cat dist/batchfreezer_version.json
+
+      - name: Publish to Latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          LATEST_TAG=$(gh release list --limit 1 --json tagName -q '.[0].tagName' || true)
+          if [ -z "$LATEST_TAG" ]; then
+            LATEST_TAG="v1.0-latest"
+            gh release create "$LATEST_TAG" dist/BatchFreezer-release.apk dist/batchfreezer_version.json               --title "PocketHub Latest Releases"               --notes "Auto-published builds including BatchFreezer"
+          else
+            gh release upload "$LATEST_TAG" dist/BatchFreezer-release.apk dist/batchfreezer_version.json --clobber
+          fi
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BatchFreezer-v1.0.2-debug
-          path: batchfreezer/app/build/outputs/apk/debug/app-debug.apk
+          name: BatchFreezer-release-apk
+          path: dist/BatchFreezer-release.apk

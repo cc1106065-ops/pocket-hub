@@ -62,6 +62,8 @@ public final class MainActivity extends Activity {
     private Button btnBatchFreeze;
     private Button btnBatchUnfreeze;
     private Button btnBatchOpen;
+    private Button btnOta;
+    private OtaUpdater.UpdateInfo pendingUpdate;
 
     private final Runnable pinNextRunnable = new Runnable() {
         @Override
@@ -90,6 +92,9 @@ public final class MainActivity extends Activity {
             }
         });
         refreshAppsAsync();
+        uiHandler.postDelayed(new Runnable() {
+            @Override public void run() { checkForUpdates(true); }
+        }, 1600L);
     }
 
     @Override
@@ -126,7 +131,7 @@ public final class MainActivity extends Activity {
         titleBox.setOrientation(LinearLayout.VERTICAL);
 
         TextView lblTitle = new TextView(this);
-        lblTitle.setText("批量冰屋 · 快捷方式");
+        lblTitle.setText("批量冰屋 v" + OtaUpdater.getLocalVersionName(this));
         lblTitle.setTextColor(0xFFF8FAFC);
         lblTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
         lblTitle.getPaint().setFakeBoldText(true);
@@ -153,6 +158,21 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams fsLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
         fsLp.rightMargin = dp(6);
         header.addView(btnFreezeShortcut, fsLp);
+
+        btnOta = makeSmallBtn("查更新", 0xFF0F766E);
+        btnOta.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (pendingUpdate != null) {
+                    promptInstallUpdate(pendingUpdate);
+                } else {
+                    checkForUpdates(false);
+                }
+            }
+        });
+        LinearLayout.LayoutParams otaLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
+        otaLp.rightMargin = dp(6);
+        header.addView(btnOta, otaLp);
 
         Button btnRefresh = makeSmallBtn("刷新", 0xFF0284C7);
         btnRefresh.setOnClickListener(new View.OnClickListener() {
@@ -588,6 +608,61 @@ public final class MainActivity extends Activity {
         String comp = ShortcutHelper.resolveComponentShort(this, entry.pkg);
         if (comp.length() > 0) sc.putExtra(ShortcutHelper.EXTRA_COMPONENT, comp);
         startActivity(sc);
+    }
+
+    private void checkForUpdates(final boolean silent) {
+        if (!silent) {
+            Toast.makeText(this, "正在检查新版本...", Toast.LENGTH_SHORT).show();
+        }
+        OtaUpdater.checkAsync(this, new OtaUpdater.CheckCallback() {
+            @Override
+            public void onResult(OtaUpdater.UpdateInfo info, boolean hasUpdate, String error) {
+                if (error != null) {
+                    if (!silent) Toast.makeText(MainActivity.this, "检查更新失败：" + error, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (hasUpdate && info != null) {
+                    pendingUpdate = info;
+                    if (btnOta != null) {
+                        btnOta.setText("升v" + info.versionName);
+                        btnOta.setBackground(roundBg(0xFFD97706, 7f));
+                    }
+                    promptInstallUpdate(info);
+                } else if (!silent) {
+                    Toast.makeText(MainActivity.this,
+                            "当前已是最新版 v" + OtaUpdater.getLocalVersionName(MainActivity.this),
+                            Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+    }
+
+    private void promptInstallUpdate(final OtaUpdater.UpdateInfo info) {
+        String msg = "发现新版本：v" + info.versionName + " (Code " + info.versionCode + ")\n"
+                + (info.changelog != null && info.changelog.length() > 0 ? info.changelog : "优化性能与体验")
+                + "\n\n已配置固定签名，可直接 Root 一键静默覆盖升级（保留桌面快捷方式）。";
+        new AlertDialog.Builder(this)
+                .setTitle("发现新版本")
+                .setMessage(msg)
+                .setPositiveButton("立即升级", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        OtaUpdater.downloadAndRootInstall(MainActivity.this, info, new OtaUpdater.DownloadCallback() {
+                            @Override
+                            public void onProgress(int pct, String status) {
+                                lblSubtitle.setText(status);
+                            }
+
+                            @Override
+                            public void onFinished(boolean success, String message) {
+                                lblSubtitle.setText(message);
+                                Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton("稍后", null)
+                .show();
     }
 
     private void saveManagedPackages(List<String> pkgs, boolean add) {
