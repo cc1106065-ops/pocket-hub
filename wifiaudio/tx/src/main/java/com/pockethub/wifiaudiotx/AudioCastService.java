@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioPlaybackCaptureConfiguration;
 import android.media.AudioRecord;
 import android.media.projection.MediaProjection;
@@ -55,6 +56,7 @@ public final class AudioCastService extends Service {
 
     private static volatile CastListener listener;
     private static volatile boolean casting = false;
+    private static volatile boolean syncVolume = true;
     private static volatile int lastLight = LIGHT_RED;
     private static volatile String lastStatus = "未连接小破手机音响";
 
@@ -71,6 +73,14 @@ public final class AudioCastService extends Service {
 
     public static boolean isCasting() {
         return casting;
+    }
+
+    public static boolean isSyncVolume() {
+        return syncVolume;
+    }
+
+    public static void setSyncVolume(boolean en) {
+        syncVolume = en;
     }
 
     private static void emit(String s, boolean act, int light) {
@@ -201,14 +211,47 @@ public final class AudioCastService extends Service {
                             .build();
                     recorder.startRecording();
 
+                    AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                    int maxVol = (am != null) ? Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)) : 15;
+                    float curGain = 1.0f;
+                    long lastVolCheck = 0L;
+                    float targetGain = 1.0f;
+
                     byte[] tmp = new byte[packetBytes];
                     while (running.get()) {
                         int n = recorder.read(tmp, 0, tmp.length);
                         if (n > 0) {
                             int aligned = (n / frameBytes) * frameBytes;
                             if (aligned <= 0) continue;
+                            long now = System.currentTimeMillis();
+                            if (now - lastVolCheck >= 80L) {
+                                lastVolCheck = now;
+                                if (syncVolume && am != null) {
+                                    int curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                                    if (curVol <= 0) {
+                                        targetGain = 0.0f;
+                                    } else {
+                                        float ratio = (float) curVol / (float) maxVol;
+                                        targetGain = (float) Math.pow(ratio, 1.5);
+                                    }
+                                } else {
+                                    targetGain = 1.0f;
+                                }
+                            }
                             byte[] copy = new byte[aligned];
-                            System.arraycopy(tmp, 0, copy, 0, aligned);
+                            if (curGain == 1.0f && targetGain == 1.0f) {
+                                System.arraycopy(tmp, 0, copy, 0, aligned);
+                            } else {
+                                for (int off = 0; off + 1 < aligned; off += 2) {
+                                    curGain += (targetGain - curGain) * 0.004f;
+                                    int s = (tmp[off + 1] << 8) | (tmp[off] & 0xFF);
+                                    int scaled = (int) (s * curGain);
+                                    if (scaled > 32767) scaled = 32767;
+                                    else if (scaled < -32768) scaled = -32768;
+                                    copy[off] = (byte) (scaled & 0xFF);
+                                    copy[off + 1] = (byte) ((scaled >> 8) & 0xFF);
+                                }
+                            }
                             while (!txQueue.offer(copy)) {
                                 txQueue.poll();
                             }

@@ -32,7 +32,7 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * RetroAudioRx v1.0.2 (Android 2.3.5+ API 9)
+ * RetroAudioRx v1.0.3 (Android 2.3.5+ API 9)
  * - Dual-thread RingBuffer jitter buffer + strict PCM frame alignment + overflow drop + anti-pop
  * - Built-in 20-band 0.1dB Graphic EQ (Eq20Engine) persisted on device
  * - Traffic Light state (RED=stopped, YELLOW=waiting, GREEN=streaming)
@@ -347,7 +347,7 @@ public final class AudioRxService extends Service {
             html.append("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>")
                 .append("<title>RetroAudioRx OTA & 20段EQ</title>")
                 .append("<style>body{background:#0b1220;color:#e2e8f0;font-family:sans-serif;padding:14px}button{padding:8px 12px;margin:4px;border:0;border-radius:6px;background:#0284c7;color:#fff}</style></head><body>")
-                .append("<h3>小破手机无线无损音响 v1.0.2</h3>")
+                .append("<h3>小破手机无线无损音响 v1.0.3</h3>")
                 .append("<p>状态：").append(lastState).append("</p>")
                 .append("<h4>1. 无 SD 卡一键 OTA 更新</h4>")
                 .append("<input type='file' id='f' accept='.apk'/><button onclick='up()'>上传并安装</button><div id='st'></div>")

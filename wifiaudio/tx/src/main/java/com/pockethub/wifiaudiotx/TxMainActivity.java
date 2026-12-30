@@ -78,6 +78,7 @@ public final class TxMainActivity extends Activity {
     private Button[] qBtns = new Button[4];
     private Button[] bBtns = new Button[3];
     private Button btnCast;
+    private Button btnVolSync;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -88,6 +89,7 @@ public final class TxMainActivity extends Activity {
         bufIdx = prefs.getInt("b_idx", 1);
         if (bufIdx < 0 || bufIdx >= BUF_MS.length) bufIdx = 1;
         discoveredTarget = prefs.getString("last_ip", "");
+        AudioCastService.setSyncVolume(prefs.getBoolean("sync_vol", true));
 
         buildUi();
         AudioCastService.setListener(new AudioCastService.CastListener() {
@@ -156,7 +158,7 @@ public final class TxMainActivity extends Activity {
         topRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView title = new TextView(this);
-        title.setText("无线无损音响 · 发射端 v1.0.2");
+        title.setText("无线无损音响 · 发射端 v1.0.3");
         title.setTextColor(0xFFF8FAFC);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
         title.getPaint().setFakeBoldText(true);
@@ -333,6 +335,23 @@ public final class TxMainActivity extends Activity {
         }
         root.addView(bRow);
 
+        btnVolSync = new Button(this);
+        btnVolSync.setTextColor(0xFFFFFFFF);
+        btnVolSync.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        btnVolSync.setAllCaps(false);
+        btnVolSync.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                boolean next = !AudioCastService.isSyncVolume();
+                AudioCastService.setSyncVolume(next);
+                prefs.edit().putBoolean("sync_vol", next).apply();
+                updateOptionStyles();
+            }
+        });
+        LinearLayout.LayoutParams vsLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38));
+        vsLp.topMargin = dp(10);
+        root.addView(btnVolSync, vsLp);
+
         TextView tip = new TextView(this);
         tip.setText("免输IP说明：自动双引擎发现（UDP全网卡广播 + TCP直连快扫，穿透代理限制）。不限 Wi-Fi / 手机热点 / 流量组网。红灯=未连，黄灯=连接中，绿灯=正在传输。");
         tip.setTextColor(0xFF64748B);
@@ -352,6 +371,11 @@ public final class TxMainActivity extends Activity {
         }
         for (int i = 0; i < bBtns.length; i++) {
             bBtns[i].setBackground(roundBg(i == bufIdx ? 0xFF0F766E : 0xFF1E293B, 8f));
+        }
+        if (btnVolSync != null) {
+            boolean sv = AudioCastService.isSyncVolume();
+            btnVolSync.setText(sv ? "音量跟随本机按键：已开启（按音量键同步调音响）" : "音量跟随本机按键：已关闭（固定满音量推流）");
+            btnVolSync.setBackground(roundBg(sv ? 0xFF0F766E : 0xFF334155, 8f));
         }
     }
 

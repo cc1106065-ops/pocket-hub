@@ -114,7 +114,7 @@ public final class RxMainActivity extends Activity {
         topRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView title = new TextView(this);
-        title.setText("小破手机无损音响 v1.0.2");
+        title.setText("小破手机无损音响 v1.0.3");
         title.setTextColor(0xFFF8FAFC);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         title.getPaint().setFakeBoldText(true);

@@ -48,7 +48,7 @@ jobs:
           # --- 2. Build WiFiAudioTx (主力机 Android 10+, v1+v2+v3 sign) ---
           mkdir -p wifiaudio/build/tx/gen wifiaudio/build/tx/obj wifiaudio/build/tx/apk
           "$BUILD_TOOLS/aapt2" compile --dir wifiaudio/tx/src/main/res -o wifiaudio/build/tx/res.zip
-          "$BUILD_TOOLS/aapt2" link             -I "$PLATFORM_JAR"             --manifest wifiaudio/tx/src/main/AndroidManifest.xml             --java wifiaudio/build/tx/gen             --min-sdk-version 29             --target-sdk-version 34             --version-code 3             --version-name "1.0.2"             -o wifiaudio/build/tx/apk/unsigned.apk             wifiaudio/build/tx/res.zip
+          "$BUILD_TOOLS/aapt2" link             -I "$PLATFORM_JAR"             --manifest wifiaudio/tx/src/main/AndroidManifest.xml             --java wifiaudio/build/tx/gen             --min-sdk-version 29             --target-sdk-version 34             --version-code 4             --version-name "1.0.3"             -o wifiaudio/build/tx/apk/unsigned.apk             wifiaudio/build/tx/res.zip
           find wifiaudio/tx/src/main/java wifiaudio/build/tx/gen -name "*.java" > wifiaudio/build/tx/sources.txt
           javac --release 8 -encoding UTF-8 -classpath "$PLATFORM_JAR" -d wifiaudio/build/tx/obj @wifiaudio/build/tx/sources.txt
           "$BUILD_TOOLS/d8" --min-api 29 --release --output wifiaudio/build/tx/apk --lib "$PLATFORM_JAR" $(find wifiaudio/build/tx/obj -name "*.class")
