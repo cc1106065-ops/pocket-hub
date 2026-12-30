@@ -14,40 +14,56 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v3
-        with:
-          gradle-version: '8.5'
-
-      - name: Build Signed Release APK
-        working-directory: batchfreezer
-        run: gradle assembleRelease --no-daemon
-
-      - name: Prepare Release Assets & Version JSON
+      - name: Build & Sign BatchFreezer Release APK (Direct Android SDK)
         run: |
-          VER_CODE=$(grep -oE 'versionCode[[:space:]]+[0-9]+' batchfreezer/app/build.gradle | awk '{print $2}' | head -n1)
-          VER_NAME=$(grep -oE 'versionName[[:space:]]+"[^"]+"' batchfreezer/app/build.gradle | cut -d'"' -f2 | head -n1)
-          mkdir -p dist
-          cp batchfreezer/app/build/outputs/apk/release/app-release.apk dist/BatchFreezer-release.apk
+          set -euo pipefail
+          VER_CODE=$(grep -oE 'android:versionCode="[0-9]+"' batchfreezer/app/src/main/AndroidManifest.xml | grep -oE '[0-9]+' | head -n 1)
+          VER_NAME=$(grep -oE 'android:versionName="[^"]+"' batchfreezer/app/src/main/AndroidManifest.xml | sed -E 's/.*"([^"]+)".*/\1/' | head -n 1)
+          echo "Building BatchFreezer v${VER_NAME} (code ${VER_CODE})..."
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS=$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          PLATFORM_JAR=$(ls -d "$SDK_ROOT"/platforms/android-*/android.jar | sort -V | tail -n 1)
+          echo "Using BUILD_TOOLS=$BUILD_TOOLS"
+          echo "Using PLATFORM_JAR=$PLATFORM_JAR"
+
+          rm -rf batchfreezer/build dist
+          mkdir -p batchfreezer/build/gen batchfreezer/build/obj batchfreezer/build/apk dist
+
+          "$BUILD_TOOLS/aapt2" compile --dir batchfreezer/app/src/main/res -o batchfreezer/build/res.zip
+          "$BUILD_TOOLS/aapt2" link             -I "$PLATFORM_JAR"             --manifest batchfreezer/app/src/main/AndroidManifest.xml             --java batchfreezer/build/gen             --min-sdk-version 23             --target-sdk-version 34             --version-code "$VER_CODE"             --version-name "$VER_NAME"             -o batchfreezer/build/apk/unsigned.apk             batchfreezer/build/res.zip
+
+          find batchfreezer/app/src/main/java batchfreezer/build/gen -name "*.java" > batchfreezer/build/sources.txt
+          javac --release 8 -encoding UTF-8             -classpath "$PLATFORM_JAR"             -d batchfreezer/build/obj             @batchfreezer/build/sources.txt
+
+          CLASS_FILES=$(find batchfreezer/build/obj -name "*.class")
+          "$BUILD_TOOLS/d8" --min-api 23 --release --output batchfreezer/build/apk --lib "$PLATFORM_JAR" $CLASS_FILES
+
+          (cd batchfreezer/build/apk && zip -u unsigned.apk classes.dex)
+          "$BUILD_TOOLS/zipalign" -f 4 batchfreezer/build/apk/unsigned.apk batchfreezer/build/apk/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" sign             --ks batchfreezer/app/batchfreezer.jks             --ks-pass pass:pockethub2026             --key-pass pass:pockethub2026             --ks-key-alias batchfreezer             --v1-signing-enabled true             --v2-signing-enabled true             --v3-signing-enabled true             --out dist/BatchFreezer-release.apk             batchfreezer/build/apk/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify --verbose dist/BatchFreezer-release.apk
+
           cat > dist/batchfreezer_version.json <<EOF
           {
             "versionCode": ${VER_CODE},
             "versionName": "${VER_NAME}",
             "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/BatchFreezer-release.apk",
-            "changelog": "批量冰屋 v${VER_NAME}（支持固定签名覆盖升级、内置 OTA 自动检查更新与 Root 一键静默安装）"
+            "changelog": "批量冰屋 v${VER_NAME}（多选批量建快捷方式、常驻Root秒开、内置OTA一键自动升级）"
           }
           EOF
+          ls -lh dist/BatchFreezer-release.apk dist/batchfreezer_version.json
           cat dist/batchfreezer_version.json
 
       - name: Publish to Latest GitHub Release
