@@ -19,12 +19,28 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.Proxy;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class TxMainActivity extends Activity {
@@ -32,7 +48,6 @@ public final class TxMainActivity extends Activity {
     private static final int REQ_MEDIA_PROJ = 202;
     private static final String PREFS = "wifiaudio_tx_prefs";
 
-    // 4 档可选音质模式（全部为无压缩 Linear PCM，原装音质直出）
     private static final String[] QUALITY_NAMES = {
             "母带无损 (48kHz 立体声 · 192KB/s)",
             "CD 无损 (44.1kHz 立体声 · 176KB/s · 听FLAC推荐)",
@@ -49,11 +64,16 @@ public final class TxMainActivity extends Activity {
     private final AtomicBoolean scanning = new AtomicBoolean(false);
     private SharedPreferences prefs;
 
-    private int qualityIdx = 1; // 默认 CD 无损 44.1kHz 立体声
-    private int bufIdx = 1;     // 默认 120ms 均衡缓冲
+    private int qualityIdx = 1;
+    private int bufIdx = 1;
+    private String discoveredTarget = "";
 
+    private View lampRed;
+    private View lampYellow;
+    private View lampGreen;
     private TextView lblStatus;
     private TextView lblFound;
+    private LinearLayout manualBox;
     private EditText edtIp;
     private Button[] qBtns = new Button[4];
     private Button[] bBtns = new Button[3];
@@ -67,23 +87,27 @@ public final class TxMainActivity extends Activity {
         if (qualityIdx < 0 || qualityIdx >= QUALITY_RATES.length) qualityIdx = 1;
         bufIdx = prefs.getInt("b_idx", 1);
         if (bufIdx < 0 || bufIdx >= BUF_MS.length) bufIdx = 1;
+        discoveredTarget = prefs.getString("last_ip", "");
 
         buildUi();
         AudioCastService.setListener(new AudioCastService.CastListener() {
             @Override
-            public void onCastStatus(final String status, final boolean active) {
+            public void onCastStatus(final String status, final boolean active, final int lightState) {
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
+                        updateTrafficLight(lightState);
                         lblStatus.setText(status);
-                        lblStatus.setTextColor(active ? 0xFF34D399 : 0xFF94A3B8);
+                        int c = (lightState == AudioCastService.LIGHT_GREEN) ? 0xFF34D399
+                                : (lightState == AudioCastService.LIGHT_YELLOW ? 0xFFFBBF24 : 0xFFF87171);
+                        lblStatus.setTextColor(c);
                         btnCast.setText(active ? "断开小破手机音响" : "一键连接并投放音频");
                         btnCast.setBackground(roundBg(active ? 0xFFDC2626 : 0xFF059669, 10f));
                     }
                 });
             }
         });
-        startDiscoveryScan();
+        startAutoDiscovery();
     }
 
     @Override
@@ -104,66 +128,149 @@ public final class TxMainActivity extends Activity {
         return d;
     }
 
+    private GradientDrawable circleBg(int color) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(color);
+        return d;
+    }
+
+    private void updateTrafficLight(int lightState) {
+        if (lampRed == null) return;
+        lampRed.setBackground(circleBg(lightState == AudioCastService.LIGHT_RED ? 0xFFEF4444 : 0xFF3B1519));
+        lampYellow.setBackground(circleBg(lightState == AudioCastService.LIGHT_YELLOW ? 0xFFFACC15 : 0xFF3B3314));
+        lampGreen.setBackground(circleBg(lightState == AudioCastService.LIGHT_GREEN ? 0xFF22C55E : 0xFF143523));
+    }
+
     private void buildUi() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(0xFF0B1220);
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFF0B1220);
-        root.setPadding(dp(14), dp(16), dp(14), dp(16));
+        root.setPadding(dp(14), dp(16), dp(14), dp(20));
+
+        // Top Title + Traffic Light
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView title = new TextView(this);
-        title.setText("无线无损音响 · 主力机发射端 v1.0.0");
+        title.setText("无线无损音响 · 发射端 v1.0.2");
         title.setTextColor(0xFFF8FAFC);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
         title.getPaint().setFakeBoldText(true);
-        root.addView(title);
+        topRow.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout tlBox = new LinearLayout(this);
+        tlBox.setOrientation(LinearLayout.HORIZONTAL);
+        tlBox.setGravity(Gravity.CENTER_VERTICAL);
+        tlBox.setBackground(roundBg(0xFF1E293B, 14f));
+        tlBox.setPadding(dp(8), dp(5), dp(8), dp(5));
+        lampRed = new View(this);
+        lampYellow = new View(this);
+        lampGreen = new View(this);
+        LinearLayout.LayoutParams lpLamp = new LinearLayout.LayoutParams(dp(14), dp(14));
+        lpLamp.setMargins(dp(3), 0, dp(3), 0);
+        tlBox.addView(lampRed, lpLamp);
+        tlBox.addView(lampYellow, lpLamp);
+        tlBox.addView(lampGreen, lpLamp);
+        topRow.addView(tlBox);
+        root.addView(topRow);
 
         lblStatus = new TextView(this);
         lblStatus.setText("未连接小破手机音响");
-        lblStatus.setTextColor(0xFF94A3B8);
+        lblStatus.setTextColor(0xFFF87171);
         lblStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        lblStatus.setPadding(0, dp(6), 0, dp(12));
+        lblStatus.setPadding(0, dp(6), 0, dp(8));
         root.addView(lblStatus);
 
-        // Auto-discovery + IP row
+        // Zero-IP Auto-Discovery card
+        LinearLayout discRow = new LinearLayout(this);
+        discRow.setOrientation(LinearLayout.HORIZONTAL);
+        discRow.setGravity(Gravity.CENTER_VERTICAL);
+        discRow.setBackground(roundBg(0xFF131F33, 8f));
+        discRow.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams drLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        drLp.bottomMargin = dp(8);
+
         lblFound = new TextView(this);
-        lblFound.setText("正在局域网自动搜索小破手机接收端...");
+        lblFound.setText("正在全自动搜索小破手机（无需输入IP）...");
         lblFound.setTextColor(0xFF38BDF8);
         lblFound.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        root.addView(lblFound);
-
-        LinearLayout ipRow = new LinearLayout(this);
-        ipRow.setOrientation(LinearLayout.HORIZONTAL);
-        ipRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams irLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        irLp.setMargins(0, dp(6), 0, dp(14));
-
-        edtIp = new EditText(this);
-        edtIp.setHint("小破手机 IP（自动填入或手动输入）");
-        edtIp.setHintTextColor(0xFF64748B);
-        edtIp.setTextColor(0xFFF1F5F9);
-        edtIp.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        edtIp.setSingleLine(true);
-        edtIp.setBackground(roundBg(0xFF1E293B, 8f));
-        edtIp.setPadding(dp(12), dp(10), dp(12), dp(10));
-        edtIp.setText(prefs.getString("last_ip", ""));
-        ipRow.addView(edtIp, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        discRow.addView(lblFound, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         Button btnScan = new Button(this);
-        btnScan.setText("重新搜索");
+        btnScan.setText("重搜");
         btnScan.setTextColor(0xFFFFFFFF);
-        btnScan.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        btnScan.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         btnScan.setAllCaps(false);
-        btnScan.setBackground(roundBg(0xFF0284C7, 8f));
-        btnScan.setPadding(dp(12), 0, dp(12), 0);
+        btnScan.setBackground(roundBg(0xFF0284C7, 6f));
+        btnScan.setPadding(dp(10), 0, dp(10), 0);
         btnScan.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { startDiscoveryScan(); }
+            @Override public void onClick(View v) { startAutoDiscovery(); }
         });
-        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
-        scLp.leftMargin = dp(8);
-        ipRow.addView(btnScan, scLp);
-        root.addView(ipRow, irLp);
+        discRow.addView(btnScan, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
 
-        // Sound quality selector
+        Button btnAdv = new Button(this);
+        btnAdv.setText("手动");
+        btnAdv.setTextColor(0xFFCBD5E1);
+        btnAdv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        btnAdv.setAllCaps(false);
+        btnAdv.setBackground(roundBg(0xFF334155, 6f));
+        btnAdv.setPadding(dp(10), 0, dp(10), 0);
+        btnAdv.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                manualBox.setVisibility(manualBox.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+            }
+        });
+        LinearLayout.LayoutParams advLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        advLp.leftMargin = dp(6);
+        discRow.addView(btnAdv, advLp);
+        root.addView(discRow, drLp);
+
+        // Collapsible manual address box (hidden by default so user never needs to type IP)
+        manualBox = new LinearLayout(this);
+        manualBox.setOrientation(LinearLayout.HORIZONTAL);
+        manualBox.setVisibility(View.GONE);
+        LinearLayout.LayoutParams mbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mbLp.bottomMargin = dp(10);
+
+        edtIp = new EditText(this);
+        edtIp.setHint("可选：手动填 IP 或 穿透域名:端口");
+        edtIp.setHintTextColor(0xFF64748B);
+        edtIp.setTextColor(0xFFF1F5F9);
+        edtIp.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        edtIp.setSingleLine(true);
+        edtIp.setBackground(roundBg(0xFF1E293B, 8f));
+        edtIp.setPadding(dp(10), dp(8), dp(10), dp(8));
+        edtIp.setText(discoveredTarget);
+        manualBox.addView(edtIp, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(manualBox, mbLp);
+
+        // Main connect/disconnect button placed prominently
+        btnCast = new Button(this);
+        btnCast.setText("一键连接并投放音频");
+        btnCast.setTextColor(0xFFFFFFFF);
+        btnCast.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        btnCast.getPaint().setFakeBoldText(true);
+        btnCast.setAllCaps(false);
+        btnCast.setBackground(roundBg(0xFF059669, 10f));
+        btnCast.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (AudioCastService.isCasting()) {
+                    stopService(new Intent(TxMainActivity.this, AudioCastService.class));
+                } else {
+                    beginCastFlow();
+                }
+            }
+        });
+        LinearLayout.LayoutParams castLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
+        castLp.bottomMargin = dp(16);
+        root.addView(btnCast, castLp);
+
         TextView qHeader = new TextView(this);
         qHeader.setText("选择音质模式（无压缩 PCM 直出，无蓝牙损耗）");
         qHeader.setTextColor(0xFFE2E8F0);
@@ -195,7 +302,6 @@ public final class TxMainActivity extends Activity {
             root.addView(b, lp);
         }
 
-        // Latency / buffer selector
         TextView bHeader = new TextView(this);
         bHeader.setText("接收端缓冲延迟（听歌推荐 120ms，看视频选 60ms）");
         bHeader.setTextColor(0xFFE2E8F0);
@@ -225,39 +331,19 @@ public final class TxMainActivity extends Activity {
             bBtns[i] = b;
             bRow.addView(b, lp);
         }
-        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        brLp.bottomMargin = dp(18);
-        root.addView(bRow, brLp);
-
-        // Main connect/disconnect button
-        btnCast = new Button(this);
-        btnCast.setText("一键连接并投放音频");
-        btnCast.setTextColor(0xFFFFFFFF);
-        btnCast.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
-        btnCast.getPaint().setFakeBoldText(true);
-        btnCast.setAllCaps(false);
-        btnCast.setBackground(roundBg(0xFF059669, 10f));
-        btnCast.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (AudioCastService.isCasting()) {
-                    stopService(new Intent(TxMainActivity.this, AudioCastService.class));
-                } else {
-                    beginCastFlow();
-                }
-            }
-        });
-        root.addView(btnCast, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        root.addView(bRow);
 
         TextView tip = new TextView(this);
-        tip.setText("说明：首次点击会弹出系统「立即开始」音频共享授权，同意后即可投放任意音乐播放器（FLAC/网易云/QQ音乐/B站等）的声音到小破手机 3.5mm 音响，息屏也可持续播放。");
+        tip.setText("免输IP说明：自动双引擎发现（UDP全网卡广播 + TCP直连快扫，穿透代理限制）。不限 Wi-Fi / 手机热点 / 流量组网。红灯=未连，黄灯=连接中，绿灯=正在传输。");
         tip.setTextColor(0xFF64748B);
         tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         tip.setPadding(0, dp(14), 0, 0);
         root.addView(tip);
 
-        setContentView(root);
+        scroll.addView(root);
+        setContentView(scroll);
         updateOptionStyles();
+        updateTrafficLight(AudioCastService.LIGHT_RED);
     }
 
     private void updateOptionStyles() {
@@ -269,71 +355,187 @@ public final class TxMainActivity extends Activity {
         }
     }
 
-    private void startDiscoveryScan() {
+    private void onReceiverFound(final String ip, final String model) {
         scanning.set(false);
-        lblFound.setText("正在局域网搜索小破手机接收端...");
+        discoveredTarget = ip;
+        prefs.edit().putString("last_ip", ip).apply();
+        ui.post(new Runnable() {
+            @Override
+            public void run() {
+                edtIp.setText(ip);
+                lblFound.setText("已自动锁定：" + model + " (" + ip + ")");
+                lblFound.setTextColor(0xFF34D399);
+            }
+        });
+    }
+
+    /** Dual-engine zero-IP auto-discovery: Tier 1 UDP multi-NIC broadcast -> Tier 2 fast TCP :18292/ping scan. */
+    private void startAutoDiscovery() {
+        scanning.set(false);
+        lblFound.setText("正在全自动搜索小破手机（无需输入IP）...");
+        lblFound.setTextColor(0xFF38BDF8);
         scanning.set(true);
+
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
+                // Tier 0: Quick verify last saved IP first (instant if unchanged)
+                String saved = prefs.getString("last_ip", "").trim();
+                if (saved.length() > 0 && saved.indexOf(':') < 0) {
+                    String model = probeTcpPing(saved, 450);
+                    if (model != null) {
+                        onReceiverFound(saved, model);
+                        return;
+                    }
+                }
+
+                // Tier 1: Multi-interface UDP broadcast discovery (~1.6s)
                 DatagramSocket ds = null;
                 try {
                     ds = new DatagramSocket();
                     ds.setBroadcast(true);
-                    ds.setSoTimeout(1200);
+                    ds.setSoTimeout(800);
                     byte[] ask = "WHOIS_RETRO_AUDIO".getBytes("UTF-8");
                     byte[] buf = new byte[256];
-                    for (int attempt = 0; attempt < 5 && scanning.get(); attempt++) {
+                    for (int attempt = 0; attempt < 2 && scanning.get(); attempt++) {
                         try {
-                            DatagramPacket p = new DatagramPacket(ask, ask.length, InetAddress.getByName("255.255.255.255"), 18290);
-                            ds.send(p);
+                            ds.send(new DatagramPacket(ask, ask.length, InetAddress.getByName("255.255.255.255"), 18290));
+                            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                            while (ifaces != null && ifaces.hasMoreElements()) {
+                                NetworkInterface ni = ifaces.nextElement();
+                                if (!ni.isUp() || ni.isLoopback()) continue;
+                                List<InterfaceAddress> list = ni.getInterfaceAddresses();
+                                for (int k = 0; k < list.size(); k++) {
+                                    InetAddress bcast = list.get(k).getBroadcast();
+                                    if (bcast != null) {
+                                        try { ds.send(new DatagramPacket(ask, ask.length, bcast, 18290)); } catch (Throwable ignored) {}
+                                    }
+                                }
+                            }
                             DatagramPacket rx = new DatagramPacket(buf, buf.length);
                             ds.receive(rx);
                             String s = new String(rx.getData(), 0, rx.getLength(), "UTF-8").trim();
                             if (s.startsWith("RETRO_AUDIO_RX|")) {
-                                final String[] parts = s.split("\\|");
+                                String[] parts = s.split("\\|");
                                 if (parts.length >= 2) {
-                                    final String ip = parts[1];
-                                    final String model = parts.length >= 4 ? parts[3] : "小破手机";
-                                    ui.post(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            edtIp.setText(ip);
-                                            prefs.edit().putString("last_ip", ip).apply();
-                                            lblFound.setText("已自动发现接收端：" + model + " (" + ip + ")");
-                                            lblFound.setTextColor(0xFF34D399);
-                                        }
-                                    });
-                                    scanning.set(false);
+                                    onReceiverFound(parts[1], parts.length >= 4 ? parts[3] : "小破手机");
                                     return;
                                 }
                             }
                         } catch (Throwable ignored) {}
                     }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (ds != null) { try { ds.close(); } catch (Throwable ignored) {} }
+                }
+
+                if (!scanning.get()) return;
+
+                // Tier 2: Fast parallel TCP :18292/ping subnet scan (bypasses UDP/VPN broadcast blocks!)
+                Set<String> prefixes = collectLocalSubnets();
+                if (prefixes.isEmpty()) {
+                    prefixes.add("192.168.5.");
+                    prefixes.add("192.168.1.");
+                    prefixes.add("192.168.43.");
+                }
+                ExecutorService pool = Executors.newFixedThreadPool(36);
+                try {
+                    for (final String pfx : prefixes) {
+                        for (int host = 2; host <= 254; host++) {
+                            final String candidate = pfx + host;
+                            pool.submit(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (!scanning.get()) return;
+                                    String model = probeTcpPing(candidate, 350);
+                                    if (model != null && scanning.get()) {
+                                        onReceiverFound(candidate, model);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    pool.shutdown();
+                    long deadline = System.currentTimeMillis() + 4500L;
+                    while (scanning.get() && !pool.isTerminated() && System.currentTimeMillis() < deadline) {
+                        try { Thread.sleep(100L); } catch (InterruptedException ignored) { break; }
+                    }
+                } finally {
+                    pool.shutdownNow();
+                }
+
+                if (scanning.get()) {
+                    scanning.set(false);
                     ui.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (edtIp.getText().toString().trim().length() == 0) {
-                                lblFound.setText("未自动搜到，请确认小破手机已打开接收端并连在同一 Wi-Fi，或手动填 IP");
+                            if (discoveredTarget.length() > 0) {
+                                lblFound.setText("使用上次设备：" + discoveredTarget + "（点「重搜」可刷新）");
+                                lblFound.setTextColor(0xFFFBBF24);
+                            } else {
+                                lblFound.setText("暂未搜到小破手机，请确认小破手机已打开接收端（或点右侧「手动」）");
                                 lblFound.setTextColor(0xFFFBBF24);
                             }
                         }
                     });
-                } catch (Throwable ignored) {
-                } finally {
-                    if (ds != null) {
-                        try { ds.close(); } catch (Throwable ignored) {}
-                    }
                 }
             }
         });
         t.start();
     }
 
+    private Set<String> collectLocalSubnets() {
+        Set<String> out = new HashSet<String>();
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface ni = ifaces.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress a = addrs.nextElement();
+                    if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
+                        String ip = a.getHostAddress();
+                        if (ip != null && (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172."))) {
+                            int lastDot = ip.lastIndexOf('.');
+                            if (lastDot > 0) out.add(ip.substring(0, lastDot + 1));
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private String probeTcpPing(String ip, int timeoutMs) {
+        Socket s = null;
+        try {
+            s = new Socket(Proxy.NO_PROXY);
+            s.connect(new InetSocketAddress(ip, 18292), timeoutMs);
+            s.setSoTimeout(timeoutMs);
+            s.getOutputStream().write("GET /ping HTTP/1.0\r\nHost: x\r\n\r\n".getBytes("UTF-8"));
+            s.getOutputStream().flush();
+            BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.startsWith("RETRO_AUDIO_RX|")) {
+                    String[] parts = line.split("\\|");
+                    return parts.length >= 4 ? parts[3] : "小破手机";
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (s != null) { try { s.close(); } catch (Throwable ignored) {} }
+        }
+        return null;
+    }
+
     private void beginCastFlow() {
         String ip = edtIp.getText() == null ? "" : edtIp.getText().toString().trim();
+        if (ip.length() == 0) ip = discoveredTarget;
         if (ip.length() == 0) {
-            Toast.makeText(this, "请先搜索或输入小破手机 IP", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "正在搜索小破手机，请稍等2秒或点「重搜」", Toast.LENGTH_SHORT).show();
+            startAutoDiscovery();
             return;
         }
         prefs.edit().putString("last_ip", ip).apply();
@@ -373,10 +575,12 @@ public final class TxMainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_MEDIA_PROJ) {
             if (resultCode == RESULT_OK && data != null) {
+                String target = edtIp.getText() == null ? "" : edtIp.getText().toString().trim();
+                if (target.length() == 0) target = discoveredTarget;
                 Intent svc = new Intent(this, AudioCastService.class);
                 svc.putExtra(AudioCastService.EXTRA_RESULT_CODE, resultCode);
                 svc.putExtra(AudioCastService.EXTRA_RESULT_DATA, data);
-                svc.putExtra(AudioCastService.EXTRA_TARGET_IP, edtIp.getText().toString().trim());
+                svc.putExtra(AudioCastService.EXTRA_TARGET_IP, target);
                 svc.putExtra(AudioCastService.EXTRA_SAMPLE_RATE, QUALITY_RATES[qualityIdx]);
                 svc.putExtra(AudioCastService.EXTRA_CHANNELS, QUALITY_CHS[qualityIdx]);
                 svc.putExtra(AudioCastService.EXTRA_BUFFER_MS, BUF_MS[bufIdx]);

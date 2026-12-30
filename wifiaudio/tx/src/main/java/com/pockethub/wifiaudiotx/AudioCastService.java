@@ -21,15 +21,18 @@ import android.os.Process;
 import java.io.DataOutputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.net.Socket;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * WiFiAudioTx v1.0.1 (Android 10+ API 29)
- * Decouples AudioRecord capture thread from TCP NetworkSendThread via a bounded packet queue
- * (drops stale frames on temporary Wi-Fi stalls so latency never snowballs).
+ * WiFiAudioTx v1.0.2 (Android 10+ API 29)
+ * - Zero Wi-Fi restriction: works over Wi-Fi, 4G/5G cellular, hotspot, USB tether, VPN/ZeroTier/FRP
+ * - Smart host[:port] parsing (accepts both "192.168.5.61" and "192.168.5.61:18291")
+ * - Direct Socket(Proxy.NO_PROXY) + dual-thread bounded queue
+ * - Traffic Light state (RED=stopped, YELLOW=connecting/reconnecting, GREEN=streaming)
  */
 public final class AudioCastService extends Service {
     public static final String EXTRA_RESULT_CODE = "result_code";
@@ -39,15 +42,20 @@ public final class AudioCastService extends Service {
     public static final String EXTRA_CHANNELS = "channels";
     public static final String EXTRA_BUFFER_MS = "buffer_ms";
 
+    public static final int LIGHT_RED = 0;
+    public static final int LIGHT_YELLOW = 1;
+    public static final int LIGHT_GREEN = 2;
+
     private static final String CH_ID = "wifi_audio_cast";
-    private static final int STREAM_PORT = 18291;
+    private static final int DEFAULT_STREAM_PORT = 18291;
 
     public interface CastListener {
-        void onCastStatus(String status, boolean active);
+        void onCastStatus(String status, boolean active, int lightState);
     }
 
     private static volatile CastListener listener;
     private static volatile boolean casting = false;
+    private static volatile int lastLight = LIGHT_RED;
     private static volatile String lastStatus = "未连接小破手机音响";
 
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -58,18 +66,19 @@ public final class AudioCastService extends Service {
 
     public static void setListener(CastListener l) {
         listener = l;
-        if (l != null) l.onCastStatus(lastStatus, casting);
+        if (l != null) l.onCastStatus(lastStatus, casting, lastLight);
     }
 
     public static boolean isCasting() {
         return casting;
     }
 
-    private static void emit(String s, boolean act) {
+    private static void emit(String s, boolean act, int light) {
         lastStatus = s;
         casting = act;
+        lastLight = light;
         CastListener l = listener;
-        if (l != null) l.onCastStatus(s, act);
+        if (l != null) l.onCastStatus(s, act, light);
     }
 
     @Override
@@ -87,15 +96,33 @@ public final class AudioCastService extends Service {
 
         final int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
         final Intent resultData = intent.getParcelableExtra(EXTRA_RESULT_DATA);
-        final String targetIp = intent.getStringExtra(EXTRA_TARGET_IP);
+        final String rawTarget = intent.getStringExtra(EXTRA_TARGET_IP);
         final int sampleRate = intent.getIntExtra(EXTRA_SAMPLE_RATE, 48000);
         final int channels = intent.getIntExtra(EXTRA_CHANNELS, 2);
         final int bufferMs = intent.getIntExtra(EXTRA_BUFFER_MS, 120);
 
-        if (resultData == null || targetIp == null || targetIp.trim().length() == 0) {
-            emit("参数无效，已停止", false);
+        if (resultData == null || rawTarget == null || rawTarget.trim().length() == 0) {
+            emit("参数无效，已停止", false, LIGHT_RED);
             stopSelf();
             return START_NOT_STICKY;
+        }
+
+        String cleaned = rawTarget.trim();
+        if (cleaned.startsWith("http://")) cleaned = cleaned.substring(7);
+        if (cleaned.startsWith("https://")) cleaned = cleaned.substring(8);
+        int slash = cleaned.indexOf('/');
+        if (slash > 0) cleaned = cleaned.substring(0, slash);
+
+        String host = cleaned;
+        int port = DEFAULT_STREAM_PORT;
+        int lastColon = cleaned.lastIndexOf(':');
+        if (lastColon > 0 && cleaned.indexOf(':') == lastColon) {
+            String portStr = cleaned.substring(lastColon + 1).trim();
+            host = cleaned.substring(0, lastColon).trim();
+            try {
+                int parsed = Integer.parseInt(portStr);
+                if (parsed > 0 && parsed <= 65535) port = parsed;
+            } catch (Throwable ignored) {}
         }
 
         stopCurrentStream();
@@ -103,19 +130,19 @@ public final class AudioCastService extends Service {
             MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
             projection = mpm.getMediaProjection(resultCode, resultData);
         } catch (Throwable t) {
-            emit("系统音频捕获授权失败：" + t.getMessage(), false);
+            emit("系统音频捕获授权失败：" + t.getMessage(), false, LIGHT_RED);
             stopSelf();
             return START_NOT_STICKY;
         }
         if (projection == null) {
-            emit("无法获取系统音频捕获权限", false);
+            emit("无法获取系统音频捕获权限", false, LIGHT_RED);
             stopSelf();
             return START_NOT_STICKY;
         }
 
         acquireWakeLock();
         running.set(true);
-        startCastPipelines(targetIp.trim(), sampleRate, channels, bufferMs);
+        startCastPipelines(host, port, sampleRate, channels, bufferMs);
         return START_NOT_STICKY;
     }
 
@@ -141,12 +168,10 @@ public final class AudioCastService extends Service {
         }
     }
 
-    private void startCastPipelines(final String ip, final int sampleRate, final int channels, final int bufferMs) {
+    private void startCastPipelines(final String host, final int port, final int sampleRate, final int channels, final int bufferMs) {
         final int frameBytes = channels * 2;
         final int bytesPerSec = sampleRate * frameBytes;
-        // ~20ms packet size, strictly frame-aligned
         final int packetBytes = Math.max(frameBytes * 256, ((bytesPerSec / 50) / frameBytes) * frameBytes);
-        // Bounded queue (~160ms max backlog on sender side)
         final ArrayBlockingQueue<byte[]> txQueue = new ArrayBlockingQueue<byte[]>(8);
 
         Thread captureThread = new Thread(new Runnable() {
@@ -184,14 +209,13 @@ public final class AudioCastService extends Service {
                             if (aligned <= 0) continue;
                             byte[] copy = new byte[aligned];
                             System.arraycopy(tmp, 0, copy, 0, aligned);
-                            // Drop oldest queued packet if network stalls so latency stays flat
                             while (!txQueue.offer(copy)) {
                                 txQueue.poll();
                             }
                         }
                     }
                 } catch (Throwable fatal) {
-                    emit("捕获失败：" + fatal.getMessage(), false);
+                    emit("捕获失败：" + fatal.getMessage(), false, LIGHT_RED);
                     running.set(false);
                 }
             }
@@ -201,12 +225,13 @@ public final class AudioCastService extends Service {
             @Override
             public void run() {
                 String modeLabel = (sampleRate / 1000f) + "kHz " + (channels == 2 ? "立体声无损" : "单声道");
+                String endpoint = host + ":" + port;
                 try {
                     while (running.get()) {
                         try {
-                            emit("正在连接小破手机 " + ip + "...", true);
-                            Socket s = new Socket();
-                            s.connect(new InetSocketAddress(ip, STREAM_PORT), 3500);
+                            emit("正在连接 " + endpoint + "（不限网络）...", true, LIGHT_YELLOW);
+                            Socket s = new Socket(Proxy.NO_PROXY);
+                            s.connect(new InetSocketAddress(host, port), 4000);
                             s.setTcpNoDelay(true);
                             s.setSendBufferSize(65536);
                             socket = s;
@@ -222,9 +247,8 @@ public final class AudioCastService extends Service {
                             dos.writeInt(bufferMs);
                             dos.flush();
 
-                            // Clear any stale packets buffered while connecting
                             txQueue.clear();
-                            emit("● 已连接 " + ip + " (" + modeLabel + ")", true);
+                            emit("已连接 " + endpoint + " (" + modeLabel + ")", true, LIGHT_GREEN);
                             long bytesSent = 0L;
                             long winStart = System.currentTimeMillis();
 
@@ -236,7 +260,7 @@ public final class AudioCastService extends Service {
                                 long now = System.currentTimeMillis();
                                 if (now - winStart >= 1500L) {
                                     int kbps = (int) ((bytesSent * 1000L / Math.max(1L, now - winStart)) / 1024L);
-                                    emit("● 正在传输 " + kbps + " KB/s | " + modeLabel, true);
+                                    emit("正在传输 " + kbps + " KB/s | " + modeLabel, true, LIGHT_GREEN);
                                     bytesSent = 0L;
                                     winStart = now;
                                 }
@@ -244,14 +268,16 @@ public final class AudioCastService extends Service {
                         } catch (Throwable connErr) {
                             closeSocket();
                             if (running.get()) {
-                                emit("连接中断，1.5 秒后自动重连 " + ip + "...", true);
+                                String reason = connErr.getMessage();
+                                if (reason == null || reason.length() == 0) reason = connErr.getClass().getSimpleName();
+                                emit("连接中断(" + reason + ")，1.5秒后重连 " + endpoint, true, LIGHT_YELLOW);
                                 try { Thread.sleep(1500L); } catch (InterruptedException ignored) {}
                             }
                         }
                     }
                 } finally {
                     stopCurrentStream();
-                    emit("已断开无线音响", false);
+                    emit("已断开小破手机音响", false, LIGHT_RED);
                     stopSelf();
                 }
             }
