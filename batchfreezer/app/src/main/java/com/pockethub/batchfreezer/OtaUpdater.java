@@ -137,7 +137,7 @@ public final class OtaUpdater {
 
                 postProgress(cb, 100, "下载完成，正在通过 Root 静默覆盖安装...");
                 String tmpPath = "/data/local/tmp/batchfreezer_ota.apk";
-                String cmd = "cp "" + apkFile.getAbsolutePath() + "" " + tmpPath
+                String cmd = "cp '" + apkFile.getAbsolutePath() + "' " + tmpPath
                         + " && chmod 644 " + tmpPath
                         + " && pm install -r -d " + tmpPath
                         + "; rm -f " + tmpPath;
