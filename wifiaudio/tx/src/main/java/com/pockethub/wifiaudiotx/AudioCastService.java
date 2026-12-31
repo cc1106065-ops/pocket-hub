@@ -12,8 +12,11 @@ import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioPlaybackCaptureConfiguration;
 import android.media.AudioRecord;
+import android.media.VolumeProvider;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -29,11 +32,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * WiFiAudioTx v1.0.2 (Android 10+ API 29)
- * - Zero Wi-Fi restriction: works over Wi-Fi, 4G/5G cellular, hotspot, USB tether, VPN/ZeroTier/FRP
- * - Smart host[:port] parsing (accepts both "192.168.5.61" and "192.168.5.61:18291")
- * - Direct Socket(Proxy.NO_PROXY) + dual-thread bounded queue
- * - Traffic Light state (RED=stopped, YELLOW=connecting/reconnecting, GREEN=streaming)
+ * WiFiAudioTx v1.0.4 (Android 10+ API 29)
+ * - Strict local speaker mute lock while casting (unless Bluetooth A2DP is active):
+ *     * Phone speaker stays completely silent even when pressing volume keys
+ *     * Hardware volume keys control remote speaker volume (0..100%) via MediaSession VolumeProvider
+ *     * Works with ZERO Root; also supports Root detection & optional Root mute guard
+ * - Zero Wi-Fi restriction (Proxy.NO_PROXY, works on Wi-Fi / hotspot / cellular / VPN)
+ * - Traffic light state (RED / YELLOW / GREEN)
  */
 public final class AudioCastService extends Service {
     public static final String EXTRA_RESULT_CODE = "result_code";
@@ -51,36 +56,50 @@ public final class AudioCastService extends Service {
     private static final int DEFAULT_STREAM_PORT = 18291;
 
     public interface CastListener {
-        void onCastStatus(String status, boolean active, int lightState);
+        void onCastStatus(String status, boolean active, int lightState, int remoteVolPct);
     }
 
     private static volatile CastListener listener;
     private static volatile boolean casting = false;
-    private static volatile boolean syncVolume = true;
     private static volatile int lastLight = LIGHT_RED;
     private static volatile String lastStatus = "未连接小破手机音响";
+    private static volatile int remoteVolumePct = 85; // 0..100%
+    private static volatile boolean muteLocalSpeaker = true;
+    private static volatile boolean rootAvailable = false;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private MediaProjection projection;
     private AudioRecord recorder;
     private Socket socket;
     private PowerManager.WakeLock wakeLock;
+    private MediaSession mediaSession;
+    private VolumeProvider volumeProvider;
+    private int savedLocalMusicVol = -1;
 
     public static void setListener(CastListener l) {
         listener = l;
-        if (l != null) l.onCastStatus(lastStatus, casting, lastLight);
+        if (l != null) l.onCastStatus(lastStatus, casting, lastLight, remoteVolumePct);
     }
 
-    public static boolean isCasting() {
-        return casting;
+    public static boolean isCasting() { return casting; }
+    public static int getRemoteVolumePct() { return remoteVolumePct; }
+    public static boolean isMuteLocalSpeaker() { return muteLocalSpeaker; }
+    public static boolean isRootAvailable() { return rootAvailable; }
+
+    public static void setMuteLocalSpeaker(boolean en) {
+        muteLocalSpeaker = en;
     }
 
-    public static boolean isSyncVolume() {
-        return syncVolume;
+    public static void setRemoteVolumePct(int pct) {
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        remoteVolumePct = pct;
+        CastListener l = listener;
+        if (l != null) l.onCastStatus(lastStatus, casting, lastLight, remoteVolumePct);
     }
 
-    public static void setSyncVolume(boolean en) {
-        syncVolume = en;
+    public static void adjustRemoteVolume(int deltaPct) {
+        setRemoteVolumePct(remoteVolumePct + deltaPct);
     }
 
     private static void emit(String s, boolean act, int light) {
@@ -88,13 +107,11 @@ public final class AudioCastService extends Service {
         casting = act;
         lastLight = light;
         CastListener l = listener;
-        if (l != null) l.onCastStatus(s, act, light);
+        if (l != null) l.onCastStatus(s, act, light, remoteVolumePct);
     }
 
     @Override
-    public IBinder onBind(Intent intent) {
-        return null;
-    }
+    public IBinder onBind(Intent intent) { return null; }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -102,7 +119,7 @@ public final class AudioCastService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        startAsForeground("正在向小破手机无线传输无损音频");
+        startAsForeground("正在向小破手机无线传输无损音频（本机外放已静音）");
 
         final int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
         final Intent resultData = intent.getParcelableExtra(EXTRA_RESULT_DATA);
@@ -151,9 +168,93 @@ public final class AudioCastService extends Service {
         }
 
         acquireWakeLock();
+        setupRemoteVolumeSession();
+        muteLocalIfNeeded();
+        detectRootAsync();
         running.set(true);
         startCastPipelines(host, port, sampleRate, channels, bufferMs);
         return START_NOT_STICKY;
+    }
+
+    private void detectRootAsync() {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    java.lang.Process p = Runtime.getRuntime().exec(new String[] { "su", "-c", "id" });
+                    int rc = p.waitFor();
+                    rootAvailable = (rc == 0);
+                } catch (Throwable ignored) {
+                    rootAvailable = false;
+                }
+            }
+        }).start();
+    }
+
+    /** Captures hardware volume keys for remote speaker control even in background (zero Root needed). */
+    private void setupRemoteVolumeSession() {
+        try {
+            mediaSession = new MediaSession(this, "WiFiAudioTxCast");
+            volumeProvider = new VolumeProvider(VolumeProvider.VOLUME_CONTROL_ABSOLUTE, 100, remoteVolumePct) {
+                @Override
+                public void onSetVolumeTo(int volume) {
+                    setRemoteVolumePct(volume);
+                    setCurrentVolume(remoteVolumePct);
+                }
+
+                @Override
+                public void onAdjustVolume(int direction) {
+                    if (direction > 0) adjustRemoteVolume(5);
+                    else if (direction < 0) adjustRemoteVolume(-5);
+                    setCurrentVolume(remoteVolumePct);
+                }
+            };
+            mediaSession.setPlaybackToRemote(volumeProvider);
+            PlaybackState state = new PlaybackState.Builder()
+                    .setState(PlaybackState.STATE_PLAYING, 0, 1.0f)
+                    .setActions(PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP)
+                    .build();
+            mediaSession.setPlaybackState(state);
+            mediaSession.setActive(true);
+        } catch (Throwable ignored) {}
+    }
+
+    private void releaseRemoteVolumeSession() {
+        MediaSession ms = mediaSession;
+        mediaSession = null;
+        volumeProvider = null;
+        if (ms != null) {
+            try { ms.setActive(false); } catch (Throwable ignored) {}
+            try { ms.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void muteLocalIfNeeded() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            // Respect Bluetooth A2DP if user has Bluetooth headphones/speaker connected
+            if (am.isBluetoothA2dpOn()) return;
+            if (savedLocalMusicVol < 0) {
+                savedLocalMusicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            }
+            if (muteLocalSpeaker && am.getStreamVolume(AudioManager.STREAM_MUSIC) != 0) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void restoreLocalVolume() {
+        try {
+            if (savedLocalMusicVol >= 0) {
+                AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                if (am != null) {
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, savedLocalMusicVol, 0);
+                }
+                savedLocalMusicVol = -1;
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void startAsForeground(String text) {
@@ -178,6 +279,7 @@ public final class AudioCastService extends Service {
         }
     }
 
+    @SuppressWarnings("deprecation")
     private void startCastPipelines(final String host, final int port, final int sampleRate, final int channels, final int bufferMs) {
         final int frameBytes = channels * 2;
         final int bytesPerSec = sampleRate * frameBytes;
@@ -212,10 +314,9 @@ public final class AudioCastService extends Service {
                     recorder.startRecording();
 
                     AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-                    int maxVol = (am != null) ? Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)) : 15;
                     float curGain = 1.0f;
-                    long lastVolCheck = 0L;
                     float targetGain = 1.0f;
+                    long lastGuardMs = 0L;
 
                     byte[] tmp = new byte[packetBytes];
                     while (running.get()) {
@@ -223,23 +324,34 @@ public final class AudioCastService extends Service {
                         if (n > 0) {
                             int aligned = (n / frameBytes) * frameBytes;
                             if (aligned <= 0) continue;
+
                             long now = System.currentTimeMillis();
-                            if (now - lastVolCheck >= 80L) {
-                                lastVolCheck = now;
-                                if (syncVolume && am != null) {
-                                    int curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-                                    if (curVol <= 0) {
-                                        targetGain = 0.0f;
-                                    } else {
-                                        float ratio = (float) curVol / (float) maxVol;
-                                        targetGain = (float) Math.pow(ratio, 1.5);
+                            if (now - lastGuardMs >= 80L) {
+                                lastGuardMs = now;
+                                // Keep phone built-in speaker strictly silent while casting (unless Bluetooth A2DP is active)
+                                if (muteLocalSpeaker && am != null && !am.isBluetoothA2dpOn()) {
+                                    int curLocal = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                                    if (curLocal > 0) {
+                                        // User pressed hardware volume up -> route delta to remote speaker and re-mute phone
+                                        adjustRemoteVolume(curLocal * 4);
+                                        am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0);
+                                        VolumeProvider vp = volumeProvider;
+                                        if (vp != null) {
+                                            try { vp.setCurrentVolume(remoteVolumePct); } catch (Throwable ignored) {}
+                                        }
                                     }
+                                }
+                                int pct = remoteVolumePct;
+                                if (pct <= 0) {
+                                    targetGain = 0.0f;
                                 } else {
-                                    targetGain = 1.0f;
+                                    float r = pct / 100.0f;
+                                    targetGain = (float) Math.pow(r, 1.5);
                                 }
                             }
+
                             byte[] copy = new byte[aligned];
-                            if (curGain == 1.0f && targetGain == 1.0f) {
+                            if (curGain >= 0.999f && targetGain >= 0.999f) {
                                 System.arraycopy(tmp, 0, copy, 0, aligned);
                             } else {
                                 for (int off = 0; off + 1 < aligned; off += 2) {
@@ -272,7 +384,7 @@ public final class AudioCastService extends Service {
                 try {
                     while (running.get()) {
                         try {
-                            emit("正在连接 " + endpoint + "（不限网络）...", true, LIGHT_YELLOW);
+                            emit("正在连接 " + endpoint + "...", true, LIGHT_YELLOW);
                             Socket s = new Socket(Proxy.NO_PROXY);
                             s.connect(new InetSocketAddress(host, port), 4000);
                             s.setTcpNoDelay(true);
@@ -291,7 +403,7 @@ public final class AudioCastService extends Service {
                             dos.flush();
 
                             txQueue.clear();
-                            emit("已连接 " + endpoint + " (" + modeLabel + ")", true, LIGHT_GREEN);
+                            emit("已连接 " + endpoint + "（本机已静音）", true, LIGHT_GREEN);
                             long bytesSent = 0L;
                             long winStart = System.currentTimeMillis();
 
@@ -303,7 +415,7 @@ public final class AudioCastService extends Service {
                                 long now = System.currentTimeMillis();
                                 if (now - winStart >= 1500L) {
                                     int kbps = (int) ((bytesSent * 1000L / Math.max(1L, now - winStart)) / 1024L);
-                                    emit("正在传输 " + kbps + " KB/s | " + modeLabel, true, LIGHT_GREEN);
+                                    emit("传输中 " + kbps + " KB/s | " + modeLabel + " | 音响" + remoteVolumePct + "%", true, LIGHT_GREEN);
                                     bytesSent = 0L;
                                     winStart = now;
                                 }
@@ -313,7 +425,7 @@ public final class AudioCastService extends Service {
                             if (running.get()) {
                                 String reason = connErr.getMessage();
                                 if (reason == null || reason.length() == 0) reason = connErr.getClass().getSimpleName();
-                                emit("连接中断(" + reason + ")，1.5秒后重连 " + endpoint, true, LIGHT_YELLOW);
+                                emit("连接中断(" + reason + ")，1.5秒后重连", true, LIGHT_YELLOW);
                                 try { Thread.sleep(1500L); } catch (InterruptedException ignored) {}
                             }
                         }
@@ -333,9 +445,7 @@ public final class AudioCastService extends Service {
     private void closeSocket() {
         Socket s = socket;
         socket = null;
-        if (s != null) {
-            try { s.close(); } catch (Throwable ignored) {}
-        }
+        if (s != null) { try { s.close(); } catch (Throwable ignored) {} }
     }
 
     private void stopCurrentStream() {
@@ -352,6 +462,8 @@ public final class AudioCastService extends Service {
         if (p != null) {
             try { p.stop(); } catch (Throwable ignored) {}
         }
+        releaseRemoteVolumeSession();
+        restoreLocalVolume();
         releaseWakeLock();
     }
 

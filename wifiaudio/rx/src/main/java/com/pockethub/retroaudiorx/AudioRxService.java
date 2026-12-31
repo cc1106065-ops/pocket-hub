@@ -32,11 +32,11 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * RetroAudioRx v1.0.3 (Android 2.3.5+ API 9)
+ * RetroAudioRx v1.0.4 (Android 2.3.5+ API 9)
  * - Dual-thread RingBuffer jitter buffer + strict PCM frame alignment + overflow drop + anti-pop
- * - Built-in 20-band 0.1dB Graphic EQ (Eq20Engine) persisted on device
+ * - Authoritative FxSoundEngine (5 effects + 10-band 0.1dB EQ + 2 editable presets: TV / Movies)
+ * - Real-time multi-device sync endpoints on port 18292: /fx_state, /fx_set, /fx_reset, /ping, /ota_upload
  * - Traffic Light state (RED=stopped, YELLOW=waiting, GREEN=streaming)
- * - Built-in zero-SD-card HTTP OTA & Web EQ server on port 18292 (POST /ota_upload)
  */
 public final class AudioRxService extends Service {
     public static final int DISCOVERY_PORT = 18290;
@@ -48,15 +48,14 @@ public final class AudioRxService extends Service {
     public static final int LIGHT_GREEN = 2;
 
     public interface StatusListener {
-        void onStatusUpdated(String stateText, String detailText, int lightState);
-        void onEqChangedExternally();
+        void onStatusUpdated(String stateText, String detailText, int lightState, String fxSummary);
     }
 
-    private static final Eq20Engine EQ = new Eq20Engine();
+    private static final FxSoundEngine FX = new FxSoundEngine();
 
     private static volatile StatusListener listener;
     private static volatile String lastState = "待机监听中（端口 18291）";
-    private static volatile String lastDetail = "等待主力机连接...";
+    private static volatile String lastDetail = "等待发射端连接...";
     private static volatile int lastLight = LIGHT_RED;
     private static volatile boolean serviceRunning = false;
 
@@ -68,15 +67,15 @@ public final class AudioRxService extends Service {
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
-    public static Eq20Engine getEq(Context ctx) {
-        if (ctx != null) EQ.init(ctx);
-        return EQ;
+    public static FxSoundEngine getFx(Context ctx) {
+        if (ctx != null) FX.init(ctx);
+        return FX;
     }
 
     public static void setListener(StatusListener l) {
         listener = l;
         if (l != null) {
-            l.onStatusUpdated(lastState, lastDetail, lastLight);
+            l.onStatusUpdated(lastState, lastDetail, lastLight, FX.getSummaryText());
         }
     }
 
@@ -119,7 +118,14 @@ public final class AudioRxService extends Service {
         lastLight = light;
         StatusListener l = listener;
         if (l != null) {
-            l.onStatusUpdated(st, dt, light);
+            l.onStatusUpdated(st, dt, light, FX.getSummaryText());
+        }
+    }
+
+    private static void emitFxOnly() {
+        StatusListener l = listener;
+        if (l != null) {
+            l.onStatusUpdated(lastState, lastDetail, lastLight, FX.getSummaryText());
         }
     }
 
@@ -131,7 +137,7 @@ public final class AudioRxService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        EQ.init(this);
+        FX.init(this);
         serviceRunning = true;
         try {
             startForeground(18291, new Notification());
@@ -237,7 +243,7 @@ public final class AudioRxService extends Service {
         t.start();
     }
 
-    /** Built-in HTTP OTA + Web 20-Band EQ controller on port 18292 (zero SD card required). */
+    /** Built-in HTTP OTA + Multi-Device FxSound Sync Hub on port 18292. */
     private void startOtaHttpServerThread() {
         Thread t = new Thread(new Runnable() {
             @Override
@@ -324,46 +330,46 @@ public final class AudioRxService extends Service {
                 return;
             }
 
-            if (path.startsWith("/eq_set")) {
-                int b = parseQueryInt(path, "b", -1);
+            // Multi-device real-time FxSound sync endpoints
+            if (path.startsWith("/fx_state")) {
+                sendHttp(sock, "200 OK", "text/plain; charset=utf-8", FX.exportSyncPayload());
+                return;
+            }
+
+            if (path.startsWith("/fx_set")) {
+                String t = parseQueryStr(path, "t", "");
+                int p = parseQueryInt(path, "p", 0);
+                int i = parseQueryInt(path, "i", 0);
                 int v = parseQueryInt(path, "v", 0);
-                if (b >= 0 && b < Eq20Engine.BAND_COUNT) {
-                    EQ.setBandTenths(b, v);
-                    notifyEqChanged();
+                if ("en".equals(t)) {
+                    FX.setEnabled(v != 0);
+                } else if ("preset".equals(t)) {
+                    FX.setActivePreset(v);
+                } else if ("fx".equals(t)) {
+                    FX.setFx(p, i, v);
+                } else if ("eq".equals(t)) {
+                    FX.setEqTenths(p, i, v);
+                } else if ("reset".equals(t)) {
+                    FX.resetPresetToDefault(p);
                 }
-                sendHttp(sock, "200 OK", "text/plain; charset=utf-8", "OK");
+                emitFxOnly();
+                sendHttp(sock, "200 OK", "text/plain; charset=utf-8", FX.exportSyncPayload());
                 return;
             }
 
-            if (path.startsWith("/eq_reset")) {
-                EQ.resetAll();
-                notifyEqChanged();
-                sendHttp(sock, "200 OK", "text/plain; charset=utf-8", "OK");
-                return;
-            }
-
-            // Default GET / : OTA upload + 20-Band 0.1dB Web EQ control page
-            StringBuilder html = new StringBuilder();
-            html.append("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>")
-                .append("<title>RetroAudioRx OTA & 20段EQ</title>")
-                .append("<style>body{background:#0b1220;color:#e2e8f0;font-family:sans-serif;padding:14px}button{padding:8px 12px;margin:4px;border:0;border-radius:6px;background:#0284c7;color:#fff}</style></head><body>")
-                .append("<h3>小破手机无线无损音响 v1.0.3</h3>")
-                .append("<p>状态：").append(lastState).append("</p>")
-                .append("<h4>1. 无 SD 卡一键 OTA 更新</h4>")
-                .append("<input type='file' id='f' accept='.apk'/><button onclick='up()'>上传并安装</button><div id='st'></div>")
-                .append("<h4>2. 20段 EQ 远程精调 (0.1dB)</h4><button onclick='fetch(\"/eq_reset\").then(()=>location.reload())'>全部归零</button><div id='eq'>");
-            int[] vals = EQ.getAllBandTenths();
-            for (int i = 0; i < Eq20Engine.BAND_COUNT; i++) {
-                html.append("<div style='margin:6px 0'>").append(Eq20Engine.LABELS[i])
-                    .append(" <span id='v").append(i).append("'>").append(Eq20Engine.formatDb(vals[i])).append("</span> ")
-                    .append("<input type='range' min='-120' max='120' value='").append(vals[i])
-                    .append("' oninput='se(").append(i).append(",this.value)' style='width:65%'/></div>");
-            }
-            html.append("</div><script>")
-                .append("function se(b,v){var s=v>0?'+':(v<0?'-':' ');var a=Math.abs(v);document.getElementById('v'+b).innerText=s+Math.floor(a/10)+'.'+(a%10)+'dB';fetch('/eq_set?b='+b+'&v='+v);}")
-                .append("function up(){var f=document.getElementById('f').files[0];if(!f){alert('请选择APK');return;}document.getElementById('st').innerText='上传中...';var x=new XMLHttpRequest();x.open('POST','/ota_upload',true);x.onload=function(){document.getElementById('st').innerText='结果: '+x.responseText;};x.send(f);}")
-                .append("</script></body></html>");
-            sendHttp(sock, "200 OK", "text/html; charset=utf-8", html.toString());
+            // Default GET / : OTA upload status page
+            String html = "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                    + "<title>RetroAudioRx OTA v1.0.4</title>"
+                    + "<style>body{background:#0b1220;color:#e2e8f0;font-family:sans-serif;padding:16px}button{padding:10px 14px;border:0;border-radius:6px;background:#0284c7;color:#fff}</style></head><body>"
+                    + "<h3>小破手机无线无损音响 v1.0.4</h3>"
+                    + "<p>状态：" + lastState + "</p>"
+                    + "<p>" + FX.getSummaryText() + "</p>"
+                    + "<h4>免 SD 卡一键 OTA 更新</h4>"
+                    + "<input type='file' id='f' accept='.apk'/><button onclick='up()'>上传并安装</button><div id='st'></div>"
+                    + "<script>function up(){var f=document.getElementById('f').files[0];if(!f){alert('请选择APK');return;}"
+                    + "document.getElementById('st').innerText='上传中...';var x=new XMLHttpRequest();x.open('POST','/ota_upload',true);"
+                    + "x.onload=function(){document.getElementById('st').innerText='结果: '+x.responseText;};x.send(f);}</script></body></html>";
+            sendHttp(sock, "200 OK", "text/html; charset=utf-8", html);
         } catch (Throwable ignored) {
         } finally {
             closeQuiet(sock);
@@ -379,22 +385,23 @@ public final class AudioRxService extends Service {
         } catch (Throwable ignored) {}
     }
 
-    private void notifyEqChanged() {
-        StatusListener l = listener;
-        if (l != null) l.onEqChangedExternally();
-    }
-
-    private static int parseQueryInt(String path, String key, int def) {
+    private static String parseQueryStr(String path, String key, String def) {
         int q = path.indexOf('?');
         if (q < 0) return def;
         String[] pairs = path.substring(q + 1).split("&");
         for (int i = 0; i < pairs.length; i++) {
             int eq = pairs[i].indexOf('=');
             if (eq > 0 && key.equals(pairs[i].substring(0, eq))) {
-                try { return Integer.parseInt(pairs[i].substring(eq + 1)); } catch (Throwable ignored) {}
+                return pairs[i].substring(eq + 1);
             }
         }
         return def;
+    }
+
+    private static int parseQueryInt(String path, String key, int def) {
+        String s = parseQueryStr(path, key, null);
+        if (s == null) return def;
+        try { return Integer.parseInt(s); } catch (Throwable ignored) { return def; }
     }
 
     private static String readHeaderLine(InputStream in) throws Exception {
@@ -430,7 +437,7 @@ public final class AudioRxService extends Service {
                     try {
                         serverSocket = new ServerSocket(STREAM_PORT);
                         serverSocket.setReuseAddress(true);
-                        emitStatus("待机监听中（息屏不断流）", "本机 IP: " + getLocalIp(AudioRxService.this) + " | OTA:" + OTA_HTTP_PORT, LIGHT_YELLOW);
+                        emitStatus("待机监听中（常亮不断流）", "本机 IP: " + getLocalIp(AudioRxService.this) + " | 同步/OTA:" + OTA_HTTP_PORT, LIGHT_YELLOW);
                         while (running.get()) {
                             Socket client = serverSocket.accept();
                             Socket prev = activeClient;
@@ -453,7 +460,6 @@ public final class AudioRxService extends Service {
         t.start();
     }
 
-    /** Frame-aligned bounded byte ring buffer with overflow catch-up drop. */
     private static final class PcmRingBuffer {
         private final byte[] ring;
         private final int capacity;
@@ -477,12 +483,8 @@ public final class AudioRxService extends Service {
             if (targetKeep > capacity) targetKeep = capacity;
             if (len >= targetKeep) {
                 int skip = ((len - targetKeep) / frameBytes) * frameBytes;
-                off += skip;
-                len -= skip;
-                readPos = 0;
-                writePos = 0;
-                available = 0;
-                droppedCount++;
+                off += skip; len -= skip;
+                readPos = 0; writePos = 0; available = 0; droppedCount++;
             } else if (available + len > targetKeep) {
                 int excess = (available + len) - targetKeep;
                 int drop = ((excess + frameBytes - 1) / frameBytes) * frameBytes;
@@ -491,13 +493,10 @@ public final class AudioRxService extends Service {
                 available -= drop;
                 droppedCount++;
             }
-
             int first = Math.min(len, capacity - writePos);
             System.arraycopy(src, off, ring, writePos, first);
             int remain = len - first;
-            if (remain > 0) {
-                System.arraycopy(src, off + first, ring, 0, remain);
-            }
+            if (remain > 0) System.arraycopy(src, off + first, ring, 0, remain);
             writePos = (writePos + len) % capacity;
             available += len;
             notifyAll();
@@ -507,55 +506,35 @@ public final class AudioRxService extends Service {
             int req = (maxLen / frameBytes) * frameBytes;
             if (needPrefill) {
                 int waitTarget = Math.min(capacity / 2, (prefillBytes / frameBytes) * frameBytes);
-                while (!closed && available < waitTarget) {
-                    wait(200L);
-                }
+                while (!closed && available < waitTarget) wait(200L);
             }
-            while (!closed && available < frameBytes) {
-                wait(200L);
-            }
+            while (!closed && available < frameBytes) wait(200L);
             if (available < frameBytes) return -1;
             int toRead = Math.min(req, (available / frameBytes) * frameBytes);
             int first = Math.min(toRead, capacity - readPos);
             System.arraycopy(ring, readPos, dst, 0, first);
             int remain = toRead - first;
-            if (remain > 0) {
-                System.arraycopy(ring, 0, dst, first, remain);
-            }
+            if (remain > 0) System.arraycopy(ring, 0, dst, first, remain);
             readPos = (readPos + toRead) % capacity;
             available -= toRead;
             return toRead;
         }
 
-        synchronized int getAvailable() {
-            return available;
-        }
-
-        synchronized int consumeDropCount() {
-            int c = droppedCount;
-            droppedCount = 0;
-            return c;
-        }
-
-        synchronized void close() {
-            closed = true;
-            notifyAll();
-        }
+        synchronized int getAvailable() { return available; }
+        synchronized int consumeDropCount() { int c = droppedCount; droppedCount = 0; return c; }
+        synchronized void close() { closed = true; notifyAll(); }
     }
 
     private static void applyFadeIn16BitLE(byte[] pcm, int len, int channels) {
         int frameBytes = channels * 2;
-        int totalFrames = len / frameBytes;
-        int rampFrames = Math.min(totalFrames, 240);
+        int rampFrames = Math.min(len / frameBytes, 240);
         if (rampFrames <= 1) return;
         for (int f = 0; f < rampFrames; f++) {
             float gain = (float) f / (float) rampFrames;
             int base = f * frameBytes;
             for (int c = 0; c < channels; c++) {
                 int idx = base + c * 2;
-                int lo = pcm[idx] & 0xFF;
-                int hi = pcm[idx + 1];
-                int sample = (hi << 8) | lo;
+                int sample = (pcm[idx + 1] << 8) | (pcm[idx] & 0xFF);
                 int scaled = (int) (sample * gain);
                 pcm[idx] = (byte) (scaled & 0xFF);
                 pcm[idx + 1] = (byte) ((scaled >> 8) & 0xFF);
@@ -572,15 +551,12 @@ public final class AudioRxService extends Service {
             sock.setTcpNoDelay(true);
             sock.setReceiveBufferSize(65536);
             sock.setSoTimeout(6000);
-            final String remoteIp = sock.getInetAddress() != null ? sock.getInetAddress().getHostAddress() : "主力机";
+            final String remoteIp = sock.getInetAddress() != null ? sock.getInetAddress().getHostAddress() : "发射端";
 
             InputStream rawIn = sock.getInputStream();
             DataInputStream dis = new DataInputStream(rawIn);
-            int m0 = dis.readUnsignedByte();
-            int m1 = dis.readUnsignedByte();
-            int m2 = dis.readUnsignedByte();
-            int m3 = dis.readUnsignedByte();
-            if (m0 != 'R' || m1 != 'P' || m2 != 'C' || m3 != 'M') {
+            if (dis.readUnsignedByte() != 'R' || dis.readUnsignedByte() != 'P'
+                    || dis.readUnsignedByte() != 'C' || dis.readUnsignedByte() != 'M') {
                 return;
             }
             final int sampleRate = clampInt(dis.readInt(), 8000, 48000, 44100);
@@ -588,8 +564,8 @@ public final class AudioRxService extends Service {
             final int bufferMs = clampInt(dis.readInt(), 40, 400, 120);
             final int frameBytes = channels * 2;
 
-            EQ.setSampleRate(sampleRate);
-            EQ.resetStates();
+            FX.setSampleRate(sampleRate);
+            FX.resetStates();
 
             int chConfig = (channels == 1) ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
             int minBuf = AudioTrack.getMinBufferSize(sampleRate, chConfig, AudioFormat.ENCODING_PCM_16BIT);
@@ -598,14 +574,8 @@ public final class AudioRxService extends Service {
             int trackTarget = (bytesPerSec * Math.min(bufferMs, 100)) / 1000;
             int trackBuf = Math.max(minBuf, (trackTarget / frameBytes) * frameBytes);
 
-            track = new AudioTrack(
-                    AudioManager.STREAM_MUSIC,
-                    sampleRate,
-                    chConfig,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    trackBuf,
-                    AudioTrack.MODE_STREAM
-            );
+            track = new AudioTrack(AudioManager.STREAM_MUSIC, sampleRate, chConfig,
+                    AudioFormat.ENCODING_PCM_16BIT, trackBuf, AudioTrack.MODE_STREAM);
             track.play();
 
             final int prefillBytes = Math.max(frameBytes * 256, (bytesPerSec * (bufferMs / 2)) / 1000);
@@ -626,16 +596,13 @@ public final class AudioRxService extends Service {
                         try {
                             int n = playRing.readChunk(out, out.length, prefillBytes, needPrefill);
                             if (n <= 0) break;
-                            EQ.process16BitLE(out, n, channels);
+                            FX.process16BitLE(out, n, channels);
                             if (needPrefill) {
                                 applyFadeIn16BitLE(out, n, channels);
                                 needPrefill = false;
                             }
-                            int written = playTrack.write(out, 0, n);
-                            if (written < 0) break;
-                            if (playRing.getAvailable() == 0) {
-                                needPrefill = true;
-                            }
+                            if (playTrack.write(out, 0, n) < 0) break;
+                            if (playRing.getAvailable() == 0) needPrefill = true;
                         } catch (InterruptedException ie) {
                             break;
                         } catch (Throwable ignored) {
@@ -653,26 +620,18 @@ public final class AudioRxService extends Service {
             byte[] alignedBuf = new byte[4096 + 4];
             int carryLen = 0;
             byte[] carry = new byte[4];
-
             long bytesWindow = 0L;
             long windowStart = System.currentTimeMillis();
             while (running.get() && sock == activeClient) {
                 int n = rawIn.read(netBuf, 0, netBuf.length);
                 if (n <= 0) break;
-
                 int total = carryLen + n;
-                if (carryLen > 0) {
-                    System.arraycopy(carry, 0, alignedBuf, 0, carryLen);
-                }
+                if (carryLen > 0) System.arraycopy(carry, 0, alignedBuf, 0, carryLen);
                 System.arraycopy(netBuf, 0, alignedBuf, carryLen, n);
                 int alignedLen = (total / frameBytes) * frameBytes;
                 carryLen = total - alignedLen;
-                if (carryLen > 0) {
-                    System.arraycopy(alignedBuf, alignedLen, carry, 0, carryLen);
-                }
-                if (alignedLen > 0) {
-                    ring.writeAligned(alignedBuf, 0, alignedLen, maxBacklogBytes);
-                }
+                if (carryLen > 0) System.arraycopy(alignedBuf, alignedLen, carry, 0, carryLen);
+                if (alignedLen > 0) ring.writeAligned(alignedBuf, 0, alignedLen, maxBacklogBytes);
 
                 bytesWindow += n;
                 long now = System.currentTimeMillis();
@@ -700,7 +659,7 @@ public final class AudioRxService extends Service {
             }
             closeQuiet(sock);
             if (running.get() && sock == activeClient) {
-                emitStatus("待机监听中（息屏不断流）", "本机 IP: " + getLocalIp(AudioRxService.this) + " | OTA:" + OTA_HTTP_PORT, LIGHT_YELLOW);
+                emitStatus("待机监听中（常亮不断流）", "本机 IP: " + getLocalIp(AudioRxService.this) + " | 同步/OTA:" + OTA_HTTP_PORT, LIGHT_YELLOW);
             }
         }
     }
@@ -711,14 +670,10 @@ public final class AudioRxService extends Service {
     }
 
     private static void closeQuiet(Socket s) {
-        if (s != null) {
-            try { s.close(); } catch (Throwable ignored) {}
-        }
+        if (s != null) { try { s.close(); } catch (Throwable ignored) {} }
     }
 
     private static void closeQuiet(ServerSocket s) {
-        if (s != null) {
-            try { s.close(); } catch (Throwable ignored) {}
-        }
+        if (s != null) { try { s.close(); } catch (Throwable ignored) {} }
     }
 }
