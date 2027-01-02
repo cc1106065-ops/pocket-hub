@@ -4,7 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
-import android.graphics.Color;
+import android.content.pm.PackageManager;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
@@ -36,27 +36,37 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
-import javax.net.ssl.HttpsURLConnection;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLSocketFactory;
-import javax.net.ssl.X509TrustManager;
 import java.util.Enumeration;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.X509TrustManager;
+
 /**
- * 极速下载器 (UpdaterManager v1.0.0)
- * - 纯原生轻量单界面，无冗余依赖，体积极小
- * - 支持 HTTP Range 断点续传 + 断流自动续传 + 3条线路自由切换
- * - 实时显示：大进度条、实时网速(KB/s / MB/s)、已下/总大小(MB)、预计剩余时间
- * - 下载完毕强制校验 字节完整性 + AndroidManifest + META-INF 签名证书，彻底杜绝「未包含任何证书」
+ * 极速更新 (UpdaterManager v4.0.2)
+ * - 统一管理多个 GitHub 仓库的全部现代手机软件（pocket-hub + 1j 等）
+ * - 支持多源 JSON 自动聚合检测 + HTTP Range 断点续传 + 3条线路自由切换
+ * - 兼容 V1 / V2 / V3 签名 APK 与超轻量小包校验，支持自动识别跨仓库包名
  */
 public final class MainActivity extends Activity {
 
     private static final String REPO = "cc1106065-ops/pocket-hub";
-    private static final String VERSION_JSON_URL = "https://github.com/" + REPO + "/releases/latest/download/version.json";
+    private static final String REPO_1J = "cc1106065-ops/1j";
+
+    private static final String VERSION_JSON_URL =
+            "https://github.com/" + REPO + "/releases/latest/download/version.json";
+    private static final String BATCHFREEZER_JSON_URL =
+            "https://github.com/" + REPO + "/releases/latest/download/batchfreezer_version.json";
+    private static final String FOCUSFLOW_JSON_URL =
+            "https://github.com/" + REPO_1J + "/releases/latest/download/version.json";
+
+    private static final int UPDATER_IDX = 8;
 
     private static final String[] MIRROR_NAMES = {
             "线路1: gh-proxy镜像",
@@ -72,33 +82,61 @@ public final class MainActivity extends Activity {
     private static final class AppItem {
         final String key;
         final String title;
+        final String repoLabel;
         final String pkgName;
+        final String[] pkgHints;
+        final String[] labelHints;
         final String fileName;
         String latestVer = "未检查";
         int latestCode = 0;
         String rawUrl;
 
-        AppItem(String key, String title, String pkgName, String fileName, String defaultUrl) {
+        AppItem(String key, String title, String repoLabel, String pkgName,
+                String[] pkgHints, String[] labelHints, String fileName, String defaultUrl) {
             this.key = key;
             this.title = title;
+            this.repoLabel = repoLabel;
             this.pkgName = pkgName;
+            this.pkgHints = pkgHints;
+            this.labelHints = labelHints;
             this.fileName = fileName;
             this.rawUrl = defaultUrl;
         }
     }
 
     private final AppItem[] apps = new AppItem[] {
-            new AppItem("remote", "极速远控", "com.pockethub.remote", "RemoteControl.apk",
+            new AppItem("remote", "极速远控", REPO, "com.pockethub.remote",
+                    null, null, "RemoteControl.apk",
                     "https://github.com/" + REPO + "/releases/latest/download/RemoteControl.apk"),
-            new AppItem("aichat", "AI软件", "com.pockethub.aichat", "AiChat.apk",
+            new AppItem("aichat", "AI软件", REPO, "com.pockethub.aichat",
+                    null, null, "AiChat.apk",
                     "https://github.com/" + REPO + "/releases/latest/download/AiChat.apk"),
-            new AppItem("app", "极客中枢", "com.pockethub.app", "PocketHub.apk",
+            new AppItem("app", "极客中枢", REPO, "com.pockethub.app",
+                    null, null, "PocketHub.apk",
                     "https://github.com/" + REPO + "/releases/latest/download/PocketHub.apk"),
-            new AppItem("cam", "独立监控", "com.pockethub.cam", "MonitorApp.apk",
+            new AppItem("cam", "独立监控", REPO, "com.pockethub.cam",
+                    null, null, "MonitorApp.apk",
                     "https://github.com/" + REPO + "/releases/latest/download/MonitorApp.apk"),
-            new AppItem("print", "极速直打", "com.pockethub.print", "DirectPrint.apk",
+            new AppItem("print", "极速直打", REPO, "com.pockethub.print",
+                    null, null, "DirectPrint.apk",
                     "https://github.com/" + REPO + "/releases/latest/download/DirectPrint.apk"),
-            new AppItem("updater", "下载器自身", "com.pockethub.updater", "UpdaterManager.apk",
+            new AppItem("batchfreezer", "批量冰屋", REPO, "com.pockethub.batchfreezer",
+                    new String[] { "batchfreezer", "freezer" },
+                    new String[] { "批量冰屋", "冰屋" },
+                    "BatchFreezer-release.apk",
+                    "https://github.com/" + REPO + "/releases/latest/download/BatchFreezer-release.apk"),
+            new AppItem("wifiaudio", "无线音响", REPO, "com.pockethub.wifiaudiotx",
+                    new String[] { "wifiaudiotx", "wifiaudio" },
+                    new String[] { "无线无损音响", "无线音响" },
+                    "WiFiAudioTx-release.apk",
+                    "https://github.com/" + REPO + "/releases/latest/download/WiFiAudioTx-release.apk"),
+            new AppItem("focusflow", "FocusFlow", REPO_1J, "com.focusflow.app",
+                    new String[] { "focusflow" },
+                    new String[] { "FocusFlow", "专注" },
+                    "FocusFlow.apk",
+                    "https://github.com/" + REPO_1J + "/releases/latest/download/FocusFlow.apk"),
+            new AppItem("updater", "下载器自身", REPO, "com.pockethub.updater",
+                    null, null, "UpdaterManager.apk",
                     "https://github.com/" + REPO + "/releases/latest/download/UpdaterManager.apk")
     };
 
@@ -116,10 +154,13 @@ public final class MainActivity extends Activity {
     private int pendingInstallTargetCode = 0;
     private int lastLaunchedIdx = -1;
     private int lastLaunchedTargetCode = 0;
-    private final int[] skippedTargetCodes = new int[6];
+    private final int[] skippedTargetCodes = new int[apps.length];
     private int selectedAppIdx = 0;
     private int selectedMirrorIdx = 0;
     private Button btnAutoQueueToggle;
+
+    private List<PackageInfo> cachedInstalledPackages = null;
+    private long cachedPackagesAtMs = 0L;
 
     private static final SSLSocketFactory COMPAT_SSL_FACTORY = buildCompatSslFactory();
 
@@ -164,6 +205,7 @@ public final class MainActivity extends Activity {
         @Override
         public void run() {
             if (!isActivityResumed) return;
+            cachedInstalledPackages = null;
             if (!downloading.get()) {
                 refreshAppSelectionUI();
                 checkAndRunAutoUpdateQueue();
@@ -177,7 +219,7 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < apps.length; i++) {
             AppItem it = apps[i];
             if (it.latestCode <= 0) continue;
-            int localCode = getInstalledVersionCode(it.pkgName);
+            int localCode = getInstalledVersionCode(it);
             if (localCode > 0 && it.latestCode > localCode && skippedTargetCodes[i] != it.latestCode) {
                 return i;
             }
@@ -190,7 +232,7 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < apps.length; i++) {
             AppItem it = apps[i];
             if (it.latestCode <= 0) continue;
-            int localCode = getInstalledVersionCode(it.pkgName);
+            int localCode = getInstalledVersionCode(it);
             if (localCode > 0 && it.latestCode > localCode) c++;
         }
         return c;
@@ -256,7 +298,7 @@ public final class MainActivity extends Activity {
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView tvTitle = new TextView(this);
-        tvTitle.setText("极速更新 v4.0.1");
+        tvTitle.setText("极速更新 v4.0.2");
         tvTitle.setTextColor(colTextMain());
         tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
         tvTitle.getPaint().setFakeBoldText(true);
@@ -276,7 +318,7 @@ public final class MainActivity extends Activity {
         root.addView(headerRow);
 
         TextView tvSub = new TextView(this);
-        tvSub.setText("每秒自动检测全部已装软件 · 发现新版自动逐个下载安装");
+        tvSub.setText("多仓库自动检测全部已装软件 · 发现新版自动逐个下载安装");
         tvSub.setTextColor(colTextSub());
         tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tvSub.setPadding(0, dp(3), 0, dp(10));
@@ -315,7 +357,7 @@ public final class MainActivity extends Activity {
                     toast("请先暂停当前下载");
                     return;
                 }
-                selectedAppIdx = 5;
+                selectedAppIdx = UPDATER_IDX;
                 refreshAppSelectionUI();
                 startDownload();
             }
@@ -325,41 +367,47 @@ public final class MainActivity extends Activity {
         bannerLp.bottomMargin = dp(10);
         root.addView(btnSelfUpdateBanner, bannerLp);
 
-        // 1. App selector card
+        // 1. App selector card (3x3 grid for all 9 multi-repo apps)
         LinearLayout appCard = makeCard();
-        appCard.addView(makeSectionLabel("1. 选择要更新的软件"));
+        appCard.addView(makeSectionLabel("1. 选择要更新的软件（全仓库聚合）"));
 
-        LinearLayout appRow1 = new LinearLayout(this);
-        appRow1.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout appRow2 = new LinearLayout(this);
-        appRow2.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams row2Lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        row2Lp.topMargin = dp(6);
         appBtns = new Button[apps.length];
-        for (int i = 0; i < apps.length; i++) {
-            final int idx = i;
-            Button b = makePillBtn(apps[i].title);
-            b.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    if (downloading.get()) {
-                        toast("请先暂停当前下载再切换软件");
-                        return;
-                    }
-                    selectedAppIdx = idx;
-                    refreshAppSelectionUI();
+        int cols = 3;
+        int rows = (apps.length + cols - 1) / cols;
+        for (int r = 0; r < rows; r++) {
+            LinearLayout rowLayout = new LinearLayout(this);
+            rowLayout.setOrientation(LinearLayout.HORIZONTAL);
+            for (int c = 0; c < cols; c++) {
+                final int idx = r * cols + c;
+                if (idx >= apps.length) {
+                    View spacer = new View(this);
+                    LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+                    if (c > 0) spLp.leftMargin = dp(6);
+                    rowLayout.addView(spacer, spLp);
+                    continue;
                 }
-            });
-            LinearLayout targetRow = (i < 3) ? appRow1 : appRow2;
-            int colInRow = (i < 3) ? i : (i - 3);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
-            if (colInRow > 0) lp.leftMargin = dp(6);
-            targetRow.addView(b, lp);
-            appBtns[i] = b;
+                Button b = makePillBtn(apps[idx].title);
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (downloading.get()) {
+                            toast("请先暂停当前下载再切换软件");
+                            return;
+                        }
+                        selectedAppIdx = idx;
+                        refreshAppSelectionUI();
+                    }
+                });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+                if (c > 0) lp.leftMargin = dp(6);
+                rowLayout.addView(b, lp);
+                appBtns[idx] = b;
+            }
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            if (r > 0) rLp.topMargin = dp(6);
+            appCard.addView(rowLayout, rLp);
         }
-        appCard.addView(appRow1);
-        appCard.addView(appRow2, row2Lp);
 
         tvVersionInfo = new TextView(this);
         tvVersionInfo.setTextColor(colTextBody());
@@ -508,6 +556,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         isActivityResumed = true;
+        cachedInstalledPackages = null;
         if (pendingInstallFile != null) {
             File toInstall = pendingInstallFile;
             int pIdx = pendingInstallIdx;
@@ -524,7 +573,7 @@ public final class MainActivity extends Activity {
             awaitingInstallReturn = false;
             if (lastLaunchedIdx >= 0 && lastLaunchedIdx < apps.length) {
                 AppItem doneItem = apps[lastLaunchedIdx];
-                int nowCode = getInstalledVersionCode(doneItem.pkgName);
+                int nowCode = getInstalledVersionCode(doneItem);
                 if (nowCode >= lastLaunchedTargetCode && lastLaunchedTargetCode > 0) {
                     getReadyFile(doneItem).delete();
                     getPartFile(doneItem).delete();
@@ -564,31 +613,96 @@ public final class MainActivity extends Activity {
         return new File(getWorkDir(), item.fileName);
     }
 
+    private void cacheResolvedPackage(AppItem item, String realPkg) {
+        if (item == null || realPkg == null || realPkg.trim().isEmpty()) return;
+        getSharedPreferences("updater_prefs", MODE_PRIVATE)
+                .edit().putString("pkg_cache_" + item.key, realPkg.trim()).apply();
+    }
+
+    private PackageInfo resolvePackageInfo(AppItem item) {
+        PackageManager pm = getPackageManager();
+        SharedPreferences sp = getSharedPreferences("updater_prefs", MODE_PRIVATE);
+        String cachedPkg = sp.getString("pkg_cache_" + item.key, null);
+        if (cachedPkg != null && !cachedPkg.isEmpty()) {
+            try {
+                return pm.getPackageInfo(cachedPkg, 0);
+            } catch (Throwable ignored) {}
+        }
+        try {
+            return pm.getPackageInfo(item.pkgName, 0);
+        } catch (Throwable ignored) {}
+
+        if ((item.pkgHints == null || item.pkgHints.length == 0)
+                && (item.labelHints == null || item.labelHints.length == 0)) {
+            return null;
+        }
+        try {
+            long now = System.currentTimeMillis();
+            if (cachedInstalledPackages == null || (now - cachedPackagesAtMs) > 2500L) {
+                cachedInstalledPackages = pm.getInstalledPackages(0);
+                cachedPackagesAtMs = now;
+            }
+            if (cachedInstalledPackages != null) {
+                for (PackageInfo pi : cachedInstalledPackages) {
+                    if (pi == null || pi.packageName == null) continue;
+                    String pLower = pi.packageName.toLowerCase(Locale.US);
+                    if (item.pkgHints != null) {
+                        for (String h : item.pkgHints) {
+                            if (pLower.contains(h.toLowerCase(Locale.US))) {
+                                cacheResolvedPackage(item, pi.packageName);
+                                return pi;
+                            }
+                        }
+                    }
+                    if (item.labelHints != null && pi.applicationInfo != null) {
+                        CharSequence lbl = pm.getApplicationLabel(pi.applicationInfo);
+                        if (lbl != null) {
+                            String lLower = lbl.toString().toLowerCase(Locale.US);
+                            for (String lh : item.labelHints) {
+                                if (lLower.contains(lh.toLowerCase(Locale.US))) {
+                                    cacheResolvedPackage(item, pi.packageName);
+                                    return pi;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private int extractVersionCode(PackageInfo pi) {
+        if (pi == null) return 0;
+        if (Build.VERSION.SDK_INT >= 28) {
+            return (int) pi.getLongVersionCode();
+        }
+        return pi.versionCode;
+    }
+
     private int getInstalledVersionCode(String pkg) {
         try {
             PackageInfo pi = getPackageManager().getPackageInfo(pkg, 0);
-            if (Build.VERSION.SDK_INT >= 28) {
-                return (int) pi.getLongVersionCode();
-            }
-            return pi.versionCode;
+            return extractVersionCode(pi);
         } catch (Throwable ignored) {
             return 0;
         }
     }
 
-    private String getInstalledVersion(String pkg) {
-        try {
-            PackageInfo pi = getPackageManager().getPackageInfo(pkg, 0);
-            return "v" + pi.versionName + " (code " + pi.versionCode + ")";
-        } catch (Throwable t) {
-            return "未安装";
-        }
+    private int getInstalledVersionCode(AppItem item) {
+        return extractVersionCode(resolvePackageInfo(item));
+    }
+
+    private String getInstalledVersion(AppItem item) {
+        PackageInfo pi = resolvePackageInfo(item);
+        if (pi == null) return "未安装";
+        return "v" + pi.versionName + " (code " + extractVersionCode(pi) + ")";
     }
 
     private void refreshAppSelectionUI() {
         for (int i = 0; i < appBtns.length; i++) {
             boolean sel = (i == selectedAppIdx);
-            int lc = getInstalledVersionCode(apps[i].pkgName);
+            int lc = getInstalledVersionCode(apps[i]);
             boolean hasNew = (lc > 0 && apps[i].latestCode > lc);
             appBtns[i].setText(hasNew ? (apps[i].title + " ●") : apps[i].title);
             styleButton(
@@ -600,17 +714,20 @@ public final class MainActivity extends Activity {
         }
         refreshAutoQueueBtnUI();
         AppItem item = apps[selectedAppIdx];
-        String localVer = getInstalledVersion(item.pkgName);
-        int localCode = getInstalledVersionCode(item.pkgName);
+        String localVer = getInstalledVersion(item);
+        int localCode = getInstalledVersionCode(item);
         File ready = getReadyFile(item);
         File part = getPartFile(item);
         String cacheHint = "";
-        if (ready.exists() && ready.length() > 50_000L) {
+        if (ready.exists() && ready.length() > 10_000L) {
             cacheHint = String.format(Locale.US, "\n本地已有完整包：%.2f MB（可直接点「安装已下载包」）", ready.length() / (1024.0 * 1024.0));
         } else if (part.exists() && part.length() > 0L) {
             cacheHint = String.format(Locale.US, "\n检测到断点缓存：已下 %.2f MB（点开始将自动续传）", part.length() / (1024.0 * 1024.0));
         }
-        tvVersionInfo.setText("当前本机：" + localVer + "\n云端最新：" + item.latestVer + (item.latestCode > 0 ? " (code " + item.latestCode + ")" : "") + cacheHint);
+        tvVersionInfo.setText("来源仓库：" + item.repoLabel
+                + "\n当前本机：" + localVer
+                + "\n云端最新：" + item.latestVer + (item.latestCode > 0 ? " (code " + item.latestCode + ")" : "")
+                + cacheHint);
 
         if (!downloading.get()) {
             boolean isLatest = (item.latestCode > 0 && localCode >= item.latestCode);
@@ -636,80 +753,121 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private JSONObject fetchJsonWithMirrorFallback(String rawUrl, int[] mirrorOrder, int[] usedMirrorOut) {
+        for (int idx : mirrorOrder) {
+            String u = MIRROR_PREFIXES[idx] + rawUrl;
+            HttpURLConnection conn = null;
+            try {
+                conn = openCompatConnection(u);
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(8000);
+                conn.setInstanceFollowRedirects(true);
+                conn.setUseCaches(false);
+                conn.setRequestProperty("User-Agent", "PocketHub-UpdaterMgr/4.0.2");
+                if (conn.getResponseCode() >= 200 && conn.getResponseCode() < 300) {
+                    BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                    br.close();
+                    if (usedMirrorOut != null && usedMirrorOut.length > 0) usedMirrorOut[0] = idx;
+                    return new JSONObject(sb.toString());
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+        return null;
+    }
+
     private void fetchVersionJson() {
         if (!fetchingVersion.compareAndSet(false, true)) return;
         new Thread(new Runnable() {
             @Override
             public void run() {
                 int[] order = new int[] { selectedMirrorIdx, 0, 1, 2 };
-                boolean ok = false;
-                for (int idx : order) {
-                    String u = MIRROR_PREFIXES[idx] + VERSION_JSON_URL;
-                    HttpURLConnection conn = null;
-                    try {
-                        conn = openCompatConnection(u);
-                        conn.setConnectTimeout(6000);
-                        conn.setReadTimeout(8000);
-                        conn.setInstanceFollowRedirects(true);
-                        conn.setUseCaches(false);
-                        conn.setRequestProperty("User-Agent", "PocketHub-UpdaterMgr/1.0");
-                        if (conn.getResponseCode() >= 200 && conn.getResponseCode() < 300) {
-                            BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
-                            StringBuilder sb = new StringBuilder();
-                            String line;
-                            while ((line = br.readLine()) != null) sb.append(line);
-                            br.close();
-                            JSONObject obj = new JSONObject(sb.toString());
-                            apps[0].latestCode = obj.optInt("remoteVersionCode", 0);
-                            apps[0].latestVer = "v" + obj.optString("remoteVersionName", "?");
-                            // Always keep RemoteControl.apk direct URL so bootstrap bridge never loops back to UpdaterManager.apk
+                int[] usedIdx = new int[] { selectedMirrorIdx };
+                boolean anyOk = false;
 
-                            apps[1].latestCode = obj.optInt("aiVersionCode", 0);
-                            apps[1].latestVer = "v" + obj.optString("aiVersionName", "?");
-                            apps[1].rawUrl = obj.optString("aiApkUrl", apps[1].rawUrl);
+                // 1. PocketHub main version.json
+                JSONObject mainObj = fetchJsonWithMirrorFallback(VERSION_JSON_URL, order, usedIdx);
+                if (mainObj != null) {
+                    anyOk = true;
+                    apps[0].latestCode = mainObj.optInt("remoteVersionCode", 0);
+                    apps[0].latestVer = "v" + mainObj.optString("remoteVersionName", "?");
+                    // Keep RemoteControl.apk direct URL so bootstrap bridge never loops back to UpdaterManager.apk
 
-                            apps[2].latestCode = obj.optInt("versionCode", 0);
-                            apps[2].latestVer = "v" + obj.optString("versionName", "?");
-                            apps[2].rawUrl = obj.optString("apkUrl", apps[2].rawUrl);
+                    apps[1].latestCode = mainObj.optInt("aiVersionCode", 0);
+                    apps[1].latestVer = "v" + mainObj.optString("aiVersionName", "?");
+                    apps[1].rawUrl = mainObj.optString("aiApkUrl", apps[1].rawUrl);
 
-                            apps[3].latestCode = obj.optInt("camVersionCode", 0);
-                            apps[3].latestVer = "v" + obj.optString("camVersionName", "?");
-                            apps[3].rawUrl = obj.optString("camApkUrl", apps[3].rawUrl);
+                    apps[2].latestCode = mainObj.optInt("versionCode", 0);
+                    apps[2].latestVer = "v" + mainObj.optString("versionName", "?");
+                    apps[2].rawUrl = mainObj.optString("apkUrl", apps[2].rawUrl);
 
-                            apps[4].latestCode = obj.optInt("printVersionCode", 0);
-                            apps[4].latestVer = "v" + obj.optString("printVersionName", "?");
-                            apps[4].rawUrl = obj.optString("directPrintApkUrl", apps[4].rawUrl);
+                    apps[3].latestCode = mainObj.optInt("camVersionCode", 0);
+                    apps[3].latestVer = "v" + mainObj.optString("camVersionName", "?");
+                    apps[3].rawUrl = mainObj.optString("camApkUrl", apps[3].rawUrl);
 
-                            apps[5].latestCode = obj.optInt("updaterVersionCode", 0);
-                            apps[5].latestVer = "v" + obj.optString("updaterVersionName", "?");
-                            apps[5].rawUrl = obj.optString("updaterApkUrl", apps[5].rawUrl);
+                    apps[4].latestCode = mainObj.optInt("printVersionCode", 0);
+                    apps[4].latestVer = "v" + mainObj.optString("printVersionName", "?");
+                    apps[4].rawUrl = mainObj.optString("directPrintApkUrl", apps[4].rawUrl);
 
-                            final String usedLine = MIRROR_NAMES[idx];
-                            ok = true;
-                            ui.post(new Runnable() {
-                                @Override
-                                public void run() {
-                                    refreshAppSelectionUI();
-                                    int myCode = getInstalledVersionCode(getPackageName());
-                                    if (apps[5].latestCode > myCode && myCode > 0) {
-                                        btnSelfUpdateBanner.setText("发现下载器新版 " + apps[5].latestVer + "（点此一键原地升级）");
-                                        btnSelfUpdateBanner.setVisibility(View.VISIBLE);
-                                    } else {
-                                        btnSelfUpdateBanner.setVisibility(View.GONE);
-                                    }
-                                    appendLog("已同步最新版本（通过 " + usedLine + "）");
-                                    checkAndRunAutoUpdateQueue();
-                                }
-                            });
-                            break;
-                        }
-                    } catch (Throwable ignored) {
-                    } finally {
-                        if (conn != null) conn.disconnect();
+                    int waCode = mainObj.optInt("wifiaudioTxVersionCode", 0);
+                    if (waCode > 0) {
+                        apps[6].latestCode = waCode;
+                        apps[6].latestVer = "v" + mainObj.optString("wifiaudioTxVersionName", "?");
+                        apps[6].rawUrl = mainObj.optString("wifiaudioTxApkUrl", apps[6].rawUrl);
+                    } else if (apps[6].latestCode == 0) {
+                        apps[6].latestVer = "最新版(可直接下载)";
                     }
+
+                    apps[UPDATER_IDX].latestCode = mainObj.optInt("updaterVersionCode", 0);
+                    apps[UPDATER_IDX].latestVer = "v" + mainObj.optString("updaterVersionName", "?");
+                    apps[UPDATER_IDX].rawUrl = mainObj.optString("updaterApkUrl", apps[UPDATER_IDX].rawUrl);
                 }
+
+                // Prefer the mirror that just succeeded for the remaining feeds
+                int[] fastOrder = new int[] { usedIdx[0], selectedMirrorIdx, 0, 1, 2 };
+
+                // 2. BatchFreezer (批量冰屋) batchfreezer_version.json
+                JSONObject bfObj = fetchJsonWithMirrorFallback(BATCHFREEZER_JSON_URL, fastOrder, null);
+                if (bfObj != null) {
+                    anyOk = true;
+                    apps[5].latestCode = bfObj.optInt("versionCode", 0);
+                    apps[5].latestVer = "v" + bfObj.optString("versionName", "?");
+                    apps[5].rawUrl = bfObj.optString("apkUrl", apps[5].rawUrl);
+                }
+
+                // 3. FocusFlow (cc1106065-ops/1j) version.json
+                JSONObject ffObj = fetchJsonWithMirrorFallback(FOCUSFLOW_JSON_URL, fastOrder, null);
+                if (ffObj != null) {
+                    anyOk = true;
+                    apps[7].latestCode = ffObj.optInt("versionCode", 0);
+                    apps[7].latestVer = "v" + ffObj.optString("versionName", "?");
+                    apps[7].rawUrl = ffObj.optString("apkUrl", apps[7].rawUrl);
+                }
+
                 fetchingVersion.set(false);
-                if (!ok) {
+                if (anyOk) {
+                    final String usedLine = MIRROR_NAMES[usedIdx[0]];
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            refreshAppSelectionUI();
+                            int myCode = getInstalledVersionCode(getPackageName());
+                            if (apps[UPDATER_IDX].latestCode > myCode && myCode > 0) {
+                                btnSelfUpdateBanner.setText("发现下载器新版 " + apps[UPDATER_IDX].latestVer + "（点此一键原地升级）");
+                                btnSelfUpdateBanner.setVisibility(View.VISIBLE);
+                            } else {
+                                btnSelfUpdateBanner.setVisibility(View.GONE);
+                            }
+                            appendLog("已同步全部仓库版本（通过 " + usedLine + "）");
+                            checkAndRunAutoUpdateQueue();
+                        }
+                    });
+                } else {
                     ui.post(new Runnable() {
                         @Override
                         public void run() {
@@ -765,19 +923,19 @@ public final class MainActivity extends Activity {
                         conn.setReadTimeout(20000);
                         conn.setInstanceFollowRedirects(true);
                         conn.setUseCaches(false);
-                        conn.setRequestProperty("User-Agent", "PocketHub-UpdaterMgr/1.0");
+                        conn.setRequestProperty("User-Agent", "PocketHub-UpdaterMgr/4.0.2");
                         if (existingLen > 0L) {
                             conn.setRequestProperty("Range", "bytes=" + existingLen + "-");
                         }
 
                         int code = conn.getResponseCode();
                         if (code == 416) {
-                            // Range not satisfiable -> check if already complete or corrupt
                             if (verifySignedApk(partFile)) {
                                 if (readyFile.exists()) readyFile.delete();
                                 if (!partFile.renameTo(readyFile)) {
                                     readyFile = partFile;
                                 }
+                                rememberArchivePackageName(item, readyFile);
                                 finished = true;
                                 break;
                             } else {
@@ -859,8 +1017,9 @@ public final class MainActivity extends Activity {
                             break;
                         }
 
-                        // Check completeness
-                        boolean sizeOk = (totalBytes > 0L) ? (doneBytes == totalBytes && partFile.length() == totalBytes) : (partFile.length() > 50_000L);
+                        boolean sizeOk = (totalBytes > 0L)
+                                ? (doneBytes == totalBytes && partFile.length() == totalBytes)
+                                : (partFile.length() > 10_000L);
                         if (sizeOk) {
                             ui.post(new Runnable() {
                                 @Override
@@ -871,9 +1030,9 @@ public final class MainActivity extends Activity {
                             if (verifySignedApk(partFile)) {
                                 if (readyFile.exists()) readyFile.delete();
                                 if (!partFile.renameTo(readyFile)) {
-                                    // fallback copy not needed on same dir, but just in case
                                     readyFile = partFile;
                                 }
+                                rememberArchivePackageName(item, readyFile);
                                 finished = true;
                                 break;
                             } else {
@@ -941,7 +1100,6 @@ public final class MainActivity extends Activity {
                             }
                         } else {
                             if (!cancelled && dlTargetCode > 0) {
-                                // 防止网络/校验失败后被自动巡检死循环重下，跳过本轮等待手动点下载或切线路
                                 skippedTargetCodes[dlIdx] = dlTargetCode;
                             }
                             downloading.set(false);
@@ -960,6 +1118,15 @@ public final class MainActivity extends Activity {
                 });
             }
         }, "Apk-Downloader").start();
+    }
+
+    private void rememberArchivePackageName(AppItem item, File apkFile) {
+        try {
+            PackageInfo pi = getPackageManager().getPackageArchiveInfo(apkFile.getAbsolutePath(), 0);
+            if (pi != null && pi.packageName != null && !pi.packageName.isEmpty()) {
+                cacheResolvedPackage(item, pi.packageName);
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static long parseContentLength(HttpURLConnection conn) {
@@ -1013,22 +1180,28 @@ public final class MainActivity extends Activity {
         }
     }
 
+    @SuppressWarnings("deprecation")
     private boolean verifySignedApk(File file) {
         ZipFile zf = null;
         try {
-            if (!file.exists() || file.length() < 50_000L) return false;
+            if (!file.exists() || file.length() < 10_000L) return false;
             zf = new ZipFile(file);
             if (zf.getEntry("AndroidManifest.xml") == null) return false;
-            boolean hasCert = false;
             Enumeration<? extends ZipEntry> entries = zf.entries();
             while (entries.hasMoreElements()) {
                 String name = entries.nextElement().getName();
                 if (name.startsWith("META-INF/") && (name.endsWith(".RSA") || name.endsWith(".DSA") || name.endsWith(".EC"))) {
-                    hasCert = true;
-                    break;
+                    return true;
                 }
             }
-            return hasCert;
+            // Fallback for APK Signature Scheme v2/v3-only packages
+            PackageManager pm = getPackageManager();
+            if (Build.VERSION.SDK_INT >= 28) {
+                PackageInfo pi = pm.getPackageArchiveInfo(file.getAbsolutePath(), PackageManager.GET_SIGNING_CERTIFICATES);
+                if (pi != null && pi.signingInfo != null) return true;
+            }
+            PackageInfo pi = pm.getPackageArchiveInfo(file.getAbsolutePath(), PackageManager.GET_SIGNATURES);
+            return (pi != null && pi.signatures != null && pi.signatures.length > 0);
         } catch (Throwable t) {
             return false;
         } finally {
@@ -1039,11 +1212,7 @@ public final class MainActivity extends Activity {
     private int getApkArchiveVersionCode(File apkFile) {
         try {
             PackageInfo pi = getPackageManager().getPackageArchiveInfo(apkFile.getAbsolutePath(), 0);
-            if (pi == null) return 0;
-            if (Build.VERSION.SDK_INT >= 28) {
-                return (int) pi.getLongVersionCode();
-            }
-            return pi.versionCode;
+            return extractVersionCode(pi);
         } catch (Throwable ignored) {
             return 0;
         }
@@ -1062,6 +1231,7 @@ public final class MainActivity extends Activity {
             toast("本地包校验不完整，已自动清理，请重新下载");
             return;
         }
+        rememberArchivePackageName(item, ready);
         installApk(ready, selectedAppIdx, item.latestCode);
     }
 
@@ -1111,7 +1281,7 @@ public final class MainActivity extends Activity {
     }
 
     private void appendLog(String msg) {
-        // Log card removed per user request; status is shown directly in progress card
+        // Status is shown directly in progress card
     }
 
     private void toast(String msg) {
@@ -1149,7 +1319,7 @@ public final class MainActivity extends Activity {
         b.setText(text);
         b.setAllCaps(false);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        b.setPadding(dp(6), 0, dp(6), 0);
+        b.setPadding(dp(4), 0, dp(4), 0);
         styleButton(b, 0xFF1E293B, 0xFFCBD5E1, 0xFF334155);
         return b;
     }

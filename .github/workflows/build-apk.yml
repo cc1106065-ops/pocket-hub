@@ -241,6 +241,8 @@ jobs:
           UPD_NAME=$(grep -E 'versionName\s*=' updaterapp/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
           PC_CODE=$(grep -E 'CURRENT_VERSION_CODE\s*=' pc-input/PocketHubInput.cs | head -n 1 | grep -oE '[0-9]+' || echo 1)
           PC_NAME=$(grep -E 'CURRENT_VERSION_NAME\s*=' pc-input/PocketHubInput.cs | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || echo "1.0.0")
+          WA_CODE=$(grep -oE 'android:versionCode="[0-9]+"' wifiaudio/tx/src/main/AndroidManifest.xml 2>/dev/null | grep -oE '[0-9]+' | head -n 1 || echo 0)
+          WA_NAME=$(grep -oE 'android:versionName="[^"]+"' wifiaudio/tx/src/main/AndroidManifest.xml 2>/dev/null | sed -E 's/.*"([^"]+)".*/\1/' | head -n 1 || echo "1.0.4")
           cp remoteapp/build/outputs/apk/debug/remoteapp-debug.apk RemoteControl.apk
           APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
           if [ -n "$APKSIGNER" ] && [ -f "app/pockethub.jks" ]; then
@@ -283,6 +285,9 @@ jobs:
             "pcInputVersionCode": ${PC_CODE},
             "pcInputVersionName": "${PC_NAME}",
             "pcInputExeUrl": "https://github.com/${{ github.repository }}/releases/latest/download/PocketHubInput.exe",
+            "wifiaudioTxVersionCode": ${WA_CODE:-0},
+            "wifiaudioTxVersionName": "${WA_NAME:-1.0.4}",
+            "wifiaudioTxApkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/WiFiAudioTx-release.apk",
             "notes": "极速远控 v${REM_NAME}（新增：小米平板Root光标触摸板模式，0.5~5.0小数调速+甩动退出）+ 电脑端 v${PC_NAME}"
           }
           EOF
